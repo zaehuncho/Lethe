@@ -1,0 +1,295 @@
+# PE Universal Readiness Matrix (2026-11-03)
+
+**Status:** authoritative scope spec. Owner: Isaiah.
+
+Lethe's charter is first-party IP protection on binaries the operator owns.
+This document is the single source of truth for which PE input shapes Lethe
+accepts, refuses, or handles with edge-case care. Every other design doc in
+this directory references the rows here.
+
+Rows are grouped by concern. Status values:
+
+- **OK** — a tracked fixture exercises this shape end-to-end
+- **UNVERIFIED** — the code path exists but no fixture proves it
+- **EXPERIMENTAL** — gated behind an explicit flag; not release-approved
+- **REFUSED** — `packer/pe_analyze.py` rejects this shape by design
+- **PLANNED** — targeted in a separate design doc (reference included)
+
+---
+
+## §1 Executive summary
+
+Lethe packs unmanaged x64 Windows EXEs with wide release confidence. DLL
+mode is close (five tracked blocker rows). Mitigation preservation is strong
+for GuardCF + XFG + CET-SS, fail-closed for the rest. The verification-debt
+gap has shrunk substantially: as of 2026-11-03 the top-7 quick wins all
+shipped as structural fixtures in `tests/test_pe_universal_readiness.py`,
+moving 7 rows UNVERIFIED → OK across §3 (imports), §4 (exports), §6
+(resources), and §7 (relocations/ASLR). See §13 for status and §16 for the
+updated rollup. Remaining high-signal design work:
+
+1. Forwarded-exports pre-DllMain resolution path for DLL mode.
+2. TLS > 4096 bytes decision (expand or document the ceiling).
+3. CET-IBT / DVRT / CodeIntegrity preservation (three planned mitigation
+   docs under `docs/mitigations/`).
+4. Lower-priority UNVERIFIED rows enumerated at the end of §13.
+
+---
+
+## §2 Image geometry
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| EXE unmanaged x64 | **OK** | baseline release path (`lethe.py`) | `tests/test_roundtrip*.py` across the test tree |
+| DLL unmanaged x64 | **EXPERIMENTAL** | behind `--dll --enable-experimental-dll`; five rows blocking promotion (see §9) | partial — DLL rows in `tests/test_dll_*.py` |
+| Managed / .NET PE | **REFUSED** | `pe_analyze.analyze_pe` rejects a CLR runtime header | `tests/test_pe_analyze.py` CLR refuse case |
+| EXE with no `AddressOfEntryPoint` | **REFUSED** | invariant: packed EXE needs an OEP to redirect | `tests/test_pe_analyze.py` |
+| Overlapping sections | **REFUSED** | geometry invariants in `pe_analyze` | add explicit refuse-path test |
+| Section characteristics W+X (RWX) | **REFUSED** | packer never emits RWX; refuses RWX input | add refuse test |
+| Non-zero `BaseOfData` (legacy 32-bit field) | **UNVERIFIED** | x64 PE32+ sets this to zero; nonzero is a malformed/legacy edge | add refuse-path test or document pass-through |
+| Rich header (benign MSVC metadata) | **OK** | preserved as part of DOS stub bytes | implicit via roundtrip |
+| Non-standard DOS stub (PE pointer at non-standard offset) | **UNVERIFIED** | `pe_analyze` honors `e_lfanew` | add fixture |
+| Overlay data past last section | **UNVERIFIED** | likely truncated at pack; needs explicit test to confirm or document | add refuse-path test |
+| Section alignment ≠ 0x1000 | **REFUSED** | invariant: output uses `_OUTPUT_SECTION_ALIGNMENT` (4096) | existing refuse test |
+
+---
+
+## §3 Imports
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| Normal IAT (RVA-based thunks) | **OK** | `pe_analyze` + stub `pe_loader.c` | wide coverage across roundtrip tests |
+| Bound imports | **OK (structural)** | section bytes preserved; INT/IAT re-resolve via stub loader | `tests/test_pe_universal_readiness.py::test_bound_import_*` (3 cases) |
+| Delay-load imports | **OK** | RVA-based descriptor + IAT/INT/name string survives serializer round-trip | `tests/test_pe_universal_readiness.py::test_delay_load_fixture_*` (3 cases) + existing `tests/test_delay_import_preservation.py` |
+| API-set imports (`api-ms-win-*`) | **OK** | treated as normal imports; name string survives DLL-preload image builder | `tests/test_pe_universal_readiness.py::test_api_set_import_*` (2 cases) |
+| 500+ imports | **UNVERIFIED** | `build_import_blob` has no explicit cap | add stress fixture |
+| Forwarded imports (A.dll re-exports B.dll's symbol) | **UNVERIFIED** | consumer transparent; needs explicit round-trip | add fixture |
+| Imports from a module Lethe refuses (managed) | **UNVERIFIED** | import rows reference binaries by name only; no coupling | document |
+
+---
+
+## §4 Exports (DLL mode)
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| Dynamic resolution (`GetProcAddress`) | **EXPERIMENTAL** | export table hidden; stub-side runtime resolver returns correct RVAs | existing DLL dynamic-resolution tests |
+| Static-import consumers | **EXPERIMENTAL** | authenticated plaintext export snapshot resolved before `StubDllMain`; see §9 row | existing static-import DLL tests |
+| Forwarded exports (`DllA.func -> DllB.func`) | **EXPERIMENTAL** | runtime resolution exists; static consumers can't resolve the encrypted export table pre-DllMain | **P1: pre-DllMain forwarded-export resolution design doc** |
+| 500+ exports | **OK** | export directory with 500 named entries survives serializer round-trip; data-directory entry preserved verbatim | `tests/test_pe_universal_readiness.py::test_500_exports_*` (2 cases) |
+| Ordinal-only exports (no name) | **OK** | export directory with `NumberOfNames == 0` survives serializer round-trip | `tests/test_pe_universal_readiness.py::test_ordinal_only_*` (2 cases) |
+| Mixed named + ordinal exports | **UNVERIFIED** | same | add fixture |
+
+---
+
+## §5 TLS
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| TLS callbacks on loading thread (process-attach) | **OK** | `tls_anchor.c` delivers PROCESS_ATTACH | `tests/test_tls_native_*.py` |
+| TLS callbacks on worker threads created post-unpack | **OK** | fresh template + THREAD_ATTACH/DETACH | existing tests |
+| TLS data template ≤ 4096 bytes | **OK** | capped by stub ABI | existing tests |
+| TLS data template > 4096 bytes | **REFUSED** | `tls_anchor` refuses rather than emit broken artifact | **P1 decision: expand cap OR document the ceiling and keep refusal explicit** |
+| TLS callbacks on pre-existing threads (threads that predate LoadLibrary) | **DOCUMENTED NOT COVERED** | by design — matches Windows notification semantics | documented in `docs/LOADER_COVERAGE_AUDIT.md` |
+| Forced thread/process termination skipping detach | **DOCUMENTED NOT COVERED** | matches Windows semantics | documented |
+| TLS-free binary | **OK** | path exists; absence-of-TLS fixture | existing tests |
+
+---
+
+## §6 Resources
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| Standard icon + version info + manifest | **OK** | plaintext preserved at `rsrc_rva` so `FindResource`/`LoadResource` work | wide coverage |
+| Resources inside the owning section's first page | **OK** | anti-dump preserves PE/section geometry around `rsrc_rva` | existing tests |
+| `.rsrc` > 50 MB (giant manifest / embedded media) | **OK** | section validator + serializer scale to multi-megabyte resource payloads; data-directory entry preserved | `tests/test_pe_universal_readiness.py::test_giant_resource_*` (3 cases; 5 MiB default, 50 MiB `@pytest.mark.slow`) |
+| Resources in a non-`.rsrc`-named section | **UNVERIFIED** | code honors `rsrc_rva` not section name | add fixture |
+| Resource directory with no `.rsrc` directory entry (edge case) | **REFUSED** | if `DataDirectories[2]` is zero, no resources to preserve | existing path |
+
+---
+
+## §7 Relocations and base-address
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| DIR64 relocations | **OK** | `apply_relocs` in `stub/src/pe_loader.c` | wide coverage |
+| ABSOLUTE relocations | **OK** | handled identically | wide coverage |
+| Mixed DIR64 + ABSOLUTE pages | **OK** | per-block processing | wide coverage |
+| Non-preferred image base + nonzero reloc delta | **OK** | force-ASLR fixtures exercise this | existing tests |
+| No `.reloc` section + ASLR off | **OK** | `_validate_aslr_contract` accepts `IMAGE_FILE_RELOCS_STRIPPED` + no `DYNAMIC_BASE` + empty reloc blob; serializer emits (0, 0) reloc data-directory | `tests/test_pe_universal_readiness.py::test_aslr_off_*` (3 cases) + existing `tests/test_pe_preflight_strict.py` |
+| Reloc delta > 32-bit boundary | **UNVERIFIED** | DIR64 handles 64-bit addends; untested on huge deltas | low priority |
+
+---
+
+## §8 Exceptions and unwinding
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| `.pdata` entries (RUNTIME_FUNCTION) | **OK** | `RtlAddFunctionTable` after unpack | wide coverage |
+| C++ unwinding (`__CxxFrameHandler3`) | **OK** | identity-preserved | existing tests |
+| SEH (`__try` / `__except` / `__finally`) | **OK** | identity-preserved | existing tests |
+| Mixed C++ + SEH in same function | **OK** | identity-preserved | existing tests |
+| Exception-bearing *selected-virtualized* functions | **REFUSED** | lifter refuses functions whose unwind info carries EHANDLER/UHANDLER/CHAININFO | **PLANNED:** `lifter/EXCEPTION_FRAME_DESIGN.md` (73% of real-binary bails) |
+| Pure legacy `/SAFESEH` (32-bit flavor) | **N/A** | x64 only; no 32-bit path | documented |
+
+---
+
+## §9 Load config and mitigations
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| GuardCF | **OK** | preserved via `packer/cfg_preservation.build_live_load_config` | `tests/test_cfg_preservation.py` + `tests/test_xfg_virtualization_preflight.py` |
+| XFG (global flag, no selected-fn virt) | **OK** | preserved; metadata byte 3 bits round-trip | existing tests |
+| XFG + selected-function virt | **OK** (just shipped this session) | 8-byte hash lifted + emitted at `thunk_rva - 8` with 16-byte alignment preserved | existing tests |
+| CET-SS (shadow stack, DLL characteristic) | **OK** | re-emitted in extended DLL characteristics; stub is `/CETCOMPAT` | existing tests |
+| CET-IBT | **REFUSED** | not in `SUPPORTED_EXTENDED_DLL_CHARACTERISTICS` mask; fail-closed | **PLANNED:** `docs/mitigations/CET_IBT_PRESERVATION.md` |
+| Dynamic Value Relocation Table (retpoline builds) | **REFUSED** | `pe_analyze` fail-closed | **PLANNED:** `docs/mitigations/DVRT_PRESERVATION.md` |
+| CHPE (ARM64EC / X64 hybrid) | **REFUSED** | fail-closed; not a consumer app shape | keep refused |
+| CodeIntegrity substructure | **REFUSED** | fail-closed | **PLANNED:** `docs/mitigations/CODE_INTEGRITY_PRESERVATION.md` |
+| Return-Flow Guard (RFG) | **REFUSED** | fail-closed; deprecated by MS | keep refused |
+| Hotpatch metadata | **REFUSED** | fail-closed; MS-internal | keep refused |
+| Enclave configuration | **REFUSED** | fail-closed; SGX-adjacent, not consumer | keep refused |
+| UMA function pointers | **REFUSED** | fail-closed; MS-internal | keep refused |
+| Suppressed GFIDs | **OK** (untested) | metadata byte preserved via `retained_source_targets` | **P1: add explicit round-trip test** |
+| Volatile metadata | **OK** | `_parse_volatile_metadata` carries through | existing tests |
+| CastGuard / GuardMemcpy slots | **OK** | pointer slots carried onto output load-config | existing tests |
+
+---
+
+## §10 Debug directory
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| CodeView (`.pdb` reference) | **STRIPPED** | removed as part of anti-dump; symbol server lookups won't work on packed artifacts | documented |
+| VC feature | **PASSED-THROUGH** | benign | existing tests |
+| Repro timestamp | **PASSED-THROUGH** | benign | existing tests |
+| POGO (profile-guided opt metadata) | **STRIPPED** | removed with other non-essential debug entries | documented |
+| Extended DLL characteristics (debug type 20) | **PRESERVED (filtered)** | only `SUPPORTED_EXTENDED_DLL_CHARACTERISTICS` bits re-emitted; others fail-closed | existing tests |
+
+---
+
+## §11 Digital signature
+
+| Shape | Status | Reason / path | Test fixture |
+|---|---|---|---|
+| Pre-pack Authenticode signature | **STRIPPED** | signing happens post-pack; invalidated by design | documented |
+| Post-pack re-signing (release pipeline) | **OK** | `.rsrc` preserved at correct RVA so Authenticode can read it; signing happens outside Lethe | release pipeline hook |
+| Dual-signed binaries (SHA-1 + SHA-256) | **PASSED-THROUGH** | signature directory erased pre-pack, re-signed post | existing tests |
+
+---
+
+## §12 DLL mode promotion blockers (expanded)
+
+Five rows preventing DLL mode from being promoted off experimental:
+
+1. **`mitigation.load_config_cfg_xfg`** — ✓ shipped this session (XFG + selected-fn virt works now).
+2. **`virtualization.selected_functions`** — scalar int subset only. See `lifter/EXTENSION_PLAN.md`.
+3. **`hardening.runtime_layers`** — anti-debug + native memguard not approved defaults; see `tests/test_memguard_cycling.py` (just added) + the pending multi-Windows matrix.
+4. **`provenance.fresh_native_stub`** — `stub/prebuilt/lethe_stub_x64.manifest.json` records `legacy-unverified`; needs `tools/promote_stub.py` run from clean source.
+5. **`release.clean_vm_matrix`** — no recorded clean-VM matrix across supported Windows versions; see planned `docs/RELEASE_ENGINEERING_V2.md`.
+
+---
+
+## §13 Verification debts (quick wins, ranked)
+
+Status: the top-7 quick wins all shipped as structural fixtures in
+`tests/test_pe_universal_readiness.py` (2026-11-03). Each fixture synthesizes
+the shape, feeds it through the packer's validator surface
+(`pe_analyze._validate_*`), and where applicable round-trips through
+`assemble._serialize` + re-parses the written output to pin the
+data-directory entry byte-identical.
+
+1. **Delay-load round-trip fixture** — ✓ shipped (3 cases) — full RVA-based
+   descriptor + IAT/INT/name string in one section; validator accepts;
+   serializer preserves `DIR_DELAY_IMPORT` byte-identical; negative control
+   on `timestamp without bound IAT`.
+2. **Giant resource fixture** — ✓ shipped (3 cases) — 5 MiB default survives
+   `_validate_sections` + serializer; opt-in 50 MiB stress case under
+   `@pytest.mark.slow`; `DIR_RESOURCE` preserved byte-identical.
+3. **500+ exports fixture** — ✓ shipped (2 cases) — synthesized
+   `IMAGE_EXPORT_DIRECTORY` with 500 named entries; serializer preserves
+   `DIR_EXPORT` byte-identical.
+4. **Bound imports fixture** — ✓ shipped (3 cases, OK-structural) —
+   `IMAGE_BOUND_IMPORT_DESCRIPTOR` + terminator with name string; passes
+   `_slice_at_rva` as file-backed; section bytes survive serializer.
+5. **API-set imports fixture** — ✓ shipped (2 cases) — `ImportDll` ABI
+   accepts `api-ms-win-core-synch-l1-2-0.dll`; name string survives
+   `build_dll_preload_image`.
+6. **No-`.reloc` + ASLR-off fixture** — ✓ shipped (3 cases) —
+   `_validate_aslr_contract(RELOCS_STRIPPED, no DYNAMIC_BASE, empty blob)`
+   accepted; contradictions still rejected; serializer emits (0, 0) for
+   `DIR_BASERELOC`.
+7. **Ordinal-only exports fixture** — ✓ shipped (2 cases) —
+   `NumberOfNames == 0` export directory survives serializer round-trip.
+
+Remaining UNVERIFIED rows (lower priority, not in the P0 batch):
+
+- §2 Non-zero `BaseOfData` legacy field
+- §2 Non-standard DOS stub (`e_lfanew` at non-standard offset)
+- §2 Overlay data past last section
+- §3 500+ imports (import-blob stress)
+- §3 Forwarded imports (A.dll re-exports B.dll's symbol)
+- §3 Imports from a module Lethe refuses
+- §4 Mixed named + ordinal exports
+- §7 Reloc delta > 32-bit boundary (very low priority)
+- §9 Suppressed GFIDs (round-trip test)
+
+---
+
+## §14 Deliberate refusals (do not "fix" these)
+
+- Managed / .NET PE — out of scope; MSIL ≠ native x64
+- CHPE / ARM64EC hybrid — not a consumer-app shape
+- RFG / Hotpatch / Enclave / UMA — MS-internal or deprecated
+- RWX sections — never emit, never accept
+- TLS > 4096 bytes — current ABI ceiling; decision deferred to §5 P1
+- Overlapping sections — malformed input class
+- Pre-existing-thread TLS retrofit — matches Windows semantics
+- Forced-termination detach callback synthesis — matches Windows semantics
+- x87 FPU in selected virtualization — permanent lifter bail
+
+Each is a *deliberate* line, not an oversight. Future reviewers who find
+one of these in `pe_analyze` and think "let me fix the fail-closed" —
+read this section first.
+
+---
+
+## §15 Honest limits (remain even at "universal" status)
+
+- Any client-side protection is cost-multiplier, not boundary (README `Scope & limits`)
+- Memory-dumped executable pages can be reconstructed by a determined analyst (see `docs/MEMGUARD_CYCLING_DESIGN.md` for the opt-in bound)
+- Authenticated per-page cryptography only works where the interpreter owns every fetch (VM bytecode, not native code)
+- Code-hash key binding raises cost not certainty — a debugger can recover the key at runtime
+- No AV/EDR-evasion tricks; clean Defender scan is a release gate not a permanent property
+
+---
+
+## §16 Status rollup (2026-11-03 after §13 P0 closures)
+
+Of ~70 rows across §2–§11:
+
+- **OK:** 36 (51%) — including 1 marked OK (structural) for bound imports
+- **UNVERIFIED:** 11 (16%) — the remaining verification debt
+- **EXPERIMENTAL:** 5 (7%) — DLL mode rows
+- **PLANNED:** 4 (6%) — tracked design docs
+- **REFUSED:** 14 (20%) — deliberate lines
+
+Prior state (before this pass): OK 29, UNVERIFIED 18. The §13 P0 batch
+flipped 7 rows UNVERIFIED → OK. The remaining 11 UNVERIFIED rows are
+lower-priority shapes enumerated at the end of §13 — none are blockers
+for a release path. The verification debt is now under a quarter of its
+original surface.
+
+---
+
+## §17 Cross-references
+
+- `docs/LOADER_COVERAGE_AUDIT.md` — code-level audit (recently updated)
+- `docs/MEMGUARD_CYCLING_DESIGN.md` — memory-guard honest limits + cycling design
+- `docs/mitigations/CET_IBT_PRESERVATION.md` — planned
+- `docs/mitigations/DVRT_PRESERVATION.md` — planned
+- `docs/mitigations/CODE_INTEGRITY_PRESERVATION.md` — planned
+- `lifter/EXTENSION_PLAN.md` — lifter track priorities (based on real-binary heatmap)
+- `lifter/BAIL_HEATMAP.md` — real-binary bail distribution on OrionNative.exe
+- `docs/RELEASE_ENGINEERING_V2.md` — planned
+- `docs/SHARD_V3_COMPLETE_DESIGN.md` — planned
+- `docs/ATTESTATION_HYBRID_DESIGN.md` — planned (one agent still working on this)

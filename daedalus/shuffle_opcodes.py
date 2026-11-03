@@ -108,9 +108,39 @@ CANONICAL_OPCODES = OrderedDict([
     ('store16',        (0x35, 0, 'none')),
     ('rot3',           (0x36, 0, 'none')),
     ('pick',           (0x37, 1, 'imm')),
+    # -- tier-2 exception/unwind opcodes (reserved; P0 scaffolding only) --
+    # Mirrors daedalus_asm.py's OPCODES 1:1 -- see lifter/EXCEPTION_FRAME_DESIGN.md
+    # SS8 and lifter/exception_frame.py. 0xA0-0xA9 (not the spec's example
+    # 0x90-0x99) because 0x80..0x90 is this module's own
+    # DECOY_CANONICAL_BASE..+NUM_DECOYS-1 band -- see note below. These are
+    # real (not decoy) canonical IDs and are included in every per-build
+    # shuffle's `real_map` like any other opcode, but carry no dispatch case
+    # in daedalus_vm.c and no HANDLER_VARIANT_COUNTS entry in this pass.
+    ('fault_raise',            (0xA0, 4, 'imm')),
+    ('fault_raise_record',     (0xA1, 2, 'imm')),
+    ('fault_begin_try',        (0xA2, 2, 'imm')),
+    ('fault_end_try',          (0xA3, 2, 'imm')),
+    ('fault_handler_dispatch', (0xA4, 2, 'imm')),
+    ('fault_continue',         (0xA5, 0, 'none')),
+    ('fault_rethrow',          (0xA6, 0, 'none')),
+    ('cleanup_push',           (0xA7, 2, 'imm')),
+    ('cleanup_pop',            (0xA8, 0, 'none')),
+    ('cleanup_pop_quiet',      (0xA9, 0, 'none')),
+    # -- indirect-call / IAT opcodes (reserved; P0 scaffolding only) --
+    # Mirrors daedalus_asm.py's OPCODES 1:1 -- see
+    # lifter/INDIRECT_CALL_RIP_DISP_DESIGN.md SS8 and
+    # lifter/import_dispatch.py. 0xB0-0xB1 (not the spec's example
+    # 0x2B/0x2C) because 0x2B is already n_call_ptr and 0x2C is already
+    # div, both with operand shapes incompatible with the u16 import_index.
+    # These are real (not decoy) canonical IDs and are included in every
+    # per-build shuffle's `real_map` like any other opcode, but carry no
+    # dispatch case in daedalus_vm.c and no HANDLER_VARIANT_COUNTS entry in
+    # this pass.
+    ('call_import',            (0xB0, 2, 'imm')),
+    ('jmp_import',             (0xB1, 2, 'imm')),
 ])
 
-NUM_REAL = len(CANONICAL_OPCODES)       # 56
+NUM_REAL = len(CANONICAL_OPCODES)       # 68 (56 base + 10 tier-2 + 2 indirect)
 NUM_DECOYS = 17                         # ~30% of real count
 DECOY_CANONICAL_BASE = 0x80             # canonical IDs 0x80..0x90
 TRAP_CANONICAL = 0xFF                   # unmap value for trap slots
@@ -417,7 +447,7 @@ def emit_c_header(result):
     lines.append(
         "/* Maps wire byte -> canonical byte for dispatch.                     */")
     lines.append(
-        "/*   0x00..0x37 = real opcode  |  0x80..0x90 = decoy  |  0xFF = trap */")
+        "/*   real: 0x00..0x37, 0xA0..0xA9, 0xB0..0xB1  |  decoy: 0x80..0x90 */")
     lines.append("")
     lines.append("static const uint8_t DVM_OPCODE_UNMAP[256] = {")
     for row in range(16):

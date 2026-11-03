@@ -160,11 +160,22 @@ Concrete, honest limitations of the offline layer:
   loader-facing PE/section geometry required by resources, exports, and host APIs,
   while clearing nonessential import/debug/bound-import/IAT metadata. A determined analyst
   can still reconstruct executable pages after they activate.
-- **Native memory-guard activation is monotonic.** First touch briefly inflates an
-  executable section, immediately re-wraps untouched pages, and leaves activated
-  pages immutable RX. This avoids corrupting concurrent execution; a long-running
-  process can eventually expose every native page. Selected VM bytecode uses the
-  stronger authenticated one-page cache because the interpreter owns every fetch.
+- **Native memory-guard activation is monotonic by default.** First touch briefly
+  inflates an executable section, immediately re-wraps untouched pages, and leaves
+  activated pages immutable RX. This avoids corrupting concurrent execution;
+  a long-running process can eventually expose every native page via memory
+  snapshot. Hosts that need to bound the resident plaintext window have two
+  live tools: `memguard_get_activation_stats()` reports a point-in-time
+  snapshot of page/section counters, and `memguard_evict_idle_cooperative()`
+  runs the opt-in cooperative sweep — SuspendThread every other thread, read
+  each Rip, re-arm each candidate page no thread currently sits inside, slew-
+  capped at `max(1, min(64, total_pages/10))` per sweep. Default mode runs one
+  synchronous pass (~1-5 ms stop-the-world); soak mode starts a background
+  worker on a jittered interval (default 60 s, overridable via the
+  `LETHE_MEMGUARD_IDLE_MS` env var). Design, test plan, and rollout phases
+  live in `docs/MEMGUARD_CYCLING_DESIGN.md`. Selected VM bytecode continues
+  to use the stronger authenticated one-page cache because the interpreter
+  owns every fetch.
 - **Supported GuardCF load-configs are preserved, not downgraded.** The output
   publishes a loader-visible load config, relocations, GFIDs, restored support
   slots, volatile metadata, CastGuard/GuardMemcpy slots, and runtime target
@@ -172,8 +183,12 @@ Concrete, honest limitations of the offline layer:
   exact behavior parity. Dynamic-value-relocation, CHPE, CodeIntegrity, return-flow
   guard, hotpatch, enclave, UMA, suppressed GFIDs, and CET-specific metadata remain
   fail-closed rather than silently stripped. Selected-function virtualization of
-  an XFG-enabled input also fails preflight until generated thunk GFIDs can carry
-  source-compatible 8-byte XFG function hashes.
+  an XFG-enabled input preserves each function's 8-byte XFG hash: the source hash
+  at `function_rva - 8` is lifted into the preservation plan, cached per thunk
+  RVA, and re-emitted at `thunk_rva - 8` in the generated `.lvtx` section (each
+  thunk keeps an 8-byte pre-prologue hash slot and stays 16-byte aligned). The
+  path still fails closed when any generated thunk has no readable source hash
+  slot.
 - **Packing disables crash-dump/support triage** on protected binaries. Pack last,
   after live sign-off, and canary an unpacked build before packed goes wide.
 - **The code-hash key binding raises cost, not certainty** — a debugger can still

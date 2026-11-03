@@ -48,10 +48,66 @@ def test_anchor_has_a_real_null_terminated_dispatcher() -> None:
         ANCHOR,
         re.DOTALL,
     )
-    callback = _function(
-        ANCHOR, "static void NTAPI lethe_stub_tls_callback(",
+    # The entry point `lethe_stub_tls_callback` is now the CET-IBT ASM shim
+    # in cet_wrappers.asm (endbr64 landing pad + tail jmp). The real
+    # dispatcher is `lethe_stub_tls_callback_impl` in this file; the shim's
+    # tail-jmp target. Both must still trampoline into
+    # pe_loader_tls_anchor_dispatch.
+    assert "extern void NTAPI lethe_stub_tls_callback(" in ANCHOR, (
+        "lethe_stub_tls_callback must be declared as the ASM shim")
+    impl = _function(
+        ANCHOR, "void NTAPI lethe_stub_tls_callback_impl(",
         "__declspec(allocate(\".tls$AAA\"))")
-    assert "pe_loader_tls_anchor_dispatch(module, reason, reserved);" in callback
+    assert "pe_loader_tls_anchor_dispatch(module, reason, reserved);" in impl
+
+
+def test_cet_wrappers_asm_provides_endbr64_landing_pads() -> None:
+    """CET-IBT contract: both C callbacks whose addresses escape to the OS
+    are reached through an ASM shim that begins with endbr64 (F3 0F 1E FA)
+    and tail-jmps to the real C implementation.
+
+    See docs/MITIGATION_PRESERVATION.md §1.
+    """
+    cet_wrappers = (SRC / "cet_wrappers.asm").read_text(encoding="utf-8")
+    assert "PUBLIC lethe_stub_tls_callback" in cet_wrappers
+    assert "PUBLIC memguard_veh" in cet_wrappers
+    assert "EXTERN lethe_stub_tls_callback_impl:PROC" in cet_wrappers
+    assert "EXTERN memguard_veh_impl:PROC" in cet_wrappers
+    # Each shim pattern: endbr64 followed by jmp to the impl symbol.
+    assert re.search(
+        r"lethe_stub_tls_callback\s+PROC\s+endbr64\s+jmp\s+"
+        r"lethe_stub_tls_callback_impl\s+lethe_stub_tls_callback\s+ENDP",
+        cet_wrappers,
+    ), "lethe_stub_tls_callback shim must emit endbr64 + jmp to impl"
+    assert re.search(
+        r"memguard_veh\s+PROC\s+endbr64\s+jmp\s+memguard_veh_impl\s+"
+        r"memguard_veh\s+ENDP",
+        cet_wrappers,
+    ), "memguard_veh shim must emit endbr64 + jmp to impl"
+
+
+def test_asm_entry_thunks_carry_endbr64_landing_pads() -> None:
+    """CET-IBT contract: the three exported ASM entry points
+    (StubExeEntry, StubDllMain, daedalus_x64_enter_common) and the
+    function-pointer target (daedalus_trampoline_call) begin with endbr64.
+    """
+    entry_thunks = (SRC / "entry_thunks.asm").read_text(encoding="utf-8")
+    daedalus_thunk = (SRC / "daedalus_x64_thunk.asm").read_text(encoding="utf-8")
+    daedalus_tramp = (SRC / "daedalus_trampoline.asm").read_text(encoding="utf-8")
+
+    for proc in ("StubExeEntry", "StubDllMain"):
+        assert re.search(
+            rf"{proc}\s+PROC\s+endbr64", entry_thunks
+        ), f"{proc} must begin with endbr64 for CET-IBT compatibility"
+
+    assert re.search(
+        r"daedalus_x64_enter_common\s+PROC\s+FRAME\s+endbr64",
+        daedalus_thunk,
+    ), "daedalus_x64_enter_common must begin with endbr64"
+    assert re.search(
+        r"daedalus_trampoline_call\s+PROC\s+FRAME\s+endbr64",
+        daedalus_tramp,
+    ), "daedalus_trampoline_call must begin with endbr64"
 
 
 def test_anchor_has_private_per_thread_state_after_protected_capacity() -> None:

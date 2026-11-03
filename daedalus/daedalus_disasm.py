@@ -74,6 +74,36 @@ OPCODE_TABLE = {
     0x35: ('store16',        0, 'none'),
     0x36: ('rot3',           0, 'none'),
     0x37: ('pick',           1, 'imm'),
+    # -- tier-2 exception/unwind opcodes (reserved; P0 scaffolding only) --
+    # See lifter/EXCEPTION_FRAME_DESIGN.md SS8 (P0 rollout gate) and
+    # daedalus_asm.py's OPCODES table (single source of truth kept in sync
+    # by hand -- see note there, including why 0xA0-0xA9 was picked over the
+    # spec's example 0x90-0x99: that collides with shuffle_opcodes.py's
+    # decoy canonical-ID band, 0x80-0x90). No decode/execute semantics
+    # change: these bytes previously fell through as "unknown opcode" and
+    # still do in the C interpreter (stub/src/daedalus_vm.c default: case is
+    # untouched).
+    0xA0: ('fault_raise',            4, 'imm'),
+    0xA1: ('fault_raise_record',     2, 'imm'),
+    0xA2: ('fault_begin_try',        2, 'imm'),
+    0xA3: ('fault_end_try',          2, 'imm'),
+    0xA4: ('fault_handler_dispatch', 2, 'imm'),
+    0xA5: ('fault_continue',         0, 'none'),
+    0xA6: ('fault_rethrow',          0, 'none'),
+    0xA7: ('cleanup_push',           2, 'imm'),
+    0xA8: ('cleanup_pop',            0, 'none'),
+    0xA9: ('cleanup_pop_quiet',      0, 'none'),
+    # -- indirect-call / IAT opcodes (reserved; P0 scaffolding only) --
+    # See lifter/INDIRECT_CALL_RIP_DISP_DESIGN.md SS8 (P0 rollout gate) and
+    # daedalus_asm.py's OPCODES table (single source of truth kept in sync
+    # by hand). 0xB0-0xB1 picked over the spec's example 0x2B/0x2C because
+    # 0x2B (n_call_ptr) and 0x2C (div) are both already defined with
+    # operand shapes incompatible with the u16 import_index. No decode/execute
+    # semantics change: these bytes previously fell through as "unknown
+    # opcode" and still do in the C interpreter (stub/src/daedalus_vm.c
+    # default: case is untouched).
+    0xB0: ('call_import',            2, 'imm'),
+    0xB1: ('jmp_import',             2, 'imm'),
 }
 
 

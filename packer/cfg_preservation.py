@@ -39,6 +39,17 @@ class PlannedCfgTarget:
     rva: int
     metadata: bytes
     origin: str
+    # Source-lifted 8-byte XFG function hash for /GUARD:XFG inputs. MSVC stores
+    # the hash at ``function_rva - 8``; downstream Windows XFG dispatcher
+    # validation at a generated thunk RVA requires an equivalent slot. For
+    # ``source`` and ``retained`` targets this is the untouched tombstone-
+    # adjacent hash (left in place by the entry patch). For
+    # ``generated_thunk`` targets this is the lifted source hash that will be
+    # re-emitted at ``thunk_rva - 8`` by ``_build_generated_sections`` once
+    # the thunk layout reserves the pre-prologue slot. Empty bytes means the
+    # input had no XFG or no corresponding source function; a mismatch between
+    # ``xfg_present`` and an empty slot on a generated target is a blocker.
+    xfg_hash: bytes = b""
 
 
 @dataclass(frozen=True, order=True)
@@ -98,8 +109,80 @@ def _load_config(parsed: Any) -> pe_analyze.ParsedLoadConfig | None:
     return value
 
 
+_XFG_HASH_SIZE = 8
+
+
+def _read_source_bytes(parsed: Any, rva: int, size: int) -> bytes:
+    """Read ``size`` bytes from the source PE at the given RVA.
+
+    Walks ``parsed.sections`` to locate the owning section and returns the
+    corresponding window into its on-disk ``raw`` bytes. Returns ``b""`` when
+    the RVA is unmapped, falls outside any section's raw extent, or when the
+    window would cross a section boundary. Used to lift /GUARD:XFG function
+    hashes stored at ``function_rva - 8`` in the source .text (first-party
+    MSVC output). Pure read-only — no mutation.
+    """
+    if size <= 0 or rva < 0 or rva + size > 0x1_0000_0000:
+        return b""
+    sections = getattr(parsed, "sections", ())
+    for section in sections:
+        section_rva = getattr(section, "rva", None)
+        raw = getattr(section, "raw", None)
+        if section_rva is None or raw is None:
+            continue
+        if section_rva <= rva and rva + size <= section_rva + len(raw):
+            offset = rva - section_rva
+            return bytes(raw[offset : offset + size])
+    return b""
+
+
+def _lift_xfg_hash(parsed: Any, source_rva: int) -> bytes:
+    """Lift the 8-byte /GUARD:XFG function hash preceding a source function.
+
+    MSVC's ``/guard:xfg`` places the truncated-SHA-256 type hash of each
+    indirectly-callable function at ``function_rva - 8`` in the module's
+    .text. The entry patch applied by selected-function virtualization writes
+    only ``[target_rva, target_rva + target_size)`` and therefore leaves the
+    8 bytes before the tombstone intact — the hash is preserved by not being
+    touched. This helper exposes that preserved slot so the plan can re-emit
+    the same bytes before each generated thunk, keeping any post-pack indirect
+    call that targets the thunk's RVA (rather than the tombstone) honest to
+    the source's XFG contract. Returns an empty bytes when the slot is not
+    readable.
+    """
+    if source_rva < _XFG_HASH_SIZE:
+        return b""
+    return _read_source_bytes(parsed, source_rva - _XFG_HASH_SIZE, _XFG_HASH_SIZE)
+
+
 def _generated_targets(manifest: Any, parsed: Any,
                        metadata_size: int) -> tuple[PlannedCfgTarget, ...]:
+    """Plan generated-thunk CFG targets, lifting XFG hashes when applicable.
+
+    Two call paths feed this:
+
+    1. ``virtualize._commit_manifest`` passes a manifest. For each selected
+       source function we read the 8-byte /GUARD:XFG hash at
+       ``function.target_rva - 8`` and attach it to every generated-thunk
+       target that function contributes. The hash is also stashed on
+       ``parsed.generated_cfg_xfg_hashes`` so a later assemble-time replan
+       (which runs without the manifest) can recover the same hash for each
+       thunk RVA.
+
+    2. ``assemble.build_output_pe`` passes manifest=None. For each entry
+       already materialised in ``parsed.generated_cfg_targets`` we look the
+       hash up in ``parsed.generated_cfg_xfg_hashes``. When the entry is
+       absent the hash stays empty and the top-level planner flags the
+       XFG-input missing-emission blocker.
+    """
+    xfg_present = bool(
+        getattr(parsed, "load_config", None) is not None
+        and parsed.load_config.xfg_present
+    )
+    xfg_cache = getattr(parsed, "generated_cfg_xfg_hashes", None)
+    if not isinstance(xfg_cache, dict):
+        xfg_cache = {}
+
     generated: list[PlannedCfgTarget] = []
     seen: set[int] = set()
     for target in tuple(getattr(parsed, "generated_cfg_targets", ())):
@@ -109,8 +192,9 @@ def _generated_targets(manifest: Any, parsed: Any,
             raise ValueError(
                 f"generated CFG target RVA 0x{target.rva:X} metadata width "
                 "disagrees with GuardFlags")
+        xfg_hash = xfg_cache.get(target.rva, b"") if xfg_present else b""
         generated.append(PlannedCfgTarget(
-            target.rva, target.metadata, "generated_thunk"))
+            target.rva, target.metadata, "generated_thunk", xfg_hash))
         seen.add(target.rva)
 
     if manifest is None:
@@ -123,9 +207,15 @@ def _generated_targets(manifest: Any, parsed: Any,
         try:
             targets = tuple(function.cfg_target_rvas)
             ranges = tuple(function.generated_executable_ranges)
+            source_rva = int(getattr(function, "target_rva", 0))
         except (AttributeError, TypeError) as exc:
             raise ValueError(
                 "virtualization function lacks generated CFG target metadata") from exc
+        function_hash = (
+            _lift_xfg_hash(parsed, source_rva)
+            if xfg_present and source_rva
+            else b""
+        )
         for target in targets:
             if type(target) is not int or not 0 < target < 0x1_0000_0000:
                 raise ValueError("generated CFG target RVA is invalid")
@@ -139,7 +229,16 @@ def _generated_targets(manifest: Any, parsed: Any,
                 continue
             seen.add(target)
             generated.append(PlannedCfgTarget(
-                target, b"\0" * metadata_size, "generated_thunk"))
+                target, b"\0" * metadata_size, "generated_thunk", function_hash))
+            if function_hash and xfg_present:
+                xfg_cache[target] = function_hash
+    if xfg_present and manifest is not None:
+        # Cache the lifted hashes on the parsed PE so the manifestless replan
+        # at assemble-time (``build_output_pe``) can retrieve them by thunk RVA.
+        try:
+            setattr(parsed, "generated_cfg_xfg_hashes", xfg_cache)
+        except AttributeError:
+            pass
     return tuple(sorted(generated))
 
 
@@ -207,9 +306,18 @@ def build_cfg_preservation_plan(parsed: Any, manifest: Any = None
             "source load-config contains unsupported features: "
             + ", ".join(unsupported))
     if generated and load_config is not None and load_config.xfg_present:
-        blockers.append(
-            "source XFG is enabled but generated VM thunk RVAs do not carry "
-            "source-compatible 8-byte XFG function hashes")
+        lifted = sum(1 for target in generated if target.xfg_hash)
+        total = len(generated)
+        if lifted != total:
+            # Fail closed only when a generated thunk lacks a source-compatible
+            # 8-byte XFG function hash. When every generated target carries a
+            # lifted hash, ``virtualize._build_generated_sections`` re-emits it
+            # at ``thunk_rva - 8`` and preservation is supported.
+            blockers.append(
+                "source XFG is enabled but generated VM thunk RVAs do not carry "
+                "source-compatible 8-byte XFG function hashes "
+                f"({lifted}/{total} lifted; the remainder had no readable "
+                "source hash slot)")
     supported = not blockers
     live = bool(load_config is not None and supported)
     return CfgPreservationPlan(
@@ -342,7 +450,23 @@ def build_live_load_config(parsed: pe_analyze.ParsedPE,
                            section_rva: int,
                            image_base: int,
                            outer_target_rvas: Iterable[int] = (),
+                           dvrt_output_rva: int = 0,
+                           dvrt_output_section_index: int = 0,
                            ) -> LiveLoadConfigImage | None:
+    """Build the live load-config clone emitted into the output ``.lcfg``.
+
+    ``dvrt_output_rva`` / ``dvrt_output_section_index`` describe where the
+    Dynamic Value Relocation Table lives in the output image (DVRT is
+    preserved verbatim in its own ``.lvdvrt`` section, see
+    ``docs/MITIGATION_PRESERVATION.md §2``). Both must be nonzero together
+    when the input load-config carried DVRT; both must be zero together
+    otherwise. When set they are written into the live clone's
+    ``DynamicValueRelocTable`` (offset 192, as a VA + relocation),
+    ``DynamicValueRelocTableOffset`` (offset 224, byte offset within the
+    output section — always 0 because ``.lvdvrt`` starts at section base),
+    and ``DynamicValueRelocTableSection`` (offset 228, 1-based section
+    index in the output section table).
+    """
     load_config = _load_config(parsed)
     if load_config is None:
         return None
@@ -350,6 +474,22 @@ def build_live_load_config(parsed: pe_analyze.ParsedPE,
         raise CfgPreservationBlocked(plan)
     if section_rva <= 0 or section_rva % 0x1000:
         raise ValueError("live load-config section RVA must be page aligned")
+
+    has_dvrt = load_config.dvrt is not None
+    if has_dvrt:
+        if dvrt_output_rva <= 0 or dvrt_output_section_index <= 0:
+            raise ValueError(
+                "load-config carries DVRT but build_live_load_config was called "
+                "without dvrt_output_rva / dvrt_output_section_index; the "
+                "assembler must emit .lvdvrt before building the live clone")
+        if dvrt_output_rva % 0x1000:
+            raise ValueError(
+                "DVRT output RVA must be page aligned (section base)")
+    else:
+        if dvrt_output_rva != 0 or dvrt_output_section_index != 0:
+            raise ValueError(
+                "load-config does not carry DVRT but DVRT output location was "
+                "supplied; the two must agree")
 
     data = bytearray(load_config.raw)
     relocations: list[int] = []
@@ -455,6 +595,22 @@ def build_live_load_config(parsed: pe_analyze.ParsedPE,
     ):
         if field_offset < load_config.declared_size:
             shadow(field_offset, source_rva, name)
+
+    # DVRT: write the three load-config fields pointing at the preserved
+    # ``.lvdvrt`` section (see docs/MITIGATION_PRESERVATION.md §2). The
+    # section always holds the blob verbatim starting at section base, so
+    # ``DynamicValueRelocTableOffset`` is 0 and the full RVA equals the
+    # section's RVA. The legacy ``DynamicValueRelocTable`` field (offset 192)
+    # is written as a VA with a relocation; the modern (section_index,
+    # offset) pair at offsets 224/228 is written as plain integers (no
+    # relocation — section indices are not image-base-relative).
+    if has_dvrt:
+        if 192 + 8 <= load_config.declared_size:
+            write_va(192, dvrt_output_rva)
+        if 224 + 4 <= load_config.declared_size:
+            struct.pack_into("<I", data, 224, 0)  # offset within section
+        if 228 + 2 <= load_config.declared_size:
+            struct.pack_into("<H", data, 228, dvrt_output_section_index)
 
     return LiveLoadConfigImage(
         image_base=image_base,

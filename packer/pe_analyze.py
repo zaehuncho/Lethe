@@ -40,7 +40,7 @@ Only PE32+ (x64 / AMD64) input is supported; x86 (PE32) and ARM raise a clear
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 import lief
@@ -57,6 +57,7 @@ __all__ = [
     "ParsedRuntimeFunction",
     "ParsedGuardTarget",
     "ParsedVolatileMetadata",
+    "ParsedDVRT",
     "ParsedLoadConfig",
     "ParsedPE",
     "analyze_pe",
@@ -212,6 +213,52 @@ class ParsedVolatileMetadata:
     raw: bytes
 
 
+# Supported DVRT (Dynamic Value Relocation Table) wrapper versions.
+# v1 is the original /GUARD:RETPOLINE encoding; v2 is used for newer Spectre
+# mitigations (Retpoline + importoptimization). An unknown version fails
+# closed: Lethe cannot promise the loader-side semantics will stay stable
+# under an envelope it does not recognize.
+_DVRT_KNOWN_VERSIONS = (1, 2)
+
+
+@dataclass(frozen=True)
+class ParsedDVRT:
+    """Dynamic Value Relocation Table (DVRT) — opaque blob preservation.
+
+    Lethe preserves the DVRT verbatim: the Windows loader interprets its
+    entries at module-map time (CPU vulnerability posture, retpoline rewrites)
+    and the packer must not perturb the bytes. Only the wrapper envelope is
+    validated here; individual entries are not parsed because the loader-side
+    semantics are not part of this contract.
+
+    Fields:
+        blob: the complete DVRT bytes exactly as they appeared in the input,
+            including the 8-byte header. Byte-identical round-trip is the
+            invariant the output preservation path pins.
+        declared_version: Version field read from the DVRT header. Must be in
+            :data:`_DVRT_KNOWN_VERSIONS` or parsing fails closed.
+        declared_size: Size field read from the header (bytes of entries that
+            follow the header). ``len(blob) == 8 + declared_size`` as an
+            invariant.
+        source_section_offset: the ``DynamicValueRelocTableOffset`` field value
+            from the input load-config (byte offset of the DVRT inside the
+            section it resides in). Preserved for diagnostics.
+        source_section_index: the ``DynamicValueRelocTableSection`` field value
+            from the input load-config (1-based PE section index). Preserved
+            for diagnostics.
+        source_rva: the ``DynamicValueRelocTable`` RVA computed from the input
+            load-config, i.e. the resolved location where the blob lived in
+            the input image. Preserved for diagnostics.
+    """
+
+    blob: bytes
+    declared_version: int
+    declared_size: int
+    source_section_offset: int
+    source_section_index: int
+    source_rva: int
+
+
 @dataclass(frozen=True)
 class ParsedLoadConfig:
     """Strict PE32+ load-config mitigation inventory."""
@@ -244,6 +291,16 @@ class ParsedLoadConfig:
     guard_xfg_table_dispatch_function_pointer_rva: int = 0
     cast_guard_os_determined_failure_mode_rva: int = 0
     guard_memcpy_function_pointer_rva: int = 0
+    # Dynamic Value Relocation Table — ``None`` when the input has no DVRT.
+    # Populated only when the three ``DynamicValueRelocTable*`` fields parsed
+    # to a well-formed envelope at a known version; a malformed envelope or
+    # unknown version is rejected at parse time (see :func:`_parse_dvrt`).
+    dvrt: Optional[ParsedDVRT] = None
+    # Raw bytes of the ``IMAGE_LOAD_CONFIG_CODE_INTEGRITY`` substructure at
+    # load-config offset 148..160 (12 bytes), preserved verbatim across the
+    # repack. Empty when the input load-config was declared smaller than 160
+    # bytes (i.e. did not carry the substructure).
+    code_integrity_block: bytes = b""
 
     @property
     def has_guard_cf(self) -> bool:
@@ -290,6 +347,13 @@ class ParsedPE:
     load_config: Optional[ParsedLoadConfig] = None
     requires_paged_vm: bool = False
     generated_cfg_targets: tuple[ParsedGuardTarget, ...] = ()
+    # Source-lifted /GUARD:XFG function hashes keyed by generated-thunk RVA.
+    # Populated by ``cfg_preservation._generated_targets`` on the virtualize
+    # path and read back on the manifestless assemble replan so each thunk's
+    # 8-byte XFG hash slot can be emitted at ``thunk_rva - 8``. Dict (not
+    # frozen tuple) so the key set can grow across replans without churning
+    # the ParsedPE identity.
+    generated_cfg_xfg_hashes: dict[int, bytes] = field(default_factory=dict)
     section_alignment: int = _OUTPUT_SECTION_ALIGNMENT
     # Supported IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS bits to re-declare on the
     # packed output (e.g. CET Shadow Stack). 0 when the source declared none.
@@ -310,14 +374,27 @@ _IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS = 20
 # Extended DLL characteristics payload bits (the DWORD an
 # IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS entry points at).
 IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT = 0x0001          # hardware shadow stack
-IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT = 0x0040  # forward-edge CFI / IBT
-# Bits Lethe can faithfully carry onto the packed output. CET Shadow Stack is a
-# return-edge protection: the freestanding stub keeps strict CALL/RET pairing
-# and is linked /CETCOMPAT, so the resident stub code is shadow-stack-safe and
-# the declaration is honest. Forward-edge CFI (IBT) needs endbr64 landing pads
-# the stub does not emit, so it stays unsupported and must fail closed rather
-# than be silently stripped from a source binary.
-SUPPORTED_EXTENDED_DLL_CHARACTERISTICS = IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT
+IMAGE_DLLCHARACTERISTICS_EX_CET_IBT_STRICT = 0x0004      # strict-mode indirect-branch tracking
+IMAGE_DLLCHARACTERISTICS_EX_CET_IBT_RELAXED = 0x0010     # set-context IP validation (relaxed)
+IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT = 0x0040  # forward-edge CFI / IBT landing-pad coverage
+# Bits Lethe can faithfully carry onto the packed output.
+#   * CET Shadow Stack (0x0001) is a return-edge protection. The freestanding
+#     stub keeps strict CALL/RET pairing and is linked /CETCOMPAT, so the
+#     resident stub code is shadow-stack-safe.
+#   * CET-IBT strict-mode (0x0004), set-context-IP-validation relaxed-mode
+#     (0x0010), and forward-edge CFI compatibility (0x0040) are preserved: the
+#     stub's four public entry points carry hand-written endbr64 landing pads
+#     (entry_thunks.asm, daedalus_x64_thunk.asm, daedalus_trampoline.asm) and
+#     its two address-taken C callbacks (tls_anchor::lethe_stub_tls_callback,
+#     memguard::memguard_veh) begin with the _endbr64 intrinsic. The stub is
+#     also compiled under MSVC with /CETIBT so any other address-taken C
+#     function emits a landing pad automatically. See docs/MITIGATION_PRESERVATION.md §1.
+SUPPORTED_EXTENDED_DLL_CHARACTERISTICS = (
+    IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT
+    | IMAGE_DLLCHARACTERISTICS_EX_CET_IBT_STRICT
+    | IMAGE_DLLCHARACTERISTICS_EX_CET_IBT_RELAXED
+    | IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT
+)
 
 
 def _parse_extended_dll_characteristics(
@@ -1328,6 +1405,118 @@ def _parse_volatile_metadata(
     )
 
 
+def _parse_dvrt(
+    *,
+    dynamic_reloc_va: int,
+    dynamic_reloc_offset: int,
+    dynamic_reloc_section: int,
+    image_base: int,
+    image_size: int,
+    sections: List[ParsedSection],
+) -> Optional[ParsedDVRT]:
+    """Resolve + validate + copy the Dynamic Value Relocation Table.
+
+    Returns ``None`` when all three input load-config DVRT fields are zero
+    (no DVRT present). Otherwise returns a :class:`ParsedDVRT` carrying the
+    verbatim blob (header + body) so the output assembler can emit it into
+    its own section without reinterpreting entry semantics.
+
+    The DVRT location is resolved in this order of preference:
+      1. (section_index, section_offset) pair — the modern encoding emitted
+         by recent MSVC linkers.
+      2. ``dynamic_reloc_va`` only — legacy encoding (VA, converted to RVA).
+
+    When both forms are populated they must agree on the resolved RVA;
+    disagreement is a malformed-image error.
+
+    Only the 8-byte wrapper ``IMAGE_DYNAMIC_RELOCATION_TABLE { Version; Size }``
+    is parsed. ``Version`` must be known (see :data:`_DVRT_KNOWN_VERSIONS`);
+    unknown versions fail closed because the loader may expand entry shape
+    between versions and the packer cannot promise a byte-identical
+    preservation covers semantics it has not seen. ``Size`` names the number
+    of body bytes that follow the header.
+    """
+    if (dynamic_reloc_va == 0
+            and dynamic_reloc_offset == 0
+            and dynamic_reloc_section == 0):
+        return None
+
+    # Resolve the DVRT RVA.
+    section_resolved_rva = 0
+    if dynamic_reloc_section:
+        if not 1 <= dynamic_reloc_section <= len(sections):
+            raise ValueError(
+                f"malformed load-config DynamicValueRelocTableSection: "
+                f"{dynamic_reloc_section} is outside the section table "
+                f"(1..{len(sections)})")
+        # PE sections are typically ordered by file-order, matching 1-based
+        # section index. The section table in a PE32+ is in file order; we
+        # mirror that here by indexing ``sections`` directly.
+        owner = sections[dynamic_reloc_section - 1]
+        if dynamic_reloc_offset >= max(owner.virtual_size, len(owner.raw)):
+            raise ValueError(
+                f"malformed load-config DynamicValueRelocTableOffset: "
+                f"offset 0x{dynamic_reloc_offset:X} is past the end of "
+                f"section {owner.name!r} (index {dynamic_reloc_section})")
+        section_resolved_rva = owner.rva + dynamic_reloc_offset
+
+    legacy_rva = 0
+    if dynamic_reloc_va:
+        legacy_rva = _load_config_va_to_rva(
+            dynamic_reloc_va,
+            image_base=image_base,
+            image_size=image_size,
+            sections=sections,
+            name="DynamicValueRelocTable",
+            width=8,
+        )
+
+    if section_resolved_rva and legacy_rva and section_resolved_rva != legacy_rva:
+        raise ValueError(
+            "malformed load-config DVRT: section+offset form resolves to RVA "
+            f"0x{section_resolved_rva:X} but legacy VA form resolves to RVA "
+            f"0x{legacy_rva:X}; the two must agree")
+
+    dvrt_rva = section_resolved_rva or legacy_rva
+    if dvrt_rva == 0:
+        raise ValueError(
+            "malformed load-config DVRT: at least one field is nonzero but "
+            "no RVA could be resolved")
+
+    header = _slice_at_rva(sections, dvrt_rva, 8, what="DVRT header")
+    declared_version, declared_size = struct.unpack("<II", header)
+    if declared_version not in _DVRT_KNOWN_VERSIONS:
+        raise ValueError(
+            f"unsupported DVRT version {declared_version}: known versions are "
+            f"{_DVRT_KNOWN_VERSIONS}")
+    if declared_size == 0:
+        # A zero-size DVRT is well-formed (header only, no entries). Preserve
+        # it: the loader will see an empty table and skip rewriting.
+        body = b""
+    else:
+        if declared_size > image_size:
+            raise ValueError(
+                f"malformed DVRT: declared size 0x{declared_size:X} exceeds "
+                f"image size 0x{image_size:X}")
+        body = _slice_at_rva(
+            sections, dvrt_rva + 8, declared_size, what="DVRT body")
+
+    blob = bytes(header) + body
+    if len(blob) != 8 + declared_size:
+        raise ValueError(
+            "DVRT blob length does not match declared size: "
+            f"len=0x{len(blob):X}, expected 0x{8 + declared_size:X}")
+
+    return ParsedDVRT(
+        blob=blob,
+        declared_version=declared_version,
+        declared_size=declared_size,
+        source_section_offset=dynamic_reloc_offset,
+        source_section_index=dynamic_reloc_section,
+        source_rva=dvrt_rva,
+    )
+
+
 def _parse_load_config(
     blob: bytes,
     directory_rva: int,
@@ -1618,8 +1807,19 @@ def _parse_load_config(
     unsupported = set()
     dynamic_present = bool(
         dynamic_reloc_va or dynamic_reloc_offset or dynamic_reloc_section)
-    if dynamic_present:
-        unsupported.add("dynamic_value_relocations")
+    # DVRT preservation: a well-formed DVRT envelope at a known version is
+    # preserved verbatim across the repack (see docs/MITIGATION_PRESERVATION.md
+    # §2). A malformed or unknown-version DVRT raises in :func:`_parse_dvrt`
+    # before this point, so reaching here with ``dynamic_present`` means the
+    # blob was successfully captured.
+    parsed_dvrt = _parse_dvrt(
+        dynamic_reloc_va=dynamic_reloc_va,
+        dynamic_reloc_offset=dynamic_reloc_offset,
+        dynamic_reloc_section=dynamic_reloc_section,
+        image_base=image_base,
+        image_size=image_size,
+        sections=sections,
+    ) if dynamic_present else None
     chpe_present = bool(chpe_va)
     if chpe_present:
         unsupported.add("chpe_metadata")
@@ -1629,8 +1829,12 @@ def _parse_load_config(
         or any(target.metadata and target.metadata[0] & 0x08
                for target in cf_targets)
     )
-    if code_integrity and any(code_integrity):
-        unsupported.add("code_integrity")
+    # CodeIntegrity preservation: 12-byte substructure (Flags/Catalog/
+    # CatalogOffset/Reserved) at load-config offset 148..160 flows through
+    # verbatim because ``build_live_load_config`` initializes the output
+    # ``data`` bytearray from the input ``load_config.raw`` and no shadow or
+    # emit_table write overlaps 148..160. See docs/MITIGATION_PRESERVATION.md
+    # §3.
     if (guard_flags & (_GUARD_RF_INSTRUMENTED | _GUARD_RF_ENABLE | _GUARD_RF_STRICT)
             or rf_failure_va or rf_failure_pointer_va or rf_verify_pointer_va):
         unsupported.add("return_flow_guard")
@@ -1642,7 +1846,6 @@ def _parse_load_config(
         unsupported.add("uma_function_pointers")
 
     for name, va in (
-        ("DynamicValueRelocTable", dynamic_reloc_va),
         ("CHPEMetadataPointer", chpe_va),
         ("GuardRFFailureRoutine", rf_failure_va),
         ("GuardRFFailureRoutineFunctionPointer", rf_failure_pointer_va),
@@ -1689,6 +1892,8 @@ def _parse_load_config(
         guard_xfg_table_dispatch_function_pointer_rva=xfg_table_dispatch_rva,
         cast_guard_os_determined_failure_mode_rva=cast_guard_rva,
         guard_memcpy_function_pointer_rva=guard_memcpy_rva,
+        dvrt=parsed_dvrt,
+        code_integrity_block=code_integrity,
     )
 
 
@@ -1821,17 +2026,12 @@ def analyze_pe(path: str) -> ParsedPE:
     unsupported = (
         extended_dll_characteristics & ~SUPPORTED_EXTENDED_DLL_CHARACTERISTICS)
     if unsupported:
-        labels = []
-        if unsupported & IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT:
-            labels.append("forward-edge CFI")
-        residual = unsupported & ~IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT
-        if residual:
-            labels.append(f"unknown bits 0x{residual:X}")
         raise ValueError(
-            "unsupported extended DLL characteristics would be stripped: "
-            + ", ".join(labels))
+            f"unsupported extended DLL characteristics would be stripped: "
+            f"unknown bits 0x{unsupported:X}")
     # Bits we can carry onto the packed output (re-emitted as an outer debug
-    # directory in assemble._serialize). Currently CET Shadow Stack.
+    # directory in assemble._serialize). Covers CET Shadow Stack and CET-IBT
+    # (strict/relaxed/forward-CFI).
     preserved_extended_dll_characteristics = (
         extended_dll_characteristics & SUPPORTED_EXTENDED_DLL_CHARACTERISTICS)
 

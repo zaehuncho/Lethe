@@ -65,7 +65,13 @@ ORIGINAL_ENTRY_RSP  EQU FRAME_SIZE + 48
 
 .code
 
+; Exported entry: reached from generated shims via `call daedalus_x64_enter_common`
+; which the linker patches as an RVA-relative CALL from the shim .text and from
+; GetProcAddress-resolved indirect calls from host code. CET-IBT (forward-edge
+; CFI) requires every indirect-call target start with `endbr64` (F3 0F 1E FA).
+; The pad is a NOP on pre-Tiger-Lake / pre-Zen-3 silicon.
 daedalus_x64_enter_common PROC FRAME
+    endbr64
     sub     rsp, FRAME_SIZE
     .allocstack FRAME_SIZE
     .endprolog

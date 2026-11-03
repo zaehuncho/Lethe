@@ -1,0 +1,533 @@
+openapi: 3.1.0
+info:
+  title: Lethe Attestation API
+  version: 1.0.0
+  summary: Hybrid licensing attestation layer on top of Shard v3.
+  description: >
+    Real-time authority layer for Lethe-protected first-party executables.
+    The Device Shard (Shard v3) is the offline identity anchor; this API issues
+    short-lived server-signed Session Tokens (LST1) via a challenge/response
+    protocol. See docs/ATTESTATION_HYBRID_DESIGN.md for the architecture and
+    docs/ATTESTATION_THREAT_MODEL.md for the threat model.
+    Apache-2.0, Copyright (c) 2026 zaehuncho.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+  contact:
+    name: Lethe licensing
+servers:
+  - url: https://attest.example.com
+    description: Production attestation endpoint (certificate-pinned by the client)
+
+tags:
+  - name: attest
+    description: Challenge/response token issuance and refresh.
+  - name: admin
+    description: Operator-only revocation.
+  - name: ops
+    description: Health and version.
+
+paths:
+  /api/attest/v1/challenge:
+    post:
+      tags: [attest]
+      operationId: requestChallenge
+      summary: Request a challenge
+      description: >
+        Returns a single-use nonce, the authoritative server time, the intended
+        policy hash, and a server Ed25519 signature over the challenge so the
+        client can reject injected or forged challenges before signing anything.
+      security:
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChallengeRequest'
+      responses:
+        '200':
+          description: Challenge issued.
+          headers:
+            X-Lethe-Request-Id: { $ref: '#/components/headers/RequestId' }
+            RateLimit-Limit: { $ref: '#/components/headers/RateLimitLimit' }
+            RateLimit-Remaining: { $ref: '#/components/headers/RateLimitRemaining' }
+            RateLimit-Reset: { $ref: '#/components/headers/RateLimitReset' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChallengeResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '5XX': { $ref: '#/components/responses/ServerError' }
+
+  /api/attest/v1/respond:
+    post:
+      tags: [attest]
+      operationId: submitResponse
+      summary: Submit a challenge response; obtain a session token
+      description: >
+        The client submits the signed response (device_shard_hash,
+        hwid_vector_hash, process_fingerprint, runtime signals, Ed25519 device
+        signature). On full validation the server returns a base64url LST1
+        session token plus the policy bundle. Anomalies return a rechallenge
+        directive or an anomaly rejection. Used for both first attest and refresh.
+      security:
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RespondRequest'
+      responses:
+        '200':
+          description: Token issued.
+          headers:
+            X-Lethe-Request-Id: { $ref: '#/components/headers/RequestId' }
+            RateLimit-Limit: { $ref: '#/components/headers/RateLimitLimit' }
+            RateLimit-Remaining: { $ref: '#/components/headers/RateLimitRemaining' }
+            RateLimit-Reset: { $ref: '#/components/headers/RateLimitReset' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RespondSuccess'
+        '409':
+          description: >
+            Rechallenge required (soft anomaly or stale nonce). The client should
+            immediately request a new challenge and retry once.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RechallengeDirective'
+        '403':
+          description: Anomaly rejection or revoked shard/session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnomalyRejection'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: Signature, nonce, or shard verification failed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '5XX': { $ref: '#/components/responses/ServerError' }
+
+  /api/attest/v1/revoke:
+    post:
+      tags: [admin]
+      operationId: revokeSessions
+      summary: Force-revoke session tokens for a license
+      description: >
+        Operator-only. Marks all active sessions for a license_id (optionally a
+        single device_shard_hash) revoked, and optionally revokes the shard
+        itself (which, per design §9, kills attestation authority for every
+        clone). Cached tokens still expire on their own TTL; no further refresh
+        is granted.
+      security:
+        - adminBearer: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeRequest'
+      responses:
+        '200':
+          description: Revocation applied.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeResult'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: Missing or invalid admin credential.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: Admin credential lacks revoke scope.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '5XX': { $ref: '#/components/responses/ServerError' }
+
+  /api/attest/v1/health:
+    get:
+      tags: [ops]
+      operationId: getHealth
+      summary: Version and status
+      security:
+        - {}
+      responses:
+        '200':
+          description: Service healthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          description: Service degraded or a dependency is down.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+
+components:
+  securitySchemes:
+    adminBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Operator bearer token with the attest:revoke scope.
+
+  parameters:
+    RequestId:
+      name: X-Lethe-Request-Id
+      in: header
+      required: false
+      description: >
+        Correlation id of the form "<token_id>.<step>" tying issue/verify/refresh
+        together (design §6.3). If omitted on the first challenge the server mints one.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}\.[0-9]+$'
+
+  headers:
+    RequestId:
+      description: Echoed/assigned correlation id.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}\.[0-9]+$'
+    RateLimitLimit:
+      description: Requests permitted in the current window (RFC 9239 style).
+      schema: { type: integer, minimum: 0 }
+    RateLimitRemaining:
+      description: Requests remaining in the current window.
+      schema: { type: integer, minimum: 0 }
+    RateLimitReset:
+      description: Seconds until the window resets.
+      schema: { type: integer, minimum: 0 }
+    RetryAfter:
+      description: Seconds the client must wait before retrying.
+      schema: { type: integer, minimum: 0 }
+
+  schemas:
+    Hash256:
+      type: string
+      description: Lowercase hex SHA-256 (32 bytes).
+      pattern: '^[0-9a-f]{64}$'
+    Bytes16Hex:
+      type: string
+      description: Lowercase hex 16-byte identifier.
+      pattern: '^[0-9a-f]{32}$'
+    Bytes32Hex:
+      type: string
+      description: Lowercase hex 32-byte value (nonce, build-id).
+      pattern: '^[0-9a-f]{64}$'
+    Ed25519SignatureB64:
+      type: string
+      description: Ed25519 signature, 64 bytes, base64url without padding.
+      pattern: '^[A-Za-z0-9_-]{86}$'
+    UnixMs:
+      type: integer
+      format: int64
+      description: Milliseconds since the Unix epoch.
+      minimum: 0
+    LicenseId:
+      type: string
+      description: Canonical ASCII license identifier (KR2 identifier grammar).
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+    Tier:
+      type: string
+      enum: [consumer, pro, enterprise]
+
+    ChallengeRequest:
+      type: object
+      additionalProperties: false
+      required: [license_id, device_shard_hash, protocol_version]
+      properties:
+        protocol_version:
+          type: integer
+          const: 1
+        license_id: { $ref: '#/components/schemas/LicenseId' }
+        device_shard_hash:
+          allOf: [{ $ref: '#/components/schemas/Hash256' }]
+          description: SHA-256 of the in-use device shard (Shard v3 §1).
+        client_time: { $ref: '#/components/schemas/UnixMs' }
+
+    ChallengeResponse:
+      type: object
+      additionalProperties: false
+      required: [challenge_id, nonce, server_time, policy_hash, server_signature, nonce_ttl_s]
+      properties:
+        challenge_id: { $ref: '#/components/schemas/Bytes16Hex' }
+        nonce:
+          allOf: [{ $ref: '#/components/schemas/Bytes32Hex' }]
+          description: Single-use CSPRNG nonce; replay defense.
+        server_time: { $ref: '#/components/schemas/UnixMs' }
+        policy_hash:
+          allOf: [{ $ref: '#/components/schemas/Hash256' }]
+          description: SHA-256 of the policy bundle the server intends to issue.
+        previous_rtt_ms:
+          type: integer
+          minimum: 0
+          description: Last observed round-trip for this device (0 if unknown).
+        nonce_ttl_s:
+          type: integer
+          minimum: 1
+          description: Seconds the nonce remains valid.
+        server_signature:
+          allOf: [{ $ref: '#/components/schemas/Ed25519SignatureB64' }]
+          description: Server session-key Ed25519 signature over the challenge.
+
+    ProcessFingerprint:
+      type: object
+      additionalProperties: false
+      required: [combined, stub_build_id, orion_build_id, manifest_hash]
+      properties:
+        combined:
+          allOf: [{ $ref: '#/components/schemas/Hash256' }]
+          description: SHA-256(stub_build_id || orion_build_id || manifest_hash).
+        stub_build_id: { $ref: '#/components/schemas/Bytes32Hex' }
+        orion_build_id: { $ref: '#/components/schemas/Bytes32Hex' }
+        manifest_hash: { $ref: '#/components/schemas/Bytes32Hex' }
+
+    MemguardHealth:
+      type: object
+      additionalProperties: false
+      required: [active_pages, total_pages]
+      properties:
+        active_pages: { type: integer, minimum: 0 }
+        total_pages: { type: integer, minimum: 1 }
+
+    RespondRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - challenge_id
+        - nonce
+        - device_shard_hash
+        - hwid_vector_hash
+        - process_fingerprint
+        - running_pid_count
+        - memguard_health
+        - tamperguard_status
+        - client_time
+        - device_signature
+      properties:
+        challenge_id: { $ref: '#/components/schemas/Bytes16Hex' }
+        nonce:
+          allOf: [{ $ref: '#/components/schemas/Bytes32Hex' }]
+          description: Echo of the challenge nonce.
+        device_shard_hash: { $ref: '#/components/schemas/Hash256' }
+        hwid_vector_hash:
+          allOf: [{ $ref: '#/components/schemas/Hash256' }]
+          description: SHA-256 of the current HWID vector (Shard v3 §2).
+        process_fingerprint: { $ref: '#/components/schemas/ProcessFingerprint' }
+        running_pid_count:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          description: Live processes of this protected image.
+        memguard_health: { $ref: '#/components/schemas/MemguardHealth' }
+        tamperguard_status:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          description: Bitfield (anti-debug/anti-dump/bind/process-hardening state).
+        client_time: { $ref: '#/components/schemas/UnixMs' }
+        device_signature:
+          allOf: [{ $ref: '#/components/schemas/Ed25519SignatureB64' }]
+          description: Ed25519 device-key signature over the canonical response fields.
+
+    RespondSuccess:
+      type: object
+      additionalProperties: false
+      required: [session_token, token_id, tier, issued_at, expires_at, refresh_after, policy_bundle]
+      properties:
+        session_token:
+          type: string
+          description: base64url (no padding) of the 256-byte LST1 token.
+          pattern: '^[A-Za-z0-9_-]{342,344}$'
+        token_id: { $ref: '#/components/schemas/Bytes16Hex' }
+        tier: { $ref: '#/components/schemas/Tier' }
+        issued_at: { $ref: '#/components/schemas/UnixMs' }
+        expires_at: { $ref: '#/components/schemas/UnixMs' }
+        refresh_after: { $ref: '#/components/schemas/UnixMs' }
+        policy_bundle: { $ref: '#/components/schemas/PolicyBundle' }
+
+    PolicyBundle:
+      type: object
+      description: >
+        The policy in force for this token. policy_hash in the LST1 token is the
+        SHA-256 of the canonical serialization of this object.
+      additionalProperties: false
+      required: [policy_hash, tier, ttl_s, grace_s, seat_count, feature_gates, observe_only]
+      properties:
+        policy_hash: { $ref: '#/components/schemas/Hash256' }
+        tier: { $ref: '#/components/schemas/Tier' }
+        ttl_s:
+          type: integer
+          minimum: 60
+          description: Token hard TTL in seconds.
+        grace_s:
+          type: integer
+          minimum: 0
+          description: Grace window in seconds after expiry.
+        seat_count:
+          type: integer
+          minimum: 1
+          description: Licensed concurrent devices (sharing detection, §7).
+        observe_only:
+          type: boolean
+          description: When true, nothing is ever blocked (rollout P1-P4).
+        feature_gates:
+          type: array
+          description: Named sensitive features this token authorizes.
+          items:
+            type: string
+            pattern: '^[A-Za-z0-9._:-]{1,64}$'
+
+    RechallengeDirective:
+      type: object
+      additionalProperties: false
+      required: [code, message, retry]
+      properties:
+        code:
+          type: string
+          enum: [rechallenge_stale_nonce, rechallenge_clock_skew, rechallenge_anomaly]
+        message: { type: string }
+        retry:
+          type: boolean
+          const: true
+        detector:
+          type: string
+          enum: [velocity, geo, fingerprint, hwid_delta, none]
+
+    AnomalyRejection:
+      type: object
+      additionalProperties: false
+      required: [code, message, detector]
+      properties:
+        code:
+          type: string
+          enum: [revoked_shard, revoked_session, anomaly_reject, fingerprint_unknown, shard_mismatch]
+        message: { type: string }
+        detector:
+          type: string
+          enum: [velocity, geo, fingerprint, hwid_delta, sharing, none]
+        support_reference:
+          type: string
+          description: Opaque reference an end user can quote to support.
+
+    RevokeRequest:
+      type: object
+      additionalProperties: false
+      required: [license_id, reason]
+      properties:
+        license_id: { $ref: '#/components/schemas/LicenseId' }
+        device_shard_hash:
+          allOf: [{ $ref: '#/components/schemas/Hash256' }]
+          description: Optional; restrict revocation to one device.
+        revoke_shard:
+          type: boolean
+          default: false
+          description: Also revoke the shard itself (kills attestation authority for all clones).
+        reason:
+          type: string
+          minLength: 3
+          maxLength: 256
+
+    RevokeResult:
+      type: object
+      additionalProperties: false
+      required: [license_id, sessions_revoked, shard_revoked, request_id]
+      properties:
+        license_id: { $ref: '#/components/schemas/LicenseId' }
+        sessions_revoked:
+          type: integer
+          minimum: 0
+        shard_revoked:
+          type: boolean
+        request_id:
+          type: string
+
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status, version, protocol_version, time]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, down]
+        version:
+          type: string
+          description: Service build version.
+        protocol_version:
+          type: integer
+          const: 1
+        time: { $ref: '#/components/schemas/UnixMs' }
+        dependencies:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [ok, degraded, down]
+
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          enum:
+            - bad_request
+            - unauthorized
+            - forbidden
+            - not_found
+            - rate_limited
+            - server_error
+            - signature_invalid
+            - nonce_invalid
+            - shard_mismatch
+        message: { type: string }
+        request_id: { type: string }
+
+  responses:
+    BadRequest:
+      description: Malformed or schema-invalid request.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Unknown license_id or device_shard_hash.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    TooManyRequests:
+      description: Rate limit exceeded (design §6.1).
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+        RateLimit-Limit: { $ref: '#/components/headers/RateLimitLimit' }
+        RateLimit-Remaining: { $ref: '#/components/headers/RateLimitRemaining' }
+        RateLimit-Reset: { $ref: '#/components/headers/RateLimitReset' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ServerError:
+      description: Internal error; client should keep the current token and retry on backoff.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

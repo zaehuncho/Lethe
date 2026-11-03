@@ -24,6 +24,7 @@ add_library(lethe_stub_x64 SHARED
     src/daedalus_trampoline.asm
     src/daedalus_x64_thunk.asm
     src/entry_thunks.asm
+    src/cet_wrappers.asm
     src/miniz.c
     src/chkstk.asm
 )
@@ -53,10 +54,17 @@ endif()
 # .text relocations and does not alter .text content -- it only emits the
 # IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS (type 20) debug entry with the CET
 # Shadow Stack bit -- so the .text key-binding hash and reloc-free invariant
-# are preserved. This lets the packer preserve a source binary's CET Shadow
-# Stack declaration instead of failing closed. (Forward-edge CFI / IBT, bit
-# 0x40, is deliberately NOT declared: it needs endbr64 landing pads the
-# freestanding stub does not emit.)
+# are preserved.
+#
+# Forward-edge CFI (CET-IBT) is now preserved too. The four public ASM entry
+# points (entry_thunks.asm::StubExeEntry, StubDllMain;
+# daedalus_x64_thunk.asm::daedalus_x64_enter_common;
+# daedalus_trampoline.asm::daedalus_trampoline_call) carry hand-written
+# endbr64 landing pads, and the two address-taken C callbacks
+# (tls_anchor::lethe_stub_tls_callback, memguard::memguard_veh) start with
+# LETHE_ENDBR64() from stub_intrin.h. See packer/pe_analyze.py
+# SUPPORTED_EXTENDED_DLL_CHARACTERISTICS and docs/MITIGATION_PRESERVATION.md §1
+# for the preservation contract.
 target_link_options(lethe_stub_x64 PRIVATE
     /NODEFAULTLIB
     /NOENTRY
@@ -64,6 +72,7 @@ target_link_options(lethe_stub_x64 PRIVATE
     /NXCOMPAT
     /HIGHENTROPYVA
     /CETCOMPAT
+    /CETIBT
     /EXPORT:daedalus_x64_enter_common
     /EXPORT:StubExeEntry
     /EXPORT:StubDllMain

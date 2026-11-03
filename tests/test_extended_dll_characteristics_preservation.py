@@ -1,11 +1,11 @@
-"""Regression coverage for CET Shadow Stack (extended DLL characteristics)
-preservation across the pack.
+"""Regression coverage for extended DLL characteristics preservation across
+the pack (CET Shadow Stack + CET-IBT family).
 
 The packer previously failed closed on any IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
 bit because it emitted no outer debug directory. It now re-declares the bits it
-can honour (CET Shadow Stack) by synthesizing a minimal outer debug directory,
-still fails closed on bits it cannot back (forward-edge CFI / IBT), and refuses
-to declare a bit the resident stub image itself does not carry.
+can honour by synthesizing a minimal outer debug directory, refuses to declare
+a bit the resident stub image itself does not carry, and still fails closed on
+genuinely unsupported bits.
 """
 from __future__ import annotations
 
@@ -43,13 +43,39 @@ def _rva_to_off(data: bytes, rva: int) -> int:
 # ---------------------------------------------------------------------------
 # policy constants
 # ---------------------------------------------------------------------------
-def test_supported_mask_is_cet_only() -> None:
+def test_supported_mask_covers_cet_shadow_stack_and_cet_ibt_family() -> None:
     assert pe_analyze.IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT == 0x0001
+    assert pe_analyze.IMAGE_DLLCHARACTERISTICS_EX_CET_IBT_STRICT == 0x0004
+    assert pe_analyze.IMAGE_DLLCHARACTERISTICS_EX_CET_IBT_RELAXED == 0x0010
     assert pe_analyze.IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT == 0x0040
-    # CET Shadow Stack is honoured; forward-edge CFI (IBT) is not.
-    assert pe_analyze.SUPPORTED_EXTENDED_DLL_CHARACTERISTICS == 0x0001
-    assert not (pe_analyze.SUPPORTED_EXTENDED_DLL_CHARACTERISTICS
-                & pe_analyze.IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT)
+
+    # CET Shadow Stack (0x1) is still honoured. The CET-IBT family (0x4 strict,
+    # 0x10 relaxed, 0x40 forward-CFI) is honoured now that the stub's four public
+    # ASM entries + two address-taken C callbacks carry endbr64 landing pads.
+    assert pe_analyze.SUPPORTED_EXTENDED_DLL_CHARACTERISTICS == 0x55
+    for bit in (0x0001, 0x0004, 0x0010, 0x0040):
+        assert pe_analyze.SUPPORTED_EXTENDED_DLL_CHARACTERISTICS & bit, (
+            f"bit 0x{bit:04X} must be in the supported mask")
+
+
+def test_unknown_extended_bits_still_fail_closed() -> None:
+    # A bit outside the supported mask must still raise; the preservation
+    # expansion does not become a silent accept-all for unknown mitigations.
+    import struct
+    section_rva = 0x1000
+    debug_size = pe_analyze._IMAGE_DEBUG_DIRECTORY.size
+    raw = bytearray(debug_size + 4)
+    struct.pack_into(
+        "<IIHHIIII", raw, 0,
+        0, 0, 0, 0, 20, 4, section_rva + debug_size, 0,
+    )
+    struct.pack_into("<I", raw, debug_size, 0x80000000)  # unknown bit
+    section = pe_analyze.ParsedSection(
+        ".rdata", section_rva, len(raw), bytes(raw), 0x40000040)
+    bits = pe_analyze._parse_extended_dll_characteristics(
+        bytes(raw[:debug_size]), image_size=0x3000, sections=[section])
+    unsupported = bits & ~pe_analyze.SUPPORTED_EXTENDED_DLL_CHARACTERISTICS
+    assert unsupported == 0x80000000
 
 
 # ---------------------------------------------------------------------------

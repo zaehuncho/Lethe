@@ -170,11 +170,30 @@ def test_oversize_tls_template_is_rejected_before_assembly() -> None:
 
 
 def test_memguard_dll_does_not_join_a_worker_from_dllmain() -> None:
+    """memguard_shutdown may be called from release_dll_runtime (DLL
+    PROCESS_DETACH) under the Windows loader lock. An INFINITE join of a
+    worker thread from DllMain is a classic deadlock antipattern. The
+    opt-in cooperative-sweep worker is allowed, but its shutdown MUST use
+    a bounded wait (``WaitForSingleObjectEx(..., 500, FALSE)``) so the
+    detach completes even if the worker is momentarily blocked, and the
+    worker's loop MUST check ``g_ctx`` on each iteration so it exits on
+    its own after the shutdown nulls the context."""
     guard = _read(SRC / "memguard.c")
 
-    assert "CreateThread(" not in guard
-    assert "WaitForSingleObject(" not in guard
+    # Rejected primitive name from the unsafe re-encryption design.
     assert "reenc_thread" not in guard
+
+    # The only CreateThread is the opt-in sweep worker — exactly one, inside
+    # memguard_evict_idle_cooperative, which hosts call explicitly (NEVER
+    # from DllMain).
+    assert guard.count("CreateThread(") == 1
+    assert "mg_sweep_worker" in guard
+
+    # Infinite joins are banned (would deadlock under loader lock); only the
+    # bounded alertable wait is permitted.
+    assert "WaitForSingleObject(ctx->sweep_worker, INFINITE)" not in guard
+    assert "WaitForSingleObject(ctx->sweep_worker, " not in guard
+    assert "WaitForSingleObjectEx(ctx->sweep_worker, 500, FALSE)" in guard
 
 
 @pytest.mark.parametrize("option", ["memory_guard", "process_hardening"])

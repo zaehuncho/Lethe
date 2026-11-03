@@ -35,8 +35,10 @@ sibling ``packer/`` package imports cleanly in either mode.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
+from datetime import datetime, timezone
 
 # --- import bootstrap ------------------------------------------------------
 # lethe.py lives at lethe.py and the ``packer``
@@ -181,6 +183,71 @@ def _virtualization_tail_exit(value: str) -> tuple[int, int, int, str]:
         _virtualization_integer("tail-exit target RVA", parts[2]),
         parts[3].strip(),
     )
+
+
+def _llvm_obf_level_type(value: str) -> int:
+    try:
+        level = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"--llvm-obf-level must be an integer 0-3, got {value!r}")
+    if not 0 <= level <= 3:
+        raise argparse.ArgumentTypeError(
+            f"--llvm-obf-level must be between 0 and 3, got {level}")
+    return level
+
+
+def _llvm_obf_seed_type(value: str) -> str:
+    seed = value.strip()
+    if not seed or "\0" in seed:
+        raise argparse.ArgumentTypeError("--llvm-obf-seed must be a nonempty string")
+    return seed
+
+
+def _find_llvm_obf_plugin(script_dir: str) -> "str | None":
+    """Locate the compiled Lethe LLVM obfuscation pass plugin.
+
+    Checked locations, in order: the tracked prebuilt directory and the local
+    CMake build output (``obfuscation/BUILD.md``), including the per-config
+    subdirectory a Visual Studio generator produces. Returns the first plugin
+    file found, or ``None`` if the plugin has not been built yet.
+    """
+    names = ("LetheObfuscation.dll", "LetheObfuscation.so", "LetheObfuscation.dylib")
+    search_dirs = (
+        os.path.join(script_dir, "stub", "prebuilt"),
+        os.path.join(script_dir, "obfuscation", "build"),
+        os.path.join(script_dir, "obfuscation", "build", "Release"),
+        os.path.join(script_dir, "obfuscation", "build", "Debug"),
+    )
+    for base in search_dirs:
+        for name in names:
+            candidate = os.path.join(base, name)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _record_llvm_obf_hint(script_dir: str, level: int, seed: "str | None") -> str:
+    """Write a one-line compile-time LLVM obfuscation hint.
+
+    Lethe packs an already-compiled binary; it never invokes clang/clang-cl
+    itself. This just records, for the build pipeline that compiles the
+    source *before* Lethe packs it, which ``LETHE_OBF_LEVEL``/
+    ``LETHE_OBF_SEED`` the operator intends to use next -- see
+    ``obfuscation/BUILD.md``.
+    """
+    build_dir = os.path.join(script_dir, "obfuscation", "build")
+    os.makedirs(build_dir, exist_ok=True)
+    record = {
+        "level": level,
+        "seed": seed,
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    out_path = os.path.join(build_dir, "last_obf.json")
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True))
+        fh.write("\n")
+    return out_path
 
 
 def _validate_cli_virtualization_specs(
@@ -367,6 +434,30 @@ def build_parser() -> argparse.ArgumentParser:
               "unproven; required for selected-function virtualization"),
     )
     parser.add_argument(
+        "--llvm-obf-level",
+        type=_llvm_obf_level_type,
+        default=None,
+        metavar="N",
+        help=(
+            "record a compile-time LLVM obfuscation intensity (0-3) for the "
+            "obfuscation/src/LetheObfuscation.cpp pass plugin; Lethe packs an "
+            "already-compiled binary and does not apply this itself -- see "
+            "obfuscation/BUILD.md. Requires the plugin to already be built "
+            "in stub/prebuilt/ or obfuscation/build/"
+        ),
+    )
+    parser.add_argument(
+        "--llvm-obf-seed",
+        type=_llvm_obf_seed_type,
+        default=None,
+        metavar="HEX",
+        help=(
+            "record the per-build LLVM obfuscation seed (0x-hex, decimal, or "
+            "any string) alongside --llvm-obf-level; same compile-time-hint "
+            "contract, see obfuscation/BUILD.md"
+        ),
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="stream stub/builder progress and print the raw result fields",
@@ -431,6 +522,26 @@ def main(argv: "list[str] | None" = None) -> int:
     if not os.path.isfile(args.input):
         print(f"error: input file not found: {args.input}", file=sys.stderr)
         return EXIT_USAGE
+    if args.llvm_obf_level is not None or args.llvm_obf_seed is not None:
+        plugin_path = _find_llvm_obf_plugin(_SCRIPT_DIR)
+        if plugin_path is None:
+            print(
+                "error: --llvm-obf-level/--llvm-obf-seed requires the compiled "
+                "LetheObfuscation pass plugin in stub/prebuilt/ or "
+                "obfuscation/build/ -- build it first, see "
+                "obfuscation/BUILD.md", file=sys.stderr)
+            return EXIT_USAGE
+        obf_level = args.llvm_obf_level if args.llvm_obf_level is not None else 1
+        record_path = _record_llvm_obf_hint(_SCRIPT_DIR, obf_level, args.llvm_obf_seed)
+        seed_note = f", seed={args.llvm_obf_seed}" if args.llvm_obf_seed else ""
+        print(
+            f"note: recorded compile-time LLVM obfuscation hint "
+            f"(level={obf_level}{seed_note}) to {record_path}. Lethe packs an "
+            f"already-compiled binary -- apply this at your NEXT clang/clang-cl "
+            f"build, e.g. clang-cl /O2 -fpass-plugin={plugin_path} "
+            f"-mllvm -lethe-obf-level={obf_level}"
+            + (f" -mllvm -lethe-seed={args.llvm_obf_seed}" if args.llvm_obf_seed else "")
+        )
     if args.dll and not args.enable_experimental_dll:
         print("error: --dll requires --enable-experimental-dll; DLL packing is "
               "not release-approved", file=sys.stderr)

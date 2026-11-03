@@ -205,20 +205,70 @@ def test_eh_continuation_targets_are_exact_but_need_not_be_code_aligned() -> Non
         0x1033, 0x1045)
 
 
-def test_dynamic_reloc_and_chpe_are_unsupported_while_xfg_slots_are_inventory() -> None:
+def test_dvrt_well_formed_envelope_is_preserved_not_unsupported() -> None:
+    """DVRT with a known-version header (post-§2 preservation) populates
+    ``ParsedLoadConfig.dvrt`` and is NOT marked as an unsupported feature."""
+    blob, sections = _fixture()
+    section = sections[0]
+    section_raw = bytearray(section.raw)
+    # Write a well-formed DVRT header (version=1, size=0) at section-local
+    # offset 0x1600 (RVA 0x1000 + 0x1600 = 0x2600) so the parser can resolve
+    # the blob location pointed at by DynamicValueRelocTable.
+    dvrt_header_offset = 0x2600 - section.rva
+    struct.pack_into("<II", section_raw, dvrt_header_offset, 1, 0)
+    patched_sections = [pe_analyze.ParsedSection(
+        section.name, section.rva, section.virtual_size,
+        bytes(section_raw), section.characteristics)]
+
+    with_dvrt = bytearray(blob)
+    struct.pack_into("<Q", with_dvrt, 192, IMAGE_BASE + 0x2600)
+    parsed = _parse(bytes(with_dvrt), patched_sections)
+
+    assert parsed.dynamic_value_relocations_present is True
+    assert parsed.dvrt is not None
+    assert parsed.dvrt.declared_version == 1
+    assert parsed.dvrt.declared_size == 0
+    assert parsed.dvrt.source_rva == 0x2600
+    assert parsed.dvrt.blob == struct.pack("<II", 1, 0)
+    assert "dynamic_value_relocations" not in parsed.unsupported_features
+
+
+def test_dvrt_unknown_version_fails_closed() -> None:
+    """A DVRT at an unknown version is rejected at parse time: the
+    preservation path cannot promise a byte-identical blob covers semantics
+    the loader may rework between versions."""
+    blob, sections = _fixture()
+    section = sections[0]
+    section_raw = bytearray(section.raw)
+    dvrt_header_offset = 0x2600 - section.rva
+    # Version 7 — not in _DVRT_KNOWN_VERSIONS = (1, 2).
+    struct.pack_into("<II", section_raw, dvrt_header_offset, 7, 0)
+    patched_sections = [pe_analyze.ParsedSection(
+        section.name, section.rva, section.virtual_size,
+        bytes(section_raw), section.characteristics)]
+
+    with_bad_dvrt = bytearray(blob)
+    struct.pack_into("<Q", with_bad_dvrt, 192, IMAGE_BASE + 0x2600)
+    with pytest.raises(ValueError, match="unsupported DVRT version"):
+        _parse(bytes(with_bad_dvrt), patched_sections)
+
+
+def test_chpe_remains_unsupported_while_xfg_slots_are_inventory() -> None:
+    """CHPE (ARM64EC hybrid metadata) stays fail-closed per §5 of the
+    preservation spec; XFG function-pointer slots are inventoried, not
+    rejected."""
     blob, sections = _fixture()
     unsupported = bytearray(blob)
-    struct.pack_into("<Q", unsupported, 192, IMAGE_BASE + 0x2600)
+    # CHPE present (ARM64EC hybrid), XFG check pointer populated.
     struct.pack_into("<Q", unsupported, 200, IMAGE_BASE + 0x2700)
     struct.pack_into("<Q", unsupported, 280, IMAGE_BASE + 0x2420)
     parsed = _parse(bytes(unsupported), sections)
 
-    assert parsed.dynamic_value_relocations_present is True
     assert parsed.chpe_metadata_present is True
     assert parsed.xfg_present is True
-    assert {"dynamic_value_relocations", "chpe_metadata"} <= set(
-        parsed.unsupported_features)
+    assert "chpe_metadata" in parsed.unsupported_features
     assert "xfg" not in parsed.unsupported_features
+    assert "dynamic_value_relocations" not in parsed.unsupported_features
     assert parsed.guard_xfg_check_function_pointer_rva == 0x2420
 
     xfg_enabled = bytearray(blob)

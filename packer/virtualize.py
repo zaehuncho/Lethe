@@ -274,9 +274,23 @@ def _next_generated_rvas(parsed: pe_analyze.ParsedPE, function_count: int) -> tu
         *(_section_end(section) for section in parsed.sections),
     )
     text_rva = _align(image_end, SECTION_ALIGNMENT)
-    predicted_text_size = _align(
-        function_count * win64_thunk.THUNK_CODE_SIZE, 16
-    )
+    load_config = getattr(parsed, "load_config", None)
+    if load_config is not None and load_config.xfg_present:
+        # /GUARD:XFG inputs reserve an 8-byte pre-prologue hash slot before
+        # each 16-byte-aligned thunk so the source-lifted XFG function hash can
+        # be re-emitted at ``thunk_rva - 8`` (see
+        # ``plan.compile_virtualization_manifest`` with reserve_xfg_hash_slots
+        # and ``_build_generated_sections``). Each thunk occupies
+        # ``THUNK_CODE_SIZE + 8`` bytes; one extra 16-byte lead-in keeps the
+        # first thunk 16-aligned while still leaving its 8-byte slot inside the
+        # section. Non-XFG inputs keep the original packed layout byte-for-byte.
+        predicted_text_size = _align(
+            function_count * (win64_thunk.THUNK_CODE_SIZE + 8) + 8, 16
+        )
+    else:
+        predicted_text_size = _align(
+            function_count * win64_thunk.THUNK_CODE_SIZE, 16
+        )
     data_rva = _align(text_rva + predicted_text_size, SECTION_ALIGNMENT)
     if data_rva >= 0x1_0000_0000:
         raise _fail("generated section placement exceeds the PE RVA space")
@@ -339,6 +353,9 @@ def _compile_manifest(
         )
         return envelope, program_id
 
+    xfg_present = bool(
+        parsed.load_config is not None and parsed.load_config.xfg_present
+    )
     common_args = dict(
         rolling=rolling,
         rolling_seed=rolling_seed,
@@ -350,6 +367,11 @@ def _compile_manifest(
         source_exception_metadata=source_exceptions,
         require_source_exception_metadata=True,
         program_sealer=seal_program,
+        # Reserve the 8-byte pre-prologue XFG hash slot before each thunk so
+        # ``_build_generated_sections`` can re-emit the lifted source hash at
+        # ``thunk_rva - 8``. The reservation must agree with the text-region
+        # sizing in ``_next_generated_rvas`` (both key off ``xfg_present``).
+        reserve_xfg_hash_slots=xfg_present,
     )
     try:
         sizing = plan.compile_virtualization_manifest(
@@ -629,8 +651,39 @@ def _build_generated_sections(
         manifest.generated_data_size,
     )
     dir64_targets = []
+    xfg_present = bool(
+        parsed.load_config is not None and parsed.load_config.xfg_present
+    )
+    xfg_hashes = (
+        parsed.generated_cfg_xfg_hashes if xfg_present else {}
+    )
     for function in manifest.functions:
         thunk_rva = _validate_function_artifacts(function, manifest)
+        if xfg_present:
+            # /GUARD:XFG emit: re-place the source-lifted 8-byte XFG function
+            # hash in the pre-prologue slot at ``thunk_rva - 8`` so a Windows
+            # XFG dispatcher that validates at the generated thunk RVA (rather
+            # than the preserved source tombstone) sees the source-compatible
+            # hash. The reserved layout (see ``_next_generated_rvas`` and
+            # ``plan.compile_virtualization_manifest``) guarantees the slot is
+            # inside the section's RX bytes and does not overlap thunk code.
+            hash_bytes = xfg_hashes.get(thunk_rva, b"")
+            if not hash_bytes:
+                raise _fail(
+                    "source /GUARD:XFG is enabled but no lifted 8-byte XFG "
+                    "function hash is available for generated thunk RVA "
+                    f"0x{thunk_rva:X}"
+                )
+            if len(hash_bytes) != cfg_preservation._XFG_HASH_SIZE:
+                raise _fail(
+                    f"lifted XFG hash for generated thunk RVA 0x{thunk_rva:X} "
+                    f"is not {cfg_preservation._XFG_HASH_SIZE} bytes"
+                )
+            writer.place(
+                thunk_rva - cfg_preservation._XFG_HASH_SIZE,
+                hash_bytes,
+                f"{function.name} xfg hash",
+            )
         writer.place(thunk_rva, function.thunk_template, function.thunk_symbol)
         writer.place(function.program_rva, function.program, f"{function.name} program")
         writer.place(

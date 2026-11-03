@@ -183,6 +183,66 @@ void memguard_shutdown(void);
 int memguard_verify_active_pages(void);
 
 /*
+ * Memguard activation telemetry (read-only, non-mutating).
+ *
+ * Fills ``stats_out`` with the current page-state counters so a long-running
+ * host can measure how quickly its binary activates native pages and whether
+ * the module is approaching the stated monotonic residual limit (every native
+ * page eventually plaintext + RX in a sufficiently long run). Returns nonzero
+ * when memguard is installed and the counts are valid; 0 when memguard is not
+ * installed (the stats are then zero-initialised).
+ *
+ * Counts are gathered under the existing memguard lock and are an atomic
+ * snapshot. Caller owns the struct; no allocation. See
+ * ``docs/MEMGUARD_CYCLING_DESIGN.md`` for the opt-in cooperative-sweep plan
+ * that uses these counters to decide when to pay the suspend-all jitter.
+ */
+typedef struct MemGuardStats {
+    uint32_t total_pages;      /* all guarded pages known to memguard         */
+    uint32_t active_pages;     /* PG_ACTIVE (plaintext + RX)                  */
+    uint32_t xor_encrypted;    /* PG_XOR_ENC (NOACCESS, XOR-ciphered)         */
+    uint32_t uninit_pages;     /* PG_UNINIT (section still AES-encrypted)     */
+    uint32_t failed_pages;     /* PG_FAILED / PG_TRANSITION (unrecoverable)   */
+    uint32_t total_sections;   /* all guarded sections                        */
+    uint32_t split_sections;   /* SEC_SPLIT (at least one page activated)     */
+} MemGuardStats;
+
+int  memguard_get_activation_stats(MemGuardStats *stats_out);
+
+/*
+ * Opt-in cooperative page-cycling sweep. See
+ * ``docs/MEMGUARD_CYCLING_DESIGN.md`` for the full rationale.
+ *
+ * Default mode (``MEMGUARD_SWEEP_DEFAULT``) runs ONE synchronous pass: under
+ * ``g_lock`` the sweep enumerates every other thread in the process,
+ * ``SuspendThread()``s them, reads each ``Rip`` via ``GetThreadContext()``,
+ * and re-arms every active page no thread currently sits inside (slew-capped
+ * at ``max(1, min(64, total_pages/10))`` per sweep). Returns the number of
+ * pages re-armed. Expected cost: 1-5 ms per sweep on a quiet process; higher
+ * on hosts with many threads. Call it when you can afford the stop-the-world
+ * jitter.
+ *
+ * Soak mode (``MEMGUARD_SWEEP_SOAK``) starts a background worker thread that
+ * runs the inner sweep on a jittered interval (±10%). The interval is read
+ * from the ``LETHE_MEMGUARD_IDLE_MS`` environment variable when set (minimum
+ * 100 ms); otherwise defaults to 60000 ms (one minute). Call once; later
+ * calls are a no-op. The worker is torn down cleanly by ``memguard_shutdown``
+ * (signal the stop event, join, close handles, THEN remove the VEH).
+ *
+ * ``ms_threshold`` is the minimum PG_ACTIVE residency (in ms) a page must
+ * reach before it becomes a sweep candidate. A zero threshold is rejected to
+ * prevent thrashing. Hosts typically pick a threshold at least as large as
+ * the interval between sweeps.
+ *
+ * Returns 0 for soak mode (synchronous spin-up is lightweight) or when
+ * memguard is not installed; returns the re-armed count for default mode.
+ */
+#define MEMGUARD_SWEEP_DEFAULT  0u
+#define MEMGUARD_SWEEP_SOAK     1u
+
+int  memguard_evict_idle_cooperative(uint32_t ms_threshold, uint32_t mode);
+
+/*
  * Runtime tamper-resistance monitor (opt-in, LETHE_FLAG_TAMPER_MONITOR).
  *
  * Installed by the loader at the tls_process_attach step (EXE only), after every

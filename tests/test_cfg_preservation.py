@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lifter import virtualization_plan, win64_thunk
 from packer import assemble, cfg_preservation, container, pe_analyze
 
 
@@ -314,3 +315,167 @@ def test_runtime_recipe_carries_slots_and_exact_target_flags() -> None:
         )[0]
         for index in range(relocation_count)
     ] == [0x7080, 0x7200, 0x7208]
+
+
+# ---- XFG hash lift (plumbing) -----------------------------------------------
+#
+# These tests cover the ``_lift_xfg_hash`` / ``_read_source_bytes`` plumbing
+# that reads the /GUARD:XFG function hash from ``source_rva - 8`` in the
+# source PE's .text, and the ``PlannedCfgTarget.xfg_hash`` carry on the
+# generated-thunk plan. Thunk-layout emission (writing the hash at
+# ``thunk_rva - 8`` in the generated section) is a separate workstream in
+# ``virtualize._build_generated_sections`` and ``plan.compile_virtualization_manifest``;
+# until that lands, the plan still correctly fails closed for XFG + selected
+# virt, but the message now reports the lifted/total ratio for diagnostics.
+
+def _parsed_with_xfg_source(*, hash_bytes: bytes = b""):
+    """A parsed PE with a /GUARD:XFG-shaped .text and an 8-byte hash slot.
+
+    ``hash_bytes`` is written at RVA 0x1000 (which places it immediately
+    before a function at 0x1008). ``_lift_xfg_hash`` on source_rva=0x1008
+    should return that byte sequence.
+    """
+    text = bytearray(0x1000)
+    if hash_bytes:
+        assert len(hash_bytes) == 8
+        text[0:8] = hash_bytes
+    text[8:9] = b"\xC3"  # fake RET at the function entry
+    # XFG present but *supported* (not an unsupported-feature blocker): this
+    # mirrors production ``analyze_pe``, which sets ``xfg_present`` from the
+    # guard flags/pointers and never lists "xfg" in ``unsupported_features``.
+    load_config = replace(_load_config(interior=False), xfg_present=True)
+    return SimpleNamespace(
+        image_base=0x140000000,
+        size_of_image=0x6000,
+        section_alignment=0x1000,
+        sections=(pe_analyze.ParsedSection(
+            ".text", 0x1000, 0x1000, bytes(text), 0x60000020),),
+        oep_rva=0x1008,
+        is_dll=False,
+        dll_characteristics=0x4160,
+        load_config=load_config,
+    )
+
+
+def _manifest_at(source_rva: int, thunk_rva: int = 0x5000):
+    return SimpleNamespace(functions=(SimpleNamespace(
+        target_rva=source_rva,
+        target_size=0x20,
+        cfg_target_rvas=(thunk_rva,),
+        generated_executable_ranges=(SimpleNamespace(rva=thunk_rva, size=0x40),),
+    ),))
+
+
+def test_lift_xfg_hash_reads_eight_bytes_before_source_rva() -> None:
+    hash_bytes = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+    parsed = _parsed_with_xfg_source(hash_bytes=hash_bytes)
+    lifted = cfg_preservation._lift_xfg_hash(parsed, 0x1008)
+    assert lifted == hash_bytes
+
+
+def test_lift_xfg_hash_returns_empty_when_slot_is_unmapped() -> None:
+    parsed = _parsed_with_xfg_source()
+    # RVA 0x4 would require reading from RVA -4; must return empty.
+    assert cfg_preservation._lift_xfg_hash(parsed, 0x4) == b""
+    # RVA inside the gap between the .text end and the next section is
+    # unmapped and must return empty.
+    assert cfg_preservation._lift_xfg_hash(parsed, 0x3000) == b""
+
+
+def test_generated_thunk_plan_carries_lifted_xfg_hash() -> None:
+    hash_bytes = b"\xAA\xBB\xCC\xDD\xEE\xFF\x01\x02"
+    parsed = _parsed_with_xfg_source(hash_bytes=hash_bytes)
+    plan = cfg_preservation.build_cfg_preservation_plan(
+        parsed, _manifest_at(0x1008, 0x5000))
+    # The thunk target now records the lifted hash on PlannedCfgTarget.
+    (thunk_target,) = plan.generated_thunk_targets
+    assert thunk_target.rva == 0x5000
+    assert thunk_target.origin == "generated_thunk"
+    assert thunk_target.xfg_hash == hash_bytes
+    # The parsed PE now caches the hash for the manifestless assemble replan.
+    assert parsed.generated_cfg_xfg_hashes.get(0x5000) == hash_bytes
+
+
+def test_generated_thunk_plan_supported_when_hash_lifted() -> None:
+    hash_bytes = b"\x99\x88\x77\x66\x55\x44\x33\x22"
+    parsed = _parsed_with_xfg_source(hash_bytes=hash_bytes)
+    plan = cfg_preservation.build_cfg_preservation_plan(
+        parsed, _manifest_at(0x1008, 0x5000))
+    # Every generated thunk carries a source-lifted XFG hash, so the
+    # thunk-layout emission at thunk_rva-8 is in place and preservation is
+    # supported -- the "emission pending" blocker is gone for good.
+    (thunk_target,) = plan.generated_thunk_targets
+    assert thunk_target.xfg_hash == hash_bytes
+    assert plan.preservation_supported is True
+    assert plan.blockers == ()
+
+
+def test_generated_thunk_plan_blocker_when_source_hash_unreadable() -> None:
+    parsed = _parsed_with_xfg_source(hash_bytes=b"")  # all-zero hash slot
+    # Force the slot out of range so lift returns empty.
+    plan = cfg_preservation.build_cfg_preservation_plan(
+        parsed, _manifest_at(0x4, 0x5000))
+    assert plan.preservation_supported is False
+    assert any(
+        "0/1 lifted" in blocker and "no readable source hash slot" in blocker
+        for blocker in plan.blockers
+    )
+
+
+# ---- XFG thunk-layout emission (reserved pre-prologue hash slot) -------------
+
+
+def _xfg_leaf_reader(count: int):
+    """A strict reader over ``count`` back-to-back ``mov eax, 42; ret`` leaves."""
+    leaf = bytes.fromhex("b82a000000c3")  # mov eax, 42 ; ret  (6 bytes)
+    base = 0x1000
+    raw = leaf * count
+    reader = virtualization_plan.SectionImage(
+        [virtualization_plan.SectionBytes(".text", base, len(raw), raw, 0x60000020)]
+    )
+    specs = [
+        virtualization_plan.FunctionSpec(f"leaf{index}", base + index * len(leaf), len(leaf))
+        for index in range(count)
+    ]
+    return reader, specs
+
+
+def test_xfg_thunk_rva_minus_eight_lies_inside_generated_text() -> None:
+    reader, specs = _xfg_leaf_reader(3)
+    manifest = virtualization_plan.compile_virtualization_manifest(
+        specs,
+        reader,
+        generated_text_rva=0x5000,
+        generated_data_rva=0x7000,
+        reserve_xfg_hash_slots=True,
+    )
+    text_rva = manifest.generated_text_rva
+    thunks = [fn.generated_executable_ranges[0].rva for fn in manifest.functions]
+    assert len(thunks) == 3
+
+    # The first function's 8-byte pre-prologue hash slot is inside the section.
+    assert thunks[0] - 8 >= text_rva
+    # Each subsequent slot starts at or after the previous thunk's code end, so
+    # the hash never overlaps emitted thunk bytes.
+    for previous, current in zip(thunks, thunks[1:]):
+        assert current - 8 >= previous + win64_thunk.THUNK_CODE_SIZE
+
+    # Every thunk entry stays 16-byte aligned (a valid CFG/XFG call target) and
+    # the whole reserved region (hash slots + thunks) fits inside .lvtx.
+    assert all(thunk % 16 == 0 for thunk in thunks)
+    last_end = thunks[-1] + win64_thunk.THUNK_CODE_SIZE
+    assert last_end <= text_rva + manifest.generated_text_size
+    assert thunks[0] - 8 >= text_rva  # redundant guard for the first slot
+
+
+def test_non_xfg_thunk_layout_is_byte_identical_without_reservation() -> None:
+    # Non-XFG inputs (default ``reserve_xfg_hash_slots=False``) must keep the
+    # original packed 16-aligned thunk layout so their output stays byte-for-
+    # byte identical to pre-change packs.
+    reader, specs = _xfg_leaf_reader(2)
+    manifest = virtualization_plan.compile_virtualization_manifest(
+        specs, reader, generated_text_rva=0x5000, generated_data_rva=0x7000
+    )
+    thunks = [fn.generated_executable_ranges[0].rva for fn in manifest.functions]
+    assert thunks == [0x5000, 0x5000 + win64_thunk.THUNK_CODE_SIZE + 8]
+    assert manifest.generated_text_size == 2 * (win64_thunk.THUNK_CODE_SIZE + 8)

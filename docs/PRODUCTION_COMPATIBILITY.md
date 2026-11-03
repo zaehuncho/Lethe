@@ -63,6 +63,29 @@ product claim. Both remain red while any required DLL row is non-proven.
 claiming readiness; CI runs that mode so the red development declaration stays
 machine-readable while work continues.
 
+## LLVM obfuscation pass toolchain
+
+The compile-time obfuscation layer (`obfuscation/src/LetheObfuscation.cpp`,
+see `obfuscation/README.md`) is a separate component from the packer/stub
+contract above and is **not** part of the `production_compatibility.json`
+EXE/DLL gate. It records its own toolchain pin here because it is native
+code with the same "build with the exact version you load it into" hazard
+as the stub.
+
+- **Supported toolchain: LLVM / Clang 18.** This is the version the pass's
+  new-PassManager APIs are authored and validated against.
+- LLVM 15/16 is reported to "mostly work" but is unverified. LLVM >= 19
+  requires the `registerOptimizerLastEPCallback` 3-argument signature change
+  marked by the `// API NOTE` comments in the source before it will even
+  compile; see `obfuscation/BUILD.md` section 0.
+- Status: **drafted, not yet built in any environment that produced this
+  repository.** It has no compiled artifact checked in and no run evidence.
+  The exact command sequence to build it against LLVM 18 and validate it with
+  the differential oracle (`obfuscation/tests/test_oracle.py`) is in
+  `obfuscation/BUILD.md`. That oracle is a correctness gate for the pass's
+  transforms, not a replacement for this document's packer/stub production
+  gate.
+
 ## What a green result means
 
 A green gate proves only the declared first-party corpus at the recorded source

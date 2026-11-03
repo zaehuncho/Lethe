@@ -1154,11 +1154,41 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
     else:
         outer_dll_characteristics &= ~IMAGE_DLLCHARACTERISTICS_GUARD_CF
     if cfg_plan.source_load_config_present:
+        # Emit the preserved Dynamic Value Relocation Table (DVRT) into its
+        # own ``.lvdvrt`` section BEFORE the live load-config so the live
+        # clone can embed the DVRT's section-table index and resolved RVA.
+        # Section indexing matches 1-based PE convention; because sections
+        # are emitted at monotonically increasing ``layout_cursor`` and
+        # ``out_sections.sort(key=lambda s: s.rva)`` is a stable no-op on an
+        # already-sorted list, ``len(out_sections) + 1`` is the index the
+        # ``.lvdvrt`` section will carry in the final section table.
+        dvrt_output_rva = 0
+        dvrt_output_section_index = 0
+        parsed_load_config = _get(parsed, "load_config", default=None)
+        parsed_dvrt = (
+            getattr(parsed_load_config, "dvrt", None)
+            if parsed_load_config is not None else None)
+        if parsed_dvrt is not None:
+            if ".lvdvrt" in used_names:
+                raise AssembleError(
+                    "source PE uses reserved section name .lvdvrt")
+            dvrt_output_rva = layout_cursor
+            dvrt_output_section_index = len(out_sections) + 1
+            used_names.add(".lvdvrt")
+            out_sections.append(_OutSection(
+                ".lvdvrt", dvrt_output_rva, len(parsed_dvrt.blob),
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                parsed_dvrt.blob,
+            ))
+            layout_cursor = _align_up(
+                dvrt_output_rva + len(parsed_dvrt.blob), SA)
         try:
             live_load_config = cfg_preservation.build_live_load_config(
                 parsed, cfg_plan, section_rva=layout_cursor,
                 image_base=out_base,
-                outer_target_rvas=(stub_entry_rva, *stub_guard_targets))
+                outer_target_rvas=(stub_entry_rva, *stub_guard_targets),
+                dvrt_output_rva=dvrt_output_rva,
+                dvrt_output_section_index=dvrt_output_section_index)
         except (TypeError, ValueError, struct.error) as exc:
             raise AssembleError(
                 f"could not emit preserved load config: {exc}",
@@ -1373,13 +1403,27 @@ _IMAGE_DEBUG_DIRECTORY = struct.Struct("<IIHHIIII")  # 28 bytes
 _IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS = 20
 
 
+_CET_IBT_FAMILY_BITS = 0x0004 | 0x0010 | 0x0040  # strict | relaxed | forward-CFI
+
+
 def _stub_extended_dll_characteristics(stub: "_StubImage") -> int:
     """OR of the extended DLL characteristics the stub image itself declares.
 
     The packed output is the stub image, so it may only declare a mitigation
-    (e.g. CET Shadow Stack) that the resident stub code actually supports. This
-    reads the stub's own IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS entries, built
-    from its link options (``/CETCOMPAT``).
+    (e.g. CET Shadow Stack, CET-IBT) that the resident stub code actually
+    supports. This reads the stub's own IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
+    entries, built from its link options (``/CETCOMPAT`` sets 0x1,
+    ``/CETIBT`` sets 0x40).
+
+    The three CET-IBT bits (0x04 strict, 0x10 relaxed, 0x40 forward-CFI) ride
+    on the same underlying capability: an ENDBR64 landing pad at every
+    indirect-call target in the stub's own ``.text``. The MSVC linker only
+    has ``/CETIBT`` which sets 0x40, so if the stub declares any CET-IBT
+    bit we treat the whole family as supported and let the source binary's
+    bits round-trip onto the packed output. See
+    docs/MITIGATION_PRESERVATION.md §1 for the capability contract (public
+    ASM entries carry hand-written endbr64 pads; two address-taken C
+    callbacks start with LETHE_ENDBR64()).
     """
     rva, size = stub.dir(DIR_DEBUG)
     if not rva or size < _IMAGE_DEBUG_DIRECTORY.size:
@@ -1399,6 +1443,12 @@ def _stub_extended_dll_characteristics(stub: "_StubImage") -> int:
             found |= struct.unpack("<I", stub.read_at_rva(drva, 4))[0]
         except Exception:
             continue
+    # If the stub declares any CET-IBT family bit, the stub carries the
+    # landing-pad capability all three bits ride on; propagate the family so
+    # strict (0x04) and relaxed (0x10) can round-trip from source onto the
+    # packed output even though the MSVC linker only sets 0x40 directly.
+    if found & _CET_IBT_FAMILY_BITS:
+        found |= _CET_IBT_FAMILY_BITS
     return found
 
 

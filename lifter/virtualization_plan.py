@@ -1003,6 +1003,7 @@ def compile_virtualization_manifest(
     program_sealer: Callable[[FunctionSpec, bytes], tuple[bytes, bytes]] | None = None,
     mutate_level: int = 0,
     mutate_master: bytes | None = None,
+    reserve_xfg_hash_slots: bool = False,
 ) -> VirtualizationManifest:
     """Compile an all-or-nothing selected-function virtualization manifest.
 
@@ -1080,6 +1081,8 @@ def compile_virtualization_manifest(
 
     if not isinstance(mutate_level, int) or mutate_level < 0:
         raise VirtualizationPlanError("mutate_level must be a non-negative integer")
+    if not isinstance(reserve_xfg_hash_slots, bool):
+        raise VirtualizationPlanError("reserve_xfg_hash_slots must be a bool")
     compiled = tuple(
         _compile_one(
             spec,
@@ -1124,11 +1127,18 @@ def compile_virtualization_manifest(
         compiled = tuple(sealed_items)
         descriptor_version = DESCRIPTOR_VERSION_PAGED
 
+    # When reserving a /GUARD:XFG hash slot, leave 8 bytes immediately before
+    # each thunk for the lifted function hash (re-emitted at ``thunk_rva - 8``
+    # by the packer) while keeping each thunk entry 16-byte aligned so it
+    # remains a valid CFG/XFG call target. Non-XFG inputs use
+    # ``reserved_prologue == 0`` and are byte-identical to the original packed
+    # layout.
+    reserved_prologue = 8 if reserve_xfg_hash_slots else 0
     text_cursor = 0
     data_cursor = 0
     functions = []
     for item in compiled:
-        thunk_offset = _align(text_cursor, 16)
+        thunk_offset = _align(text_cursor + reserved_prologue, 16)
         thunk_rva = generated_text_rva + thunk_offset
         text_cursor = thunk_offset + win64_thunk.THUNK_CODE_SIZE
 
@@ -1239,7 +1249,7 @@ def compile_virtualization_manifest(
             "unwind_info_emitted": True,
             "unwind_materialized_and_registered": False,
             "whole_function_only": True,
-            "xfg_function_hash_emitted": False,
+            "xfg_function_hash_emitted": reserve_xfg_hash_slots,
             "xmm_state_supported": False,
             "return_address_shadow_validated": has_internal_calls,
         }

@@ -19,8 +19,23 @@
 #pragma section(".tls$ZZZ", long, read, write)
 #pragma section(".rdata$T", long, read)
 
-static void NTAPI lethe_stub_tls_callback(PVOID module, DWORD reason,
-                                          PVOID reserved)
+/*
+ * CET-IBT landing-pad contract.
+ *
+ * Windows reaches this callback through the TLS directory's callback array
+ * via an indirect call -- CET-IBT demands an endbr64 landing pad (F3 0F 1E FA)
+ * before the first real instruction. MSVC x64 has no user-visible _endbr64()
+ * intrinsic in its public headers (and no inline asm on x64), so the landing
+ * pad lives in a sibling ASM shim: cet_wrappers.asm::lethe_stub_tls_callback.
+ * That shim emits `endbr64; jmp lethe_stub_tls_callback_impl`. The TLS
+ * callback array below points at the shim, which is the only address that
+ * ever escapes to the Windows loader. See docs/MITIGATION_PRESERVATION.md §1.
+ */
+extern void NTAPI lethe_stub_tls_callback(PVOID module, DWORD reason,
+                                          PVOID reserved);  /* ASM shim */
+
+void NTAPI lethe_stub_tls_callback_impl(PVOID module, DWORD reason,
+                                        PVOID reserved)
 {
     pe_loader_tls_anchor_dispatch(module, reason, reserved);
 }

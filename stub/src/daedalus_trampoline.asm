@@ -15,7 +15,12 @@
 PUBLIC daedalus_trampoline_call
 .code
 
+; Called from C via a function pointer (N_CALL_PTR opcode wiring in
+; daedalus_vm.c resolves &daedalus_trampoline_call and calls through it).
+; CET-IBT (forward-edge CFI) requires every indirect-call target start with
+; `endbr64` (F3 0F 1E FA). NOP on pre-Tiger-Lake / pre-Zen-3 silicon.
 daedalus_trampoline_call PROC FRAME
+    endbr64
 
     push    rbp
     .pushreg rbp

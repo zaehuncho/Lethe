@@ -210,3 +210,112 @@ def check_fault(code: bytes, init=None, mem=None, mem_base=MEM_BASE, *,
             f"faulting lift committed reg {L.GPR_NAMES[i]}: "
             f"init=0x{init[i] & MASK64:016X} final=0x{regs[i]:016X}")
     return halt
+
+
+# ---------------------------------------------------------------------------
+# Tier-2 exception-frame oracle scaffolding (P0 only).
+#
+# Per lifter/EXCEPTION_FRAME_DESIGN.md SS5 ("Oracle extension"), the Tier-2
+# oracle needs a mock Unicorn-side exception dispatcher (SS5.1) and a
+# cleanup-order diff assertion (SS5.2). This pass adds only the scaffolding:
+# deterministic placeholder helpers, not wired into check()/check_function()/
+# check_fault() or any other live path. A later agent wires these into a
+# real SS5.1/5.2 implementation once Tier 2 lands.
+# ---------------------------------------------------------------------------
+
+def _mock_exception_dispatch(fault_code=0, scope_id=0):
+    """Placeholder for the SS5.1 mock Unicorn exception dispatcher.
+
+    Real version: sets up a mock vector table in emulated memory, hooks
+    UC_HOOK_INTR, synthesizes an EXCEPTION_RECORD, and resolves the
+    function's preserved UNWIND_INFO to a VM scope/handler offset.
+
+    This stub takes no CPU state and performs no emulation; it returns the
+    documented placeholder shape so test/tooling code can be written against
+    the eventual real signature before Tier 2 lands. `fault_code` and
+    `scope_id` are accepted (and currently ignored) so callers can be
+    written against the intended real signature.
+    """
+    return {"handler_rva": 0, "cleanup_order": []}
+
+
+def _check_cleanup_order_matches_native(native_order, vm_order):
+    """SS5.2 cleanup-order verification: diff the first divergence between
+    native-side destructor/cleanup ordering and VM-side ordering.
+
+    Returns an empty list `[]` when the two orders match completely.
+    Returns a single-entry list `[(i, native_val, vm_val)]` naming the
+    first index where they diverge; or `[("length", nlen, vlen)]` when the
+    prefixes match but one order is longer. First-divergence (rather than
+    full divergence set) is what the oracle wants: once ordering diverges
+    at index k, every subsequent element is undefined and reporting those
+    adds noise.
+
+    Called by the Tier-1 cleanup-order assertion in the EH-corpus harness
+    (lands with the full oracle v1 implementation per SS5.1). Isolation
+    tests exercise this helper directly.
+    """
+    native_order = list(native_order)
+    vm_order = list(vm_order)
+    if native_order == vm_order:
+        return []
+    for i, (n, v) in enumerate(zip(native_order, vm_order)):
+        if n != v:
+            return [(i, n, v)]
+    # Prefixes agreed; one order is a prefix of the other.
+    return [("length", len(native_order), len(vm_order))]
+
+
+def _mock_cleanup_order_diff(native_order, vm_order):
+    """Thin alias retained for isolation tests that pre-date the real
+    implementation. Delegates straight through to
+    `_check_cleanup_order_matches_native`; prefer that name in new code.
+    """
+    return _check_cleanup_order_matches_native(native_order, vm_order)
+
+
+# ---------------------------------------------------------------------------
+# Indirect-call / IAT oracle scaffolding (P0 only).
+#
+# Per lifter/INDIRECT_CALL_RIP_DISP_DESIGN.md SS5 ("Oracle extension"), the
+# P1 oracle needs a mock Unicorn-side IAT (SS5.1) with side-effect-recording
+# stubs plus a bounded-target hit scaffold for the P2 switch-table recognizer
+# (SS1.3). This pass adds only the scaffolding: deterministic placeholder
+# helpers, not wired into check()/check_function()/check_fault() or any
+# other live path. A later agent wires these into a real SS5.1/5.2
+# implementation once P1 lands.
+# ---------------------------------------------------------------------------
+
+def _mock_iat_resolve(descriptor_idx=0):
+    """Placeholder for the SS5.1 mock Unicorn IAT resolver.
+
+    Real version: installs a side-effect-recording stub at every IAT slot in
+    emulated memory, hooks UC_HOOK_CODE at those stub addresses, and records
+    (symbol, rcx, rdx, r8, r9) tuples per call for the SS5.2 call-sequence
+    diff. On resolve it returns the stub address bound to the symbol index.
+
+    This stub takes no CPU state and performs no emulation; it returns the
+    documented placeholder shape so test/tooling code can be written against
+    the eventual real signature before P1 lands. `descriptor_idx` is
+    accepted (and currently ignored) so callers can be written against the
+    intended real signature.
+    """
+    return {"target_addr": 0, "symbol_name": ""}
+
+
+def _mock_switch_table_hit(table_rva=0, index=0):
+    """Placeholder for the SS1.3 switch-table bounded-target resolver.
+
+    Real version: given a jump-table RVA and an index, resolves to the
+    bounded target address the P2 `jmp_table` opcode will dispatch to.
+    Backed by the lifter's switch-table recognizer (SS1.3 strict pattern
+    match: `cmp reg, N` + `ja default` + `movsxd rax, [table + reg*4]` +
+    `add rax, table_base` + `jmp rax`).
+
+    This stub takes no CPU state and performs no table lookup; it returns
+    the documented placeholder shape so test/tooling code can be written
+    against the eventual real signature before P2 lands. `table_rva` and
+    `index` are accepted (and currently ignored) so callers can be written
+    against the intended real signature.
+    """
+    return {"target_addr": 0}

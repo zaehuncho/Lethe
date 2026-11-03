@@ -782,6 +782,45 @@ static int dvm_run(DaedalusVM *vm)
             break;
         }
 
+        /* ---- Tier-1 exception-frame cleanup opcodes (SS3.1) ------------- */
+        /* Mirrors lifter/exception_frame.py:cleanup_push / cleanup_pop /
+         * cleanup_pop_quiet. Semantics kept narrow: state manipulation +
+         * an observable side-effect counter for DVM_CLEANUP_POP. The real
+         * destructor invocation lives in the Tier-1 asm shim per SS3.1
+         * point 3; this layer tracks what the shim needs to replay. */
+        case DVM_CLEANUP_PUSH: {
+            uint16_t scope_id;
+            if ((uint32_t)vm->pc + 3u > vm->code_size) return -1;
+            scope_id = (uint16_t)dvm_rd_u16(ip + 1);
+            if (vm->cleanup_stack_depth >= DVM_CLEANUP_MAX)
+                return -1;                       /* cleanup-stack overflow */
+            vm->cleanup_stack[vm->cleanup_stack_depth++] = scope_id;
+            vm->pc += 3;
+            break;
+        }
+        case DVM_CLEANUP_POP: {
+            if (vm->cleanup_stack_depth == 0u)
+                return -1;                       /* cleanup-stack underflow */
+            vm->cleanup_stack_depth--;
+            vm->cleanup_stack[vm->cleanup_stack_depth] = 0u;
+            /* Observable side effect: cleanup_pop_count is the handle a
+             * probe / asm shim consults to know a destructor equivalent
+             * fired. cleanup_pop_quiet does NOT touch this counter. */
+            vm->cleanup_pop_count++;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_CLEANUP_POP_QUIET: {
+            if (vm->cleanup_stack_depth == 0u)
+                return -1;                       /* cleanup-stack underflow */
+            vm->cleanup_stack_depth--;
+            vm->cleanup_stack[vm->cleanup_stack_depth] = 0u;
+            /* No cleanup_pop_count increment: used during exception
+             * propagation, where the asm shim replays destructors itself. */
+            vm->pc += 1;
+            break;
+        }
+
 #ifdef DVM_SHUFFLED
         DVM_DECOY_CASES
 #endif

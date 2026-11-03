@@ -1,0 +1,487 @@
+openapi: 3.1.0
+info:
+  title: Lethe Shard Backend v3
+  description: |
+    Server shard v3 licensing backend for Lethe commercial IP protection.
+    Companion design doc: docs/SHARD_V3_COMPLETE_DESIGN.md
+    Companion threat model: docs/SHARD_V3_THREAT_MODEL.md
+    Companion attestation layer: docs/ATTESTATION_HYBRID_DESIGN.md
+  version: 3.0.0
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: https://api.example.com
+    description: Production endpoint (operator fills in)
+
+tags:
+  - name: shard
+    description: Shard envelope lifecycle operations
+  - name: crl
+    description: Revocation lookup
+  - name: health
+    description: Backend health
+
+paths:
+  /api/shard/v3/issue:
+    post:
+      tags: [shard]
+      summary: Issue a new shard envelope
+      description: |
+        Client submits license_id + HWID vector + a freshly-generated
+        client public key. Server validates the license, binds the HWID
+        vector hash, signs the envelope with the current KMS key, and
+        returns the envelope plus a rechallenge token.
+      operationId: issueShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IssueRequest'
+      responses:
+        '200':
+          description: Issued
+          headers:
+            X-Shard-Protocol:
+              $ref: '#/components/headers/ProtocolHeader'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/LicenseInvalid'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/verify:
+    post:
+      tags: [shard]
+      summary: Verify a shard envelope (optional server-side)
+      description: |
+        Client-side verification is primary (offline-first). This endpoint
+        is for policy-check scenarios where the client wants explicit
+        server confirmation (e.g. first run after install, or after a
+        suspected tamper).
+      operationId: verifyShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyRequest'
+      responses:
+        '200':
+          description: Verification result
+          headers:
+            X-Shard-Protocol:
+              $ref: '#/components/headers/ProtocolHeader'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/rechallenge:
+    post:
+      tags: [shard]
+      summary: Request a fresh envelope using a rechallenge token
+      description: |
+        Called when the stub's offline HWID vector score lands in the
+        50-70 range (silent re-issuance) or when a server anomaly
+        detector triggers rechallenge.
+      operationId: rechallengeShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RechallengeRequest'
+      responses:
+        '200':
+          description: Fresh envelope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Rechallenge token invalid or expired
+        '403':
+          description: License revoked
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/migrate:
+    post:
+      tags: [shard]
+      summary: Migrate device binding to new hardware
+      description: |
+        User-initiated hardware migration. Requires a migration_token
+        (one-time, 7d validity, obtained via support flow). Issues a
+        new envelope bound to the new HWID vector and revokes the
+        previous device binding (adds its rotation_counter to CRL).
+      operationId: migrateShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MigrateRequest'
+      responses:
+        '200':
+          description: Migrated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Migration token invalid or already used
+        '403':
+          description: Migration rate limit exceeded
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/crl/{license_id}:
+    get:
+      tags: [crl]
+      summary: Fetch the revocation cutoff for a license
+      description: |
+        Returns the rotation_counter cutoff for the given license_id.
+        Any envelope with rotation_counter <= cutoff is revoked.
+        Stubs cache this response for up to 24h (hard cap: 7d).
+      operationId: fetchCrl
+      parameters:
+        - name: license_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/ProtocolHeader'
+      responses:
+        '200':
+          description: CRL entry
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: "public, max-age=86400"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CrlEntry'
+        '404':
+          description: No revocation on record for this license (treat as "cutoff = 0")
+
+  /api/shard/v3/health:
+    get:
+      tags: [health]
+      summary: Backend health and version
+      operationId: health
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+        '503':
+          description: Degraded or unhealthy
+
+components:
+  parameters:
+    ProtocolHeader:
+      name: X-Shard-Protocol
+      in: header
+      required: true
+      description: Protocol version (SemVer); clients advertise the version they understand.
+      schema:
+        type: string
+        pattern: '^3\.\d+\.\d+$'
+        example: "3.0.0"
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Client-generated request correlation ID (UUID). Echoed in audit log.
+      schema:
+        type: string
+        format: uuid
+
+  headers:
+    ProtocolHeader:
+      description: Server protocol version
+      schema:
+        type: string
+        pattern: '^3\.\d+\.\d+$'
+    RateLimitRemaining:
+      description: Rate limit requests remaining in current window
+      schema:
+        type: integer
+        minimum: 0
+
+  responses:
+    BadRequest:
+      description: Request malformed or validation failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Authentication failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    LicenseInvalid:
+      description: license_id does not resolve to a valid grant
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RateLimited:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            minimum: 1
+            description: Seconds until the client should retry
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    IssueRequest:
+      type: object
+      required: [license_id, hwid_vector, client_pubkey, client_build_id, nonce]
+      properties:
+        license_id:
+          type: string
+          format: uuid
+          description: License grant identifier
+        hwid_vector:
+          $ref: '#/components/schemas/HwidVector'
+        client_pubkey:
+          type: string
+          format: byte
+          description: 32-byte Ed25519 pub key, base64-encoded; privkey never leaves client
+        client_build_id:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of stub build hash; used for compat check
+        nonce:
+          type: string
+          format: byte
+          description: 32 random bytes, base64-encoded
+
+    IssueResponse:
+      type: object
+      required: [envelope, rechallenge_token, policy_bundle_hash]
+      properties:
+        envelope:
+          type: string
+          format: byte
+          description: The signed shard envelope v2 (packed binary layout per SHARD_V3_COMPLETE_DESIGN.md §1)
+        rechallenge_token:
+          type: string
+          format: byte
+          description: 12h-validity token; store DPAPI-wrapped on client
+        policy_bundle_hash:
+          type: string
+          format: byte
+          description: SHA-256 of current policy bundle (feature gates, grace tiers, telemetry flags)
+        issued_at:
+          type: integer
+          format: int64
+          description: Server unix ms at issue time
+
+    VerifyRequest:
+      type: object
+      required: [envelope, hwid_vector_hash, client_time]
+      properties:
+        envelope:
+          type: string
+          format: byte
+        hwid_vector_hash:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of current HWID vector
+        client_time:
+          type: integer
+          format: int64
+
+    VerifyResponse:
+      type: object
+      required: [outcome]
+      properties:
+        outcome:
+          type: string
+          enum: [pass, rechallenge, revoked, clock_skew, malformed]
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: HWID vector score at server-side scoring
+        reason:
+          type: string
+          description: Human-readable reason for non-pass outcomes
+        policy_bundle_hash:
+          type: string
+          format: byte
+          description: Current policy bundle hash (fetch if stale)
+
+    RechallengeRequest:
+      type: object
+      required: [rechallenge_token, hwid_vector, nonce]
+      properties:
+        rechallenge_token:
+          type: string
+          format: byte
+        hwid_vector:
+          $ref: '#/components/schemas/HwidVector'
+        nonce:
+          type: string
+          format: byte
+
+    MigrateRequest:
+      type: object
+      required: [migration_token, new_hwid_vector, client_pubkey, nonce]
+      properties:
+        migration_token:
+          type: string
+          format: byte
+          description: One-time, server-signed, 7d validity
+        new_hwid_vector:
+          $ref: '#/components/schemas/HwidVector'
+        client_pubkey:
+          type: string
+          format: byte
+        nonce:
+          type: string
+          format: byte
+
+    HwidVector:
+      type: object
+      required: [cpu_id, mb_uuid, os_sid, drive_serial, mac_primary]
+      description: |
+        Five-component hardware fingerprint. Zero-fill unreadable components.
+        Server computes hash = SHA-256(canonical(cpu_id || mb_uuid || os_sid || drive_serial || mac_primary || weights)).
+      properties:
+        cpu_id:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of CPUID brand string + family + model + stepping
+        mb_uuid:
+          type: string
+          format: byte
+          description: 16-byte SMBIOS motherboard UUID
+        os_sid:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of Windows MachineGuid
+        drive_serial:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of first drive serial (zero-fill if unreadable)
+        mac_primary:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of primary MAC (zero-fill if unreadable)
+
+    CrlEntry:
+      type: object
+      required: [license_id, cutoff_counter, cutoff_tier, published_at]
+      properties:
+        license_id:
+          type: string
+          format: uuid
+        cutoff_counter:
+          type: integer
+          format: int64
+          description: Any envelope with rotation_counter <= this value is revoked
+        cutoff_tier:
+          type: string
+          enum: [soft, hard]
+          description: soft-revoke honors a grace week; hard-revoke is effective immediately
+        reason:
+          type: string
+          description: Human-readable reason category (abuse, migration, downgrade, incident)
+        published_at:
+          type: integer
+          format: int64
+
+    HealthStatus:
+      type: object
+      required: [status, protocol, kms_status]
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded, unhealthy]
+        protocol:
+          type: string
+          example: "3.0.0"
+        kms_status:
+          type: string
+          enum: [healthy, degraded, unreachable]
+        active_signing_key_id:
+          type: integer
+          format: uint32
+        key_rotation_due_in_days:
+          type: integer
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - malformed_request
+            - license_not_found
+            - license_revoked
+            - hwid_vector_invalid
+            - signature_invalid
+            - rechallenge_token_invalid
+            - rechallenge_token_expired
+            - migration_token_invalid
+            - migration_token_used
+            - migration_rate_exceeded
+            - rate_limit_exceeded
+            - clock_skew
+            - protocol_mismatch
+            - internal_error
+        message:
+          type: string
+          description: Human-readable detail
+        request_id:
+          type: string
+          format: uuid
+          description: Echo of X-Request-Id for support correlation

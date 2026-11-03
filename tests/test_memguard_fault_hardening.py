@@ -78,14 +78,28 @@ def test_managed_transition_failure_terminates_only_after_unlock() -> None:
 
 
 def test_native_page_activation_is_monotonic_and_race_free() -> None:
+    """The default activation path remains race-free monotonic. The opt-in
+    cooperative sweep (``memguard_evict_idle_cooperative``) is the ONLY path
+    that re-encrypts a native page, and it does so via the suspend-every-
+    other-thread + Rip-quiescence model documented in
+    ``docs/MEMGUARD_CYCLING_DESIGN.md``. The rejected ``static int
+    mg_reencrypt_page`` / ``mg_evict_lru`` / ``memguard_reencrypt_thread``
+    primitive names were the shape of an UNSAFE re-encryption design and
+    stay banned."""
     source = _source()
 
     assert "race-free monotonic per-page activation" in source
-    assert "native executable bytes are never rewritten" in source
+    # The rejected primitive names remain banned (they described the unsafe
+    # downgrade-then-encrypt design, not the cooperative sweep).
     assert "static int mg_reencrypt_page(" not in source
     assert "static int mg_evict_lru(" not in source
     assert "memguard_reencrypt_thread" not in source
-    assert "CreateThread(" not in source
+    # The only CreateThread in memguard.c belongs to the opt-in cooperative
+    # sweep worker, and it is immediately paired with the SuspendThread-based
+    # sweep that owns every page transition.
+    assert source.count("CreateThread(") == 1
+    assert "mg_sweep_worker" in source
+    assert "SuspendThread" in source
 
 
 def test_memguard_page_counts_and_layout_use_checked_arithmetic() -> None:

@@ -80,12 +80,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>     /* CreateToolhelp32Snapshot / Thread32First|Next   */
 #include <intrin.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "stub_hooks.h"
-#include "crypto.h"       /* crypto_derive_key, crypto_aes256gcm_decrypt */
+#include "crypto.h"       /* crypto_derive_key, crypto_aes256gcm_decrypt, crypto_csprng */
 #include "key_scatter.h"  /* key_scatter_get (scattered key; fallback to derive) */
 #include "miniz.h"        /* mz_uncompress, mz_crc32, mz_ulong, MZ_OK        */
 #ifdef MEMGUARD_KALYPSO
@@ -121,6 +122,11 @@ typedef struct GuardPage {
     uint32_t      sec_index;   /* owning section index                          */
     uint32_t      crc;         /* CRC32 of plaintext (baseline, set at split)   */
     volatile LONG state;       /* PG_* state above                              */
+    /* GetTickCount64() of the last PG_ACTIVE transition (0 while PG_UNINIT or
+     * PG_XOR_ENC). Updated with InterlockedExchange64 inside the VEH so the
+     * cooperative sweep can decide which active pages are idle enough to
+     * re-arm. One cache-line write per activation; zero hot-path cost. */
+    volatile LONG64 last_touch;
 } GuardPage;
 
 typedef struct GuardSection {
@@ -153,6 +159,18 @@ typedef struct MemGuardCtx {
     uint8_t         *reloc_blob;    /* OWN copy of the original reloc directory  */
     uint32_t         reloc_size;
     int64_t          reloc_delta;   /* actual_base - preferred_image_base        */
+
+    /* ---- opt-in cooperative-sweep state (see MEMGUARD_CYCLING_DESIGN.md) ---- */
+    /* NULL when no soak worker is running. */
+    HANDLE           sweep_worker;
+    /* Manual-reset event; signalled by memguard_shutdown to retire the worker. */
+    HANDLE           sweep_stop_event;
+    /* 0 = no worker, 1 = SOAK worker running. CAS-guarded to idempotize soak
+     * startup from any thread. */
+    volatile LONG    sweep_worker_running;
+    /* Snapshot of the arguments the soak worker calls the inner sweep with. */
+    uint32_t         sweep_ms_threshold;
+    uint32_t         sweep_interval_ms;
 } MemGuardCtx;
 
 /* Single packed module per process -> one global context + one lock. */
@@ -427,6 +445,10 @@ static int mg_activate_page(MemGuardCtx *ctx, uint32_t gp)
     FlushInstructionCache(GetCurrentProcess(), g->va, g->size);
 
     g->state = PG_ACTIVE;
+    /* Stamp the activation clock for the cooperative sweep. See the comment on
+     * GuardPage.last_touch; one interlocked write, no additional VEH work. */
+    InterlockedExchange64((volatile LONG64 *)&g->last_touch,
+                          (LONG64)GetTickCount64());
     return 0;
 }
 
@@ -553,6 +575,10 @@ static int mg_decrypt_section(MemGuardCtx *ctx, GuardSection *S,
         }
         FlushInstructionCache(GetCurrentProcess(), ga->va, ga->size);
         ga->state = PG_ACTIVE;
+        /* Stamp the activation clock for the cooperative sweep (see GuardPage
+         * commentary); one interlocked write, no additional VEH work. */
+        InterlockedExchange64((volatile LONG64 *)&ga->last_touch,
+                              (LONG64)GetTickCount64());
     }
     return 0;
 }
@@ -561,8 +587,21 @@ static int mg_decrypt_section(MemGuardCtx *ctx, GuardSection *S,
  * First-chance Vectored Exception Handler. Only acts on ACCESS_VIOLATIONs whose
  * faulting address lies inside a guarded, not-yet-resident page; everything else
  * is passed through (EXCEPTION_CONTINUE_SEARCH) so real faults are never masked.
+ *
+ * CET-IBT landing-pad contract: Windows reaches this handler through its
+ * vectored-exception-handler chain via an indirect call -- CET-IBT demands an
+ * endbr64 landing pad (F3 0F 1E FA) before the first real instruction. MSVC
+ * x64 has no user-visible _endbr64() intrinsic in its public headers (and no
+ * inline asm on x64), so the landing pad lives in a sibling ASM shim:
+ * cet_wrappers.asm::memguard_veh. That shim emits
+ * `endbr64; jmp memguard_veh_impl`. AddVectoredExceptionHandler is called
+ * with the shim symbol, so the only address that escapes to the Windows
+ * exception machinery is the one that begins with endbr64. See
+ * docs/MITIGATION_PRESERVATION.md §1.
  */
-static LONG NTAPI memguard_veh(PEXCEPTION_POINTERS ep)
+LONG NTAPI memguard_veh(PEXCEPTION_POINTERS ep);  /* defined in cet_wrappers.asm */
+
+LONG NTAPI memguard_veh_impl(PEXCEPTION_POINTERS ep)
 {
     MemGuardCtx *ctx = g_ctx;
     EXCEPTION_RECORD *er;
@@ -941,6 +980,411 @@ int memguard_verify_active_pages(void)
 }
 
 /*
+ * Memguard activation telemetry. Fills stats_out with a point-in-time snapshot
+ * of the page- and section-state counters. The read runs under g_lock so the
+ * returned counts are internally consistent (no partial transitions). Pure
+ * read: never advances or rewinds a page state and never touches the VEH.
+ *
+ * Returns 1 when memguard is installed and the snapshot is valid; 0 otherwise
+ * (stats are zero-filled on the 0 path). Callers in a long-running host use
+ * this to measure how fast their particular binary activates native pages:
+ * when ``active_pages / total_pages`` approaches 1 before the module's useful
+ * lifetime, the monotonic activation window has been exhausted and the owner
+ * can opt in to the cooperative sweep described in
+ * docs/MEMGUARD_CYCLING_DESIGN.md.
+ */
+int memguard_get_activation_stats(MemGuardStats *stats_out)
+{
+    MemGuardCtx *ctx = g_ctx;
+    uint32_t i;
+
+    if (!stats_out) {
+        return 0;
+    }
+    /* Zero-fill up front; callers see empty counts when memguard isn't live. */
+    stats_out->total_pages = 0;
+    stats_out->active_pages = 0;
+    stats_out->xor_encrypted = 0;
+    stats_out->uninit_pages = 0;
+    stats_out->failed_pages = 0;
+    stats_out->total_sections = 0;
+    stats_out->split_sections = 0;
+
+    if (!ctx || !g_lock_ready) {
+        return 0;
+    }
+
+    EnterCriticalSection(&g_lock);
+    stats_out->total_pages = ctx->page_count;
+    stats_out->total_sections = ctx->sec_count;
+    for (i = 0; i < ctx->page_count; ++i) {
+        LONG state = ctx->pages[i].state;
+        switch (state) {
+        case PG_ACTIVE:
+            stats_out->active_pages++;
+            break;
+        case PG_XOR_ENC:
+            stats_out->xor_encrypted++;
+            break;
+        case PG_UNINIT:
+            stats_out->uninit_pages++;
+            break;
+        case PG_FAILED:
+        case PG_TRANSITION:
+        default:
+            stats_out->failed_pages++;
+            break;
+        }
+    }
+    for (i = 0; i < ctx->sec_count; ++i) {
+        if (ctx->secs[i].state == SEC_SPLIT) {
+            stats_out->split_sections++;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    return 1;
+}
+
+/* ---- cooperative page-cycling sweep ------------------------------------- */
+/*
+ * See docs/MEMGUARD_CYCLING_DESIGN.md for the full rationale. Short version:
+ * suspending every other thread, reading each Rip, and only re-arming pages no
+ * thread is currently inside is the SINGLE RACE-FREE path to re-encrypting
+ * native code without corrupting an in-flight instruction fetch. Opt-in; the
+ * default install remains monotonic.
+ */
+
+/* Enumerate every thread in this process except the caller's. Returns the
+ * array of OpenThread handles (THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT) and
+ * their count. The caller is responsible for CloseHandle on each handle and
+ * HeapFree on the array. On any failure the output is set to (NULL, 0) and the
+ * function returns -1; (NULL, 0) with return 0 means "no other threads". */
+static int mg_enumerate_other_threads(HANDLE **handles_out, DWORD *count_out)
+{
+    HANDLE  snapshot;
+    HANDLE *handles = NULL;
+    DWORD   capacity = 0;
+    DWORD   count = 0;
+    DWORD   process_id;
+    DWORD   current_thread_id;
+    THREADENTRY32 entry;
+
+    if (!handles_out || !count_out) {
+        return -1;
+    }
+    *handles_out = NULL;
+    *count_out = 0;
+
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+
+    process_id = GetCurrentProcessId();
+    current_thread_id = GetCurrentThreadId();
+
+    mg_zero(&entry, sizeof(entry));
+    entry.dwSize = sizeof(entry);
+    if (!Thread32First(snapshot, &entry)) {
+        CloseHandle(snapshot);
+        return 0;
+    }
+
+    do {
+        HANDLE th;
+        if (entry.th32OwnerProcessID != process_id ||
+            entry.th32ThreadID == current_thread_id) {
+            goto next;
+        }
+        th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE,
+                        entry.th32ThreadID);
+        if (!th) {
+            goto next;
+        }
+        if (count >= capacity) {
+            DWORD new_cap = capacity ? capacity * 2u : 16u;
+            HANDLE *grown = (HANDLE *)HeapAlloc(GetProcessHeap(), 0,
+                                                new_cap * sizeof(HANDLE));
+            if (!grown) {
+                /* OOM: release what we have and bail. */
+                DWORD i;
+                for (i = 0; i < count; ++i) {
+                    CloseHandle(handles[i]);
+                }
+                if (handles) {
+                    HeapFree(GetProcessHeap(), 0, handles);
+                }
+                CloseHandle(th);
+                CloseHandle(snapshot);
+                return -1;
+            }
+            if (handles) {
+                mg_copy(grown, handles, count * sizeof(HANDLE));
+                HeapFree(GetProcessHeap(), 0, handles);
+            }
+            handles = grown;
+            capacity = new_cap;
+        }
+        handles[count++] = th;
+    next:
+        entry.dwSize = sizeof(entry);
+    } while (Thread32Next(snapshot, &entry));
+
+    CloseHandle(snapshot);
+    *handles_out = handles;
+    *count_out = count;
+    return 0;
+}
+
+/* Compute the slew cap: max(1, min(64, total_pages / 10)). */
+static uint32_t mg_sweep_slew_cap(uint32_t total_pages)
+{
+    uint32_t cap = total_pages / 10u;
+    if (cap < 1u) cap = 1u;
+    if (cap > 64u) cap = 64u;
+    return cap;
+}
+
+/* The inner sweep. MUST run with g_lock held and MUST NOT be re-entered on
+ * the same thread. Suspends every other thread in the process, reads each
+ * Rip, and re-arms every candidate page no thread is currently inside.
+ * Returns the number of pages re-armed. */
+static int mg_sweep_inner(MemGuardCtx *ctx, uint32_t ms_threshold)
+{
+    LONG64        now = (LONG64)GetTickCount64();
+    uint32_t      slew = mg_sweep_slew_cap(ctx->page_count);
+    uint32_t     *candidates = NULL;
+    uint32_t      cand_count = 0;
+    ULONG_PTR    *rips = NULL;
+    HANDLE       *handles = NULL;
+    DWORD         thread_count = 0;
+    uint32_t      i, k;
+    int           rearmed = 0;
+
+    /* Build the candidate list under the lock. */
+    for (i = 0; i < ctx->page_count && cand_count < slew; ++i) {
+        GuardPage *g = &ctx->pages[i];
+        LONG64 touched;
+        if (g->state != PG_ACTIVE) continue;
+        touched = InterlockedCompareExchange64(
+            (volatile LONG64 *)&g->last_touch, 0, 0);
+        if (touched == 0) continue;
+        if ((uint64_t)(now - touched) < (uint64_t)ms_threshold) continue;
+        if (!candidates) {
+            candidates = (uint32_t *)HeapAlloc(GetProcessHeap(), 0,
+                                               slew * sizeof(uint32_t));
+            if (!candidates) {
+                return 0;
+            }
+        }
+        candidates[cand_count++] = i;
+    }
+
+    if (cand_count == 0) {
+        if (candidates) HeapFree(GetProcessHeap(), 0, candidates);
+        return 0;
+    }
+
+    /* Enumerate every other thread + suspend. The order matters: suspend
+     * first, then read contexts, then transition pages, then resume. */
+    if (mg_enumerate_other_threads(&handles, &thread_count) != 0) {
+        HeapFree(GetProcessHeap(), 0, candidates);
+        return 0;
+    }
+
+    for (i = 0; i < thread_count; ++i) {
+        /* A fail to suspend one thread is non-fatal; we treat its Rip as
+         * "could be anywhere" by refusing to re-arm any page below. */
+        (void)SuspendThread(handles[i]);
+    }
+
+    if (thread_count > 0) {
+        rips = (ULONG_PTR *)HeapAlloc(GetProcessHeap(), 0,
+                                      thread_count * sizeof(ULONG_PTR));
+        if (!rips) {
+            /* OOM mid-sweep: resume and bail. */
+            for (i = 0; i < thread_count; ++i) {
+                (void)ResumeThread(handles[i]);
+                CloseHandle(handles[i]);
+            }
+            HeapFree(GetProcessHeap(), 0, handles);
+            HeapFree(GetProcessHeap(), 0, candidates);
+            return 0;
+        }
+    }
+
+    for (i = 0; i < thread_count; ++i) {
+        CONTEXT c;
+        mg_zero(&c, sizeof(c));
+        c.ContextFlags = CONTEXT_CONTROL;
+        if (!GetThreadContext(handles[i], &c)) {
+            /* Unknown Rip: pretend the thread is sitting at the "worst
+             * possible" address so no candidate can be re-armed below. We
+             * flag this with (ULONG_PTR)-1 and the per-page check accepts
+             * it as "always covers". */
+            rips[i] = (ULONG_PTR)-1;
+            continue;
+        }
+#if defined(_M_X64) || defined(__x86_64__)
+        rips[i] = (ULONG_PTR)c.Rip;
+#else
+        rips[i] = (ULONG_PTR)c.Eip;
+#endif
+    }
+
+    for (k = 0; k < cand_count; ++k) {
+        uint32_t   gp = candidates[k];
+        GuardPage *g  = &ctx->pages[gp];
+        ULONG_PTR  lo, hi;
+        int        covered = 0;
+
+        if (g->state != PG_ACTIVE) continue;   /* raced with the VEH */
+
+        lo = (ULONG_PTR)g->va;
+        hi = lo + g->size;
+        for (i = 0; i < thread_count; ++i) {
+            ULONG_PTR rip = rips[i];
+            if (rip == (ULONG_PTR)-1 || (rip >= lo && rip < hi)) {
+                covered = 1;
+                break;
+            }
+        }
+        if (covered) continue;
+
+        /* mg_park_plain_page does: RW -> XOR -> NOACCESS, with PG_TRANSITION
+         * guarding and PG_FAILED on protection failure. Exactly the state
+         * transition we need for a quiet active page. */
+        if (mg_park_plain_page(ctx, gp) == 0) {
+            /* Reset the clock so a re-activation starts fresh. */
+            InterlockedExchange64((volatile LONG64 *)&g->last_touch, 0);
+            ++rearmed;
+        }
+    }
+
+    for (i = 0; i < thread_count; ++i) {
+        (void)ResumeThread(handles[i]);
+        CloseHandle(handles[i]);
+    }
+    if (handles) HeapFree(GetProcessHeap(), 0, handles);
+    if (rips)    HeapFree(GetProcessHeap(), 0, rips);
+    HeapFree(GetProcessHeap(), 0, candidates);
+    return rearmed;
+}
+
+/* Compute a jittered sleep interval around sweep_interval_ms (±10%). */
+static DWORD mg_sweep_jittered_interval(uint32_t interval_ms)
+{
+    uint32_t jitter_range;
+    uint32_t jitter_u32 = 0;
+    int32_t  signed_jitter;
+
+    if (interval_ms == 0) return 0;
+    jitter_range = interval_ms / 10u;   /* ±10% */
+    if (jitter_range == 0) return (DWORD)interval_ms;
+    if (crypto_csprng(&jitter_u32, sizeof(jitter_u32)) != 0) {
+        /* CSPRNG failed: fall back to the unjittered interval. */
+        return (DWORD)interval_ms;
+    }
+    signed_jitter = (int32_t)(jitter_u32 % (2u * jitter_range + 1u))
+                    - (int32_t)jitter_range;
+    if (signed_jitter < 0 && (uint32_t)(-signed_jitter) >= interval_ms) {
+        return 1;
+    }
+    return (DWORD)((int32_t)interval_ms + signed_jitter);
+}
+
+/* Soak worker: event-driven loop. Shuts down cleanly on stop event. */
+static DWORD WINAPI mg_sweep_worker(LPVOID param)
+{
+    MemGuardCtx *ctx = (MemGuardCtx *)param;
+    while (ctx == g_ctx && g_lock_ready) {
+        DWORD wait = mg_sweep_jittered_interval(ctx->sweep_interval_ms);
+        DWORD rv = WaitForSingleObjectEx(ctx->sweep_stop_event, wait, FALSE);
+        if (rv == WAIT_OBJECT_0) break;
+        if (rv != WAIT_TIMEOUT) break;  /* defensive: unknown signal => stop  */
+
+        EnterCriticalSection(&g_lock);
+        /* Guard against a shutdown that nulled g_ctx between checks. */
+        if (g_ctx == ctx) {
+            (void)mg_sweep_inner(ctx, ctx->sweep_ms_threshold);
+        }
+        LeaveCriticalSection(&g_lock);
+    }
+    return 0;
+}
+
+/* Public entry point. See the design doc and stub_hooks.h for the contract. */
+int memguard_evict_idle_cooperative(uint32_t ms_threshold, uint32_t mode)
+{
+    MemGuardCtx *ctx = g_ctx;
+    int          rearmed = 0;
+
+    if (!ctx || !g_lock_ready) {
+        return 0;
+    }
+    if (ms_threshold == 0) {
+        /* A zero threshold would re-arm every active page every sweep —
+         * refuse rather than cause thrashing. */
+        return 0;
+    }
+
+    if (mode == MEMGUARD_SWEEP_SOAK) {
+        uint32_t interval_ms = 60000u;   /* production default */
+        char     env_buf[32];
+        DWORD    env_len;
+
+        env_len = GetEnvironmentVariableA("LETHE_MEMGUARD_IDLE_MS",
+                                          env_buf, sizeof(env_buf));
+        if (env_len > 0 && env_len < sizeof(env_buf)) {
+            /* Parse ascii uint32 without CRT. */
+            uint32_t v = 0;
+            DWORD i;
+            int valid = 1;
+            for (i = 0; i < env_len; ++i) {
+                char c = env_buf[i];
+                if (c < '0' || c > '9') { valid = 0; break; }
+                if (v > (UINT32_MAX - (uint32_t)(c - '0')) / 10u) {
+                    valid = 0; break;
+                }
+                v = v * 10u + (uint32_t)(c - '0');
+            }
+            if (valid && v >= 100u) {
+                interval_ms = v;
+            }
+        }
+
+        if (InterlockedCompareExchange(&ctx->sweep_worker_running, 1, 0) != 0) {
+            /* Already running (idempotent). */
+            return 0;
+        }
+
+        ctx->sweep_ms_threshold = ms_threshold;
+        ctx->sweep_interval_ms = interval_ms;
+        ctx->sweep_stop_event = CreateEventW(NULL, TRUE /* manual */,
+                                             FALSE /* initial */, NULL);
+        if (!ctx->sweep_stop_event) {
+            ctx->sweep_worker_running = 0;
+            return 0;
+        }
+        ctx->sweep_worker = CreateThread(NULL, 0, mg_sweep_worker, ctx,
+                                         0, NULL);
+        if (!ctx->sweep_worker) {
+            CloseHandle(ctx->sweep_stop_event);
+            ctx->sweep_stop_event = NULL;
+            ctx->sweep_worker_running = 0;
+            return 0;
+        }
+        return 0;
+    }
+
+    /* MEMGUARD_SWEEP_DEFAULT: one synchronous pass. */
+    EnterCriticalSection(&g_lock);
+    rearmed = mg_sweep_inner(ctx, ms_threshold);
+    LeaveCriticalSection(&g_lock);
+    return rearmed;
+}
+
+/*
  * Optional clean teardown. Removes the VEH and wipes + frees the guarded region
  * (page keys included). Safe to call once; a no-op if memguard was not installed.
  */
@@ -951,6 +1395,37 @@ void memguard_shutdown(void)
         memguard_discard_pending_relocs();
         return;
     }
+
+    /* Signal + bounded-wait the soak worker FIRST, before any other
+     * teardown. The worker reads g_ctx and calls mg_sweep_inner which
+     * touches the ctx's pages/secs/keys arrays — all of which
+     * mg_free_region zeroes. Order: signal → bounded wait → close handles
+     * → VEH removal → region free.
+     *
+     * We deliberately use a BOUNDED timeout (not INFINITE): memguard_shutdown
+     * is called from release_dll_runtime (DLL_PROCESS_DETACH) under the
+     * Windows loader lock. An INFINITE join from DllMain is a classic
+     * deadlock antipattern if the worker ever touches a loader-owned API.
+     * The worker's loop checks ``g_ctx == ctx && g_lock_ready`` before
+     * every WaitForSingleObjectEx cycle, so even if the bounded wait
+     * returns before the worker exits, the worker will promptly see the
+     * nulled g_ctx and exit on its own. CloseHandle on a running thread
+     * handle is safe — it releases the handle; the thread continues until
+     * it hits the stop condition. */
+    if (ctx->sweep_worker) {
+        if (ctx->sweep_stop_event) {
+            SetEvent(ctx->sweep_stop_event);
+        }
+        (void)WaitForSingleObjectEx(ctx->sweep_worker, 500, FALSE);
+        CloseHandle(ctx->sweep_worker);
+        ctx->sweep_worker = NULL;
+    }
+    if (ctx->sweep_stop_event) {
+        CloseHandle(ctx->sweep_stop_event);
+        ctx->sweep_stop_event = NULL;
+    }
+    ctx->sweep_worker_running = 0;
+
     if (ctx->veh) {
         RemoveVectoredExceptionHandler(ctx->veh);
         ctx->veh = NULL;

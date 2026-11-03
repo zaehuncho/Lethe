@@ -212,10 +212,77 @@ typedef enum VvmOpcode {
     DVM_LOAD16      = 0x34, /* pop addr -> push *(uint16_t *)addr (zero-ext) */
     DVM_STORE16     = 0x35, /* pop val, pop addr -> *(uint16_t *)addr = val  */
     DVM_ROT3        = 0x36, /* rotate top 3: [c b a] -> [a c b] (top=b)     */
-    DVM_PICK        = 0x37  /* 1 byte n: copy stack[sp-1-n] to top (0=DUP)  */
+    DVM_PICK        = 0x37, /* 1 byte n: copy stack[sp-1-n] to top (0=DUP)  */
+
+    /*
+     * Tier-2 exception/unwind opcodes -- RESERVED, NOT DISPATCHED.
+     *
+     * Space reserved per lifter/EXCEPTION_FRAME_DESIGN.md SS8 (P0 rollout
+     * gate: "Reserve opcode space ... no interpreter logic yet"). The spec
+     * names 0x90-0x99 as an example; that collides with the per-build
+     * shuffle layer's decoy canonical-ID band (DECOY_CANONICAL_BASE=0x80
+     * plus 17 decoy slots = 0x80..0x90 inclusive, see
+     * daedalus/shuffle_opcodes.py) -- 0x90 is already a decoy canonical ID
+     * there, so a real opcode must not claim it. 0xA0-0xA9 is the next free
+     * range and is what both daedalus_asm.py's OPCODES and
+     * shuffle_opcodes.py's CANONICAL_OPCODES actually use.
+     *
+     * These values are not referenced by any `case` in daedalus_vm.c's
+     * dispatch switch in this pass -- a wire byte in this range still falls
+     * through to the existing `default:` (unknown opcode -> -1), identical
+     * to pre-scaffolding behavior. The Python-side dispatch-table stub that
+     * raises NotImplementedError lives in lifter/exception_frame.py.
+     */
+    DVM_FAULT_RAISE            = 0xA0, /* SS3.2 row 1: raise(code: u32)     */
+    DVM_FAULT_RAISE_RECORD     = 0xA1, /* SS3.2 row 2: raise(record: local) */
+    DVM_FAULT_BEGIN_TRY        = 0xA2, /* SS3.2 row 3: begin_try(scope: u16)*/
+    DVM_FAULT_END_TRY          = 0xA3, /* SS3.2 row 4: end_try(scope: u16)  */
+    DVM_FAULT_HANDLER_DISPATCH = 0xA4, /* SS3.2 row 5: dispatch(table:local)*/
+    DVM_FAULT_CONTINUE         = 0xA5, /* SS3.2 row 6: resume after handle  */
+    DVM_FAULT_RETHROW          = 0xA6, /* SS3.2 row 7: re-raise current    */
+    DVM_CLEANUP_PUSH           = 0xA7, /* SS3.2 row 8: push(fn: u16) (P1+P2)*/
+    DVM_CLEANUP_POP            = 0xA8, /* SS3.2 row 9: pop+run (P1+P2)      */
+    DVM_CLEANUP_POP_QUIET      = 0xA9, /* SS3.2 row 10: pop, no run (P1+P2) */
+
+    /*
+     * Indirect-call / IAT opcodes -- RESERVED, NOT DISPATCHED.
+     *
+     * Space reserved per lifter/INDIRECT_CALL_RIP_DISP_DESIGN.md SS8 (P0
+     * rollout gate: "Opcode reservation + ImportDescriptor ABI"). The spec
+     * names 0x2B/0x2C as the example pair; both are already defined with
+     * operand shapes incompatible with the u16 import_index: 0x2B is
+     * DVM_N_CALL_PTR (operand kind 'none', pops ptr+argc from stack) and
+     * 0x2C is DVM_DIV. Repurposing them would break the existing wire-format
+     * round-trip. 0xB0-0xB1 is the next free range above the 0xA0-0xA9
+     * exception block (lifter/EXCEPTION_FRAME_DESIGN.md SS8), clear of
+     * 0x00-0x37 (real opcodes), 0x80-0x90 (decoys), and 0xFF (trap).
+     *
+     * These values are not referenced by any `case` in daedalus_vm.c's
+     * dispatch switch in this pass -- a wire byte in this range still falls
+     * through to the existing `default:` (unknown opcode -> -1), identical
+     * to pre-scaffolding behavior. The Python-side dispatch-table stub that
+     * raises NotImplementedError lives in lifter/import_dispatch.py.
+     */
+    DVM_CALL_IMPORT            = 0xB0, /* SS3.2 call via IAT slot: import_index: u16 */
+    DVM_JMP_IMPORT             = 0xB1  /* SS3.2 tail-call via IAT slot:   import_index: u16 */
 } VvmOpcode;
 
 /* ---- VM state ----------------------------------------------------------- */
+
+/*
+ * Tier-1 (cleanup) state is live below. Tier-2 extension (full VmFaultState
+ * per lifter/EXCEPTION_FRAME_DESIGN.md SS4.2 -- pending_fault_code,
+ * active_scope_id, handler_table_offset, etc.) is still deferred; it adds a
+ * separate `VmFaultState fault_state;` field here once Tier 2 lands. The
+ * Python-side mirror lives at lifter/exception_frame.py:VmFaultState.
+ *
+ * DVM_CLEANUP_MAX rationale: MSVC _C_EH_MAX_NESTING ceiling is 65535;
+ * consumer corpus peaks at ~8 nested __try/catch bodies, 32 gives ~4x
+ * empirical headroom at 64 bytes of state (uint16_t * 32 = one cache-line
+ * pair). Matches lifter/exception_frame.py:VM_CLEANUP_MAX. The C-side
+ * cleanup_stack is wiped alongside `locals` on VM exit.
+ */
+#define DVM_CLEANUP_MAX 32u
 
 typedef struct DaedalusVM {
     uint64_t       stack[DVM_STACK_SIZE];
@@ -230,6 +297,18 @@ typedef struct DaedalusVM {
     uint16_t       data_size;
     uint64_t       args[8];
     int            arg_count;
+    /* Tier-1 cleanup stack (SS3.1 passthrough). u16 scope ids. Wiped on
+     * VM exit alongside `locals`. See exception_frame.py:cleanup_push /
+     * cleanup_pop / cleanup_pop_quiet for the mirror semantics. */
+    uint16_t       cleanup_stack[DVM_CLEANUP_MAX];
+    uint16_t       cleanup_stack_depth;
+    uint32_t       cleanup_pop_count;        /* observable side-effect counter:
+                                              * incremented by DVM_CLEANUP_POP,
+                                              * NOT by DVM_CLEANUP_POP_QUIET.
+                                              * The real destructor invocation
+                                              * lives in the Tier-1 asm shim per
+                                              * SS3.1 point 3; this counter is
+                                              * what tests + probes observe. */
 #ifdef DVM_PAGED_RUNTIME
     int            paged;
     DvmPageCache   page_cache;
