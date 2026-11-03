@@ -455,19 +455,109 @@ If a later corpus survey of real-binary unwind-site nesting shows a true
 max > 24, revisit; the overflow path raises cleanly either way
 (`CleanupStackOverflow` / `-1` return).
 
-### §11.2.3 Not done in this pass (next round scope)
+### §11.2.3 Resolved by §11.2.4 (Tier-2 P1 landing)
 
-- 7 Tier-2 fault opcodes (`fault_raise`, `fault_raise_record`,
-  `fault_begin_try`, `fault_end_try`, `fault_handler_dispatch`,
-  `fault_continue`, `fault_rethrow`) — still `NotImplementedError` stubs
-  in `TIER2_EXCEPTION_DISPATCH`.
-- C-side `VmFaultState` struct (fault_code, scope_id, handler_table) —
-  Python-side mirror exists, C struct still deferred.
-- Tier-1 lifter emission (classification + bytecode generation for
-  `__try` / `__except` / destructor sites).
-- `__lethe_passthrough_handler` asm shim.
-- Oracle wiring into `check` / `check_function` / `check_fault` live
-  paths — the helpers are production-ready, nothing calls them yet.
+The items previously listed here (7 fault-opcode behaviors, C-side
+`VmFaultState` struct) are **done** — see §11.2.4 below.
+
+Items still deferred to the next round:
+
+- **Tier-1 / Tier-2 lifter emission.** Classification of exception-bearing
+  functions (`__try` / `__except` / destructor sites) and bytecode
+  generation into the new opcodes. The lifter still bails at
+  `x64_lifter.py`'s UNW_FLAG check.
+- **`__lethe_passthrough_handler` asm shim.** Native→VM fault handoff on
+  `#DE`, `#UD`, AV. Required to translate CPU-level faults into
+  `fault_raise` opcode sequences.
+- **Oracle wiring into `check` / `check_function` / `check_fault` live
+  paths.** `_check_exception_dispatch_matches_native` and
+  `_check_cleanup_order_matches_native` are production-ready; the live
+  entry points do not yet route through them.
+- **Handler-table data-section emission.** The C-side dispatch walks a
+  (code, entry) table stored in `vm->locals`; the lifter needs to emit
+  these tables alongside the bytecode. Format pinned by
+  `stub/src/daedalus_vm.c:case DVM_FAULT_HANDLER_DISPATCH`.
+
+---
+
+## §11.2.4 Tier-2 P1 fault opcodes landed (2026-11-03)
+
+Status: **All 7 Tier-2 fault opcodes have live Python + C dispatch.** The
+`TIER2_EXCEPTION_DISPATCH` dict is now retained empty for backward
+compatibility; real callables live in `TIER2_FAULT_DISPATCH`.
+
+Code pointers for the Tier-1 passthrough + lifter-emission agents:
+
+| Piece | Location |
+|---|---|
+| Python dispatch (live callables) | `lifter/exception_frame.py:TIER2_FAULT_DISPATCH` |
+| Python `fault_raise` | `lifter/exception_frame.py:fault_raise` |
+| Python `fault_raise_record` | `lifter/exception_frame.py:fault_raise_record` |
+| Python `fault_begin_try` | `lifter/exception_frame.py:fault_begin_try` |
+| Python `fault_end_try` | `lifter/exception_frame.py:fault_end_try` |
+| Python `fault_handler_dispatch` | `lifter/exception_frame.py:fault_handler_dispatch` |
+| Python `fault_continue` | `lifter/exception_frame.py:fault_continue` |
+| Python `fault_rethrow` | `lifter/exception_frame.py:fault_rethrow` |
+| Python scope-stack overflow / underflow / mismatch / no-fault | `lifter/exception_frame.py:ScopeStackOverflow` / `ScopeStackUnderflow` / `ScopeIdMismatch` / `NoFaultPending` |
+| Python `HANDLER_ANY` wildcard constant | `lifter/exception_frame.py:HANDLER_ANY` |
+| Python `VM_SCOPE_STACK_MAX = 32` | `lifter/exception_frame.py:VM_SCOPE_STACK_MAX` |
+| `VmFaultState` scope_stack / scope_stack_depth fields | `lifter/exception_frame.py:VmFaultState` (dataclass) |
+| C-side VM state fields | `stub/src/daedalus_vm.h:DaedalusVM.pending_fault_code` / `pending_fault_record_offset` / `active_scope_id` / `scope_stack` / `scope_stack_depth` / `handler_table_offset` / `fault_raise_count` / `fault_continue_count` |
+| C-side `DVM_SCOPE_STACK_MAX` = 32 | `stub/src/daedalus_vm.h` (`#define DVM_SCOPE_STACK_MAX`) |
+| C-side `DVM_HANDLER_TABLE_SENTINEL` / `DVM_HANDLER_ANY` | `stub/src/daedalus_vm.h` |
+| C-side `DVM_FAULT_RAISE` dispatch (0xA0) | `stub/src/daedalus_vm.c:case DVM_FAULT_RAISE` — bumps `fault_raise_count` |
+| C-side `DVM_FAULT_RAISE_RECORD` dispatch (0xA1) | `stub/src/daedalus_vm.c:case DVM_FAULT_RAISE_RECORD` — reads ExceptionCode from `vm->locals[record_offset]` |
+| C-side `DVM_FAULT_BEGIN_TRY` dispatch (0xA2) | `stub/src/daedalus_vm.c:case DVM_FAULT_BEGIN_TRY` |
+| C-side `DVM_FAULT_END_TRY` dispatch (0xA3) | `stub/src/daedalus_vm.c:case DVM_FAULT_END_TRY` — enforces scope_id balance |
+| C-side `DVM_FAULT_HANDLER_DISPATCH` dispatch (0xA4) | `stub/src/daedalus_vm.c:case DVM_FAULT_HANDLER_DISPATCH` — walks (code, entry) table in `vm->locals` until sentinel or match |
+| C-side `DVM_FAULT_CONTINUE` dispatch (0xA5) | `stub/src/daedalus_vm.c:case DVM_FAULT_CONTINUE` — bumps `fault_continue_count` |
+| C-side `DVM_FAULT_RETHROW` dispatch (0xA6) | `stub/src/daedalus_vm.c:case DVM_FAULT_RETHROW` — bumps `fault_raise_count` |
+| Oracle: real exception-dispatch comparison | `lifter/oracle.py:_check_exception_dispatch_matches_native` — returns per-field `(name, native, vm)` diffs; `cleanup_order` diffs tag as `cleanup[k]` / `cleanup_length` |
+| Oracle: VmFaultState→dict coercion | `lifter/oracle.py:_coerce_dispatch_view` |
+| Oracle: backward-compat scaffolding alias | `lifter/oracle.py:_mock_exception_dispatch` — thin wrapper, delegates nothing (returns scaffolding placeholder unchanged) |
+| Tier-2 behavior tests (raise / raise_record / begin_try / end_try / handler_dispatch / continue / rethrow / nested / rethrow-chain / EXCEPTION_RECORD propagation / overflow / underflow) | `tests/test_lifter_exceptions.py` — 39 new behavior tests + 7 new oracle tests |
+
+### §11.2.4.1 Handler-table wire format
+
+The C-side dispatch walks a handler table living in `vm->locals`:
+
+```c
+// At offset `table_off` in vm->locals:
+struct VmHandlerTableEntry {
+    uint32_t exception_code;    // DVM_HANDLER_ANY (0xFFFFFFFF) matches any
+    uint32_t handler_vm_entry;  // byte offset into vm->code
+};
+// Table is terminated by the (0, 0) sentinel.
+```
+
+The operand of `DVM_FAULT_HANDLER_DISPATCH` is a u16 local offset; the u32
+at that offset is the byte offset of the table itself. First match wins
+(lifter emits in priority order; `catch (...)` / `__except(1)` wildcards
+go last by convention).
+
+### §11.2.4.2 Observable counters
+
+Two u32 counters on `DaedalusVM` expose fault-path activity to oracle +
+tests without coupling to internal PC state:
+
+- `fault_raise_count` — incremented by `DVM_FAULT_RAISE`,
+  `DVM_FAULT_RAISE_RECORD`, and `DVM_FAULT_RETHROW` (rethrow is another
+  raise event).
+- `fault_continue_count` — incremented by `DVM_FAULT_CONTINUE` only;
+  measures how many faults were cleanly handled vs. rethrown or escaped.
+
+Matches the Tier-1 convention (`cleanup_pop_count`) — observable
+side-effect handles that let tests + the asm shim pin behavior without
+peeking at private PC/dispatch state.
+
+### §11.2.4.3 Pending next round
+
+- Lifter emission + bail removal (the actual 73% unlock).
+- `__lethe_passthrough_handler` asm shim for native→VM fault handoff.
+- Oracle wire-up into `check` / `check_function` / `check_fault`.
+- Handler-table emission on the packer side (lifter owns the data-section
+  byte layout per §11.2.4.1).
+- Chained-unwind (`UNW_FLAG_CHAININFO`) handling — P3 per §8.
 
 ---
 

@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Validate an aggregated vm_matrix.json against the release-engineering contract.
+
+Consumed by ``tools/production_gate.py`` to flip
+``release.clean_vm_matrix`` from ``unverified`` to ``proven``.
+
+Exit codes:
+    0  -- matrix is valid for release; every required VM passes every check
+    1  -- matrix is invalid or incomplete; one diff line per failure on stderr
+    2  -- matrix file is missing or unreadable
+    3  -- matrix contents are structurally malformed (schema violation)
+
+CLI::
+
+    python scripts/vm_matrix_validate.py
+    python scripts/vm_matrix_validate.py --matrix release-evidence/vm_matrix.json
+    python scripts/vm_matrix_validate.py --required w10-22h2,w11-23h2,w11-24h2
+    python scripts/vm_matrix_validate.py --max-signature-age-hours 48
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MATRIX = ROOT / "release-evidence" / "vm_matrix.json"
+DEFAULT_REQUIRED = "w10-22h2,w11-23h2,w11-24h2"
+DEFAULT_MAX_SIG_AGE_HOURS = 48
+
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+VM_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+WIN_VER_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?\Z")
+
+PER_VM_REQUIRED_FIELDS: tuple[str, ...] = (
+    "schema",
+    "vm_name",
+    "vm_snapshot",
+    "artifact_sha256",
+    "windows_version",
+    "defender_signature_date",
+    "defender_signature_age_hours",
+    "defender_scan_verdict",
+    "defender_scan_output",
+    "authenticode_status",
+    "authenticode_signer",
+    "authenticode_timestamp_valid",
+    "launch_exit_code",
+    "launch_crash_dump_path",
+    "launch_duration_ms",
+    "evidence_captured_at",
+)
+
+TOP_LEVEL_REQUIRED_FIELDS: tuple[str, ...] = (
+    "schema",
+    "artifact_sha256",
+    "aggregated_at",
+    "vms",
+    "pass_count",
+    "fail_count",
+)
+
+
+class MatrixMalformed(ValueError):
+    """The matrix structure violates the schema contract (exit 3)."""
+
+
+class MatrixInvalid(ValueError):
+    """The matrix is well-formed but fails release criteria (exit 1).
+
+    Carries a list of one-line diff messages.
+    """
+
+    def __init__(self, failures: list[str]) -> None:
+        super().__init__("; ".join(failures))
+        self.failures = failures
+
+
+def _parse_iso8601(value: Any, field: str) -> datetime:
+    if not isinstance(value, str):
+        raise MatrixMalformed(f"{field}: expected ISO-8601 string, got {type(value).__name__}")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise MatrixMalformed(f"{field}: invalid ISO-8601 timestamp: {value!r} ({exc})") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _check_schema(matrix: dict[str, Any]) -> None:
+    for field in TOP_LEVEL_REQUIRED_FIELDS:
+        if field not in matrix:
+            raise MatrixMalformed(f"top-level matrix missing field: {field}")
+    if matrix["schema"] != 1:
+        raise MatrixMalformed(f"top-level schema must be 1, got {matrix['schema']!r}")
+    if not isinstance(matrix["artifact_sha256"], str) or not SHA256_RE.fullmatch(matrix["artifact_sha256"]):
+        raise MatrixMalformed("top-level artifact_sha256 must be lowercase SHA-256")
+    _parse_iso8601(matrix["aggregated_at"], "aggregated_at")
+    if not isinstance(matrix["vms"], list) or not matrix["vms"]:
+        raise MatrixMalformed("vms must be a non-empty list")
+    if not isinstance(matrix["pass_count"], int) or matrix["pass_count"] < 0:
+        raise MatrixMalformed("pass_count must be a non-negative integer")
+    if not isinstance(matrix["fail_count"], int) or matrix["fail_count"] < 0:
+        raise MatrixMalformed("fail_count must be a non-negative integer")
+
+
+def _check_per_vm_shape(entry: dict[str, Any], index: int) -> None:
+    label = f"vms[{index}]"
+    if not isinstance(entry, dict):
+        raise MatrixMalformed(f"{label}: must be an object")
+    missing = [field for field in PER_VM_REQUIRED_FIELDS if field not in entry]
+    if missing:
+        raise MatrixMalformed(f"{label}: missing fields: {', '.join(missing)}")
+    if entry["schema"] != 1:
+        raise MatrixMalformed(f"{label}.schema must be 1, got {entry['schema']!r}")
+    for key, pattern, desc in (
+        ("artifact_sha256", SHA256_RE, "lowercase SHA-256"),
+        ("vm_name", VM_NAME_RE, "VM identifier"),
+        ("windows_version", WIN_VER_RE, "Windows build string"),
+    ):
+        value = entry.get(key)
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            raise MatrixMalformed(f"{label}.{key}: invalid {desc}: {value!r}")
+    if entry["defender_scan_verdict"] not in {"clean", "found", "error"}:
+        raise MatrixMalformed(f"{label}.defender_scan_verdict invalid: {entry['defender_scan_verdict']!r}")
+    if entry["authenticode_status"] not in {"Valid", "HashMismatch", "NotSigned", "UnknownError"}:
+        raise MatrixMalformed(f"{label}.authenticode_status invalid: {entry['authenticode_status']!r}")
+    if not isinstance(entry["authenticode_timestamp_valid"], bool):
+        raise MatrixMalformed(f"{label}.authenticode_timestamp_valid must be boolean")
+    if not isinstance(entry["launch_exit_code"], int):
+        raise MatrixMalformed(f"{label}.launch_exit_code must be integer")
+    if not isinstance(entry["launch_duration_ms"], int) or entry["launch_duration_ms"] < 0:
+        raise MatrixMalformed(f"{label}.launch_duration_ms must be a non-negative integer")
+    if not isinstance(entry["defender_signature_age_hours"], int) or entry["defender_signature_age_hours"] < 0:
+        raise MatrixMalformed(f"{label}.defender_signature_age_hours must be a non-negative integer")
+    _parse_iso8601(entry["defender_signature_date"], f"{label}.defender_signature_date")
+    _parse_iso8601(entry["evidence_captured_at"], f"{label}.evidence_captured_at")
+
+
+def validate(
+    matrix: dict[str, Any],
+    *,
+    required_vms: tuple[str, ...],
+    max_sig_age_hours: int,
+) -> None:
+    """Raise MatrixMalformed (exit 3) or MatrixInvalid (exit 1); return None on pass."""
+    _check_schema(matrix)
+    for index, entry in enumerate(matrix["vms"]):
+        _check_per_vm_shape(entry, index)
+
+    failures: list[str] = []
+
+    # Required VM coverage (case-insensitive compare).
+    present = {entry["vm_name"].lower() for entry in matrix["vms"]}
+    missing = [name for name in required_vms if name.lower() not in present]
+    if missing:
+        failures.append(f"missing required VM(s): {', '.join(missing)}")
+
+    # All per-VM artifact hashes must match the top-level.
+    expected_hash = matrix["artifact_sha256"]
+    for entry in matrix["vms"]:
+        if entry["artifact_sha256"] != expected_hash:
+            failures.append(
+                f"{entry['vm_name']}: artifact_sha256 mismatch "
+                f"(top={expected_hash[:12]}..., vm={entry['artifact_sha256'][:12]}...)"
+            )
+
+    # Per-VM release criteria.
+    for entry in matrix["vms"]:
+        name = entry["vm_name"]
+        if entry["defender_scan_verdict"] != "clean":
+            failures.append(
+                f"{name}: Defender verdict is {entry['defender_scan_verdict']!r} (expected 'clean')"
+            )
+        if entry["authenticode_status"] != "Valid":
+            failures.append(
+                f"{name}: Authenticode status is {entry['authenticode_status']!r} (expected 'Valid')"
+            )
+        if not entry["authenticode_timestamp_valid"]:
+            failures.append(f"{name}: Authenticode timestamp is not valid at capture time")
+        if entry["launch_exit_code"] != 0:
+            failures.append(
+                f"{name}: launch exit code is {entry['launch_exit_code']} (expected 0)"
+            )
+        if entry["defender_signature_age_hours"] > max_sig_age_hours:
+            failures.append(
+                f"{name}: Defender signature age "
+                f"{entry['defender_signature_age_hours']}h exceeds ceiling {max_sig_age_hours}h"
+            )
+
+    # pass_count / fail_count agree with observed criteria.
+    observed_pass = 0
+    for entry in matrix["vms"]:
+        if (
+            entry["defender_scan_verdict"] == "clean"
+            and entry["authenticode_status"] == "Valid"
+            and entry["authenticode_timestamp_valid"] is True
+            and entry["launch_exit_code"] == 0
+            and 0 <= entry["defender_signature_age_hours"] <= max_sig_age_hours
+        ):
+            observed_pass += 1
+    observed_fail = len(matrix["vms"]) - observed_pass
+    if matrix["pass_count"] != observed_pass or matrix["fail_count"] != observed_fail:
+        failures.append(
+            f"pass/fail counts drift from observations: "
+            f"declared pass={matrix['pass_count']} fail={matrix['fail_count']}, "
+            f"observed pass={observed_pass} fail={observed_fail}"
+        )
+
+    if failures:
+        raise MatrixInvalid(failures)
+
+
+def _resolve_required(value: str) -> tuple[str, ...]:
+    return tuple(sorted({token.strip() for token in value.split(",") if token.strip()}))
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--matrix", type=Path, default=DEFAULT_MATRIX)
+    parser.add_argument(
+        "--required",
+        type=str,
+        default=DEFAULT_REQUIRED,
+        help="Comma-separated required VM names (case-insensitive). "
+        f"Default: {DEFAULT_REQUIRED}",
+    )
+    parser.add_argument(
+        "--max-signature-age-hours",
+        type=int,
+        default=DEFAULT_MAX_SIG_AGE_HOURS,
+        help="Defender signature age ceiling in hours "
+        f"(default {DEFAULT_MAX_SIG_AGE_HOURS}).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    matrix_path = args.matrix.resolve()
+    if not matrix_path.is_file():
+        if args.format == "json":
+            print(json.dumps({
+                "schema": 1,
+                "ready": False,
+                "error": f"matrix file not found: {matrix_path}",
+            }, sort_keys=True))
+        else:
+            print(f"vm_matrix_validate: matrix file not found: {matrix_path}", file=sys.stderr)
+        return 2
+    try:
+        matrix = json.loads(matrix_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        if args.format == "json":
+            print(json.dumps({
+                "schema": 1,
+                "ready": False,
+                "error": f"cannot read matrix: {exc}",
+            }, sort_keys=True))
+        else:
+            print(f"vm_matrix_validate: cannot read matrix: {exc}", file=sys.stderr)
+        return 2
+
+    required = _resolve_required(args.required)
+    try:
+        validate(matrix, required_vms=required, max_sig_age_hours=args.max_signature_age_hours)
+    except MatrixMalformed as exc:
+        if args.format == "json":
+            print(json.dumps({"schema": 1, "ready": False, "error": str(exc)}, sort_keys=True))
+        else:
+            print(f"vm_matrix_validate: MALFORMED\n  - {exc}", file=sys.stderr)
+        return 3
+    except MatrixInvalid as exc:
+        if args.format == "json":
+            print(json.dumps({
+                "schema": 1,
+                "ready": False,
+                "failures": exc.failures,
+            }, sort_keys=True))
+        else:
+            print("vm_matrix_validate: FAIL", file=sys.stderr)
+            for line in exc.failures:
+                print(f"  - {line}", file=sys.stderr)
+        return 1
+
+    if args.format == "json":
+        print(json.dumps({
+            "schema": 1,
+            "ready": True,
+            "artifact_sha256": matrix["artifact_sha256"],
+            "vms": [entry["vm_name"] for entry in matrix["vms"]],
+            "pass_count": matrix["pass_count"],
+        }, sort_keys=True))
+    else:
+        names = ", ".join(entry["vm_name"] for entry in matrix["vms"])
+        print(
+            f"vm_matrix_validate: PASS "
+            f"(artifact={matrix['artifact_sha256'][:12]}..., vms=[{names}])"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

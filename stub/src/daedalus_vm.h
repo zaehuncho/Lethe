@@ -270,19 +270,33 @@ typedef enum VvmOpcode {
 /* ---- VM state ----------------------------------------------------------- */
 
 /*
- * Tier-1 (cleanup) state is live below. Tier-2 extension (full VmFaultState
- * per lifter/EXCEPTION_FRAME_DESIGN.md SS4.2 -- pending_fault_code,
- * active_scope_id, handler_table_offset, etc.) is still deferred; it adds a
- * separate `VmFaultState fault_state;` field here once Tier 2 lands. The
- * Python-side mirror lives at lifter/exception_frame.py:VmFaultState.
+ * Tier-1 (cleanup) and Tier-2 (full fault) state are both live below.
+ * The Python-side mirror lives at lifter/exception_frame.py:VmFaultState.
  *
  * DVM_CLEANUP_MAX rationale: MSVC _C_EH_MAX_NESTING ceiling is 65535;
  * consumer corpus peaks at ~8 nested __try/catch bodies, 32 gives ~4x
  * empirical headroom at 64 bytes of state (uint16_t * 32 = one cache-line
  * pair). Matches lifter/exception_frame.py:VM_CLEANUP_MAX. The C-side
  * cleanup_stack is wiped alongside `locals` on VM exit.
+ *
+ * DVM_SCOPE_STACK_MAX follows the same rationale -- real-world __try
+ * nesting peaks at ~6-8, 32 gives 4x headroom. Separate from cleanup_stack
+ * because the two stacks have different lifecycles (destructor-equivalents
+ * vs. active try-scope IDs for handler lookup). Matches
+ * lifter/exception_frame.py:VM_SCOPE_STACK_MAX.
  */
-#define DVM_CLEANUP_MAX 32u
+#define DVM_CLEANUP_MAX     32u
+#define DVM_SCOPE_STACK_MAX 32u
+
+/* Handler-table walker sentinel: a (code, entry) pair of (0, 0) ends the
+ * table. Matches the lifter emitter convention; keep in sync with
+ * tests/test_lifter_exceptions.py expectations. */
+#define DVM_HANDLER_TABLE_SENTINEL 0u
+
+/* Wildcard handler code: matches any pending fault. Mirrors
+ * lifter/exception_frame.py:HANDLER_ANY and SS3.2's "0xFFFFFFFF for any"
+ * convention. */
+#define DVM_HANDLER_ANY 0xFFFFFFFFu
 
 typedef struct DaedalusVM {
     uint64_t       stack[DVM_STACK_SIZE];
@@ -309,6 +323,29 @@ typedef struct DaedalusVM {
                                               * lives in the Tier-1 asm shim per
                                               * SS3.1 point 3; this counter is
                                               * what tests + probes observe. */
+    /* Tier-2 fault state (SS3.2 full fault model). Wiped alongside the rest
+     * of the VM state on entry/exit via dvm_state_wipe. See
+     * exception_frame.py's fault_raise / fault_begin_try / fault_rethrow /
+     * fault_continue / fault_handler_dispatch for the mirror semantics. */
+    uint32_t       pending_fault_code;       /* 0 = no fault pending         */
+    uint64_t       pending_fault_record_offset; /* u64 offset into vm->locals
+                                                 * where an EXCEPTION_RECORD
+                                                 * was captured; 0 = synthesized
+                                                 * raise (no record)          */
+    uint16_t       active_scope_id;          /* current __try scope ID       */
+    uint16_t       scope_stack[DVM_SCOPE_STACK_MAX]; /* nested outer scopes  */
+    uint16_t       scope_stack_depth;
+    uint32_t       handler_table_offset;     /* last walked table offset;
+                                              * observable for oracle +
+                                              * probes */
+    uint32_t       fault_raise_count;        /* observable side-effect counter:
+                                              * incremented by DVM_FAULT_RAISE /
+                                              * DVM_FAULT_RAISE_RECORD /
+                                              * DVM_FAULT_RETHROW. Oracle +
+                                              * tests consult this to see how
+                                              * many times the fault path fired. */
+    uint32_t       fault_continue_count;     /* observable: times a fault was
+                                              * handled cleanly via DVM_FAULT_CONTINUE */
 #ifdef DVM_PAGED_RUNTIME
     int            paged;
     DvmPageCache   page_cache;

@@ -223,18 +223,94 @@ def check_fault(code: bytes, init=None, mem=None, mem_base=MEM_BASE, *,
 # real SS5.1/5.2 implementation once Tier 2 lands.
 # ---------------------------------------------------------------------------
 
+def _check_exception_dispatch_matches_native(native_result, vm_state):
+    """SS5 exception-dispatch oracle: diff a native-side exception-handling
+    outcome against the VM-side `VmFaultState` reached by the Tier-2 opcodes.
+
+    Both arguments are dicts with the same shape (also accept
+    `VmFaultState` or any object exposing the listed attributes):
+
+      {
+        "handler_rva": int,           # VM entry (or RVA) the handler reached
+        "cleanup_order": list[int],   # ordered scope_ids the cleanup chain fired
+        "pending_fault_code": int,    # 0 == fault was continued; non-zero == rethrown
+        "pending_fault_record_offset": int,  # 0 == synthesized, non-zero == record-carrying
+        "active_scope_id": int,       # scope visible to the handler (after rethrow pops)
+      }
+
+    Returns an empty list `[]` when every field matches. Returns a list of
+    `(field_name, native_value, vm_value)` tuples naming each divergence.
+    Cleanup-order divergence delegates to
+    `_check_cleanup_order_matches_native` and is prefixed with "cleanup[k]"
+    so the index of first divergence is retained for inspection.
+
+    Called by the Tier-2 handler-dispatch assertion in the EH-corpus harness
+    (lands with the full oracle v1 implementation per SS5.1). Isolation
+    tests exercise this helper directly.
+    """
+    native = _coerce_dispatch_view(native_result, "native")
+    vm = _coerce_dispatch_view(vm_state, "vm")
+
+    diffs = []
+    for key in (
+        "handler_rva",
+        "pending_fault_code",
+        "pending_fault_record_offset",
+        "active_scope_id",
+    ):
+        if native[key] != vm[key]:
+            diffs.append((key, native[key], vm[key]))
+
+    cleanup_diff = _check_cleanup_order_matches_native(
+        native["cleanup_order"], vm["cleanup_order"],
+    )
+    for entry in cleanup_diff:
+        if isinstance(entry, tuple) and len(entry) == 3 and entry[0] == "length":
+            diffs.append(("cleanup_length", entry[1], entry[2]))
+        elif isinstance(entry, tuple) and len(entry) == 3:
+            idx, nval, vval = entry
+            diffs.append((f"cleanup[{idx}]", nval, vval))
+        else:  # pragma: no cover - defensive; cleanup helper does not emit this shape
+            diffs.append(("cleanup", None, entry))
+    return diffs
+
+
+def _coerce_dispatch_view(obj, which):
+    """Normalize a native-side or VM-side dispatch outcome to a dict.
+
+    Accepts: a dict (any extra keys ignored); a `VmFaultState` (attributes
+    read directly, `cleanup_order`/`handler_rva` default to empty/0); any
+    object exposing the listed attribute names.
+    """
+    required = (
+        "handler_rva",
+        "cleanup_order",
+        "pending_fault_code",
+        "pending_fault_record_offset",
+        "active_scope_id",
+    )
+    if isinstance(obj, dict):
+        missing = [k for k in required if k not in obj]
+        if missing:
+            raise ValueError(
+                f"_coerce_dispatch_view: {which} dict missing keys {missing}"
+            )
+        return {k: obj[k] for k in required}
+    return {
+        "handler_rva": getattr(obj, "handler_rva", 0),
+        "cleanup_order": list(getattr(obj, "cleanup_order", []) or []),
+        "pending_fault_code": getattr(obj, "pending_fault_code", 0),
+        "pending_fault_record_offset": getattr(obj, "pending_fault_record_offset", 0),
+        "active_scope_id": getattr(obj, "active_scope_id", 0),
+    }
+
+
 def _mock_exception_dispatch(fault_code=0, scope_id=0):
-    """Placeholder for the SS5.1 mock Unicorn exception dispatcher.
-
-    Real version: sets up a mock vector table in emulated memory, hooks
-    UC_HOOK_INTR, synthesizes an EXCEPTION_RECORD, and resolves the
-    function's preserved UNWIND_INFO to a VM scope/handler offset.
-
-    This stub takes no CPU state and performs no emulation; it returns the
-    documented placeholder shape so test/tooling code can be written against
-    the eventual real signature before Tier 2 lands. `fault_code` and
-    `scope_id` are accepted (and currently ignored) so callers can be
-    written against the intended real signature.
+    """Thin backward-compat alias retained for isolation tests written against
+    the SS5.1 scaffolding shape. The real comparison lives in
+    `_check_exception_dispatch_matches_native` above; prefer that name in new
+    code. The scaffolding signature (fault_code, scope_id -> placeholder dict)
+    is preserved so pre-Tier-2 callers do not need to change.
     """
     return {"handler_rva": 0, "cleanup_order": []}
 

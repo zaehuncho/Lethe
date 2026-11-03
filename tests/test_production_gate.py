@@ -24,13 +24,17 @@ def test_repository_matrix_is_valid_and_explicitly_red() -> None:
     assert not all_result["ready"]
     assert not exe_result["ready"]
     assert not dll_result["ready"]
-    assert {item["id"] for item in all_result["blockers"]} >= {
-        "mitigation.load_config_cfg_xfg",
+    all_blocker_ids = {item["id"] for item in all_result["blockers"]}
+    assert all_blocker_ids >= {
         "virtualization.selected_functions",
         "hardening.runtime_layers",
         "provenance.fresh_native_stub",
         "release.clean_vm_matrix",
     }
+    # mitigation.load_config_cfg_xfg flipped partial -> proven once the
+    # lifted-hash emission path landed; preservation is now proven by
+    # test_real_xfg_virtualization_accepts_lifted_hashes.
+    assert "mitigation.load_config_cfg_xfg" not in all_blocker_ids
 
 
 def test_json_cli_result_is_machine_readable(capsys: pytest.CaptureFixture[str]) -> None:

@@ -368,6 +368,87 @@ jobs:
         run: python tools/release_check.py --full-report
 ```
 
+### 6.4 Clean-VM matrix invocation
+
+The `release.clean_vm_matrix` row in `docs/production_compatibility.json` is
+promoted **dynamically** by `tools/production_gate.py` when a valid aggregated
+matrix exists at `release-evidence/vm_matrix.json`. The row stays at the
+declared `unverified` status when the file is absent; it moves to `proven`
+when the matrix validates; it demotes to `partial` (criteria failed) or
+`blocked` (malformed / unreadable) with a diagnostic when the matrix is
+present but not acceptable.
+
+Harness pieces (all idle until Isaiah runs them against real VMs):
+
+| Piece | Path | Role |
+|---|---|---|
+| Schema | `scripts/vm_matrix_schema.json` | Per-VM evidence and aggregated matrix structure |
+| Per-VM runner | `scripts/vm_matrix_run.ps1` | Rolls VM back, uploads artifact, runs it, captures Defender + Authenticode + launch evidence; Hyper-V default, VMware via `-Hypervisor vmware` |
+| Aggregator | `scripts/vm_matrix_aggregate.py` | Collates per-VM JSONs into `release-evidence/vm_matrix.json` |
+| Validator | `scripts/vm_matrix_validate.py` | Exit 0 valid / 1 criteria failed / 2 file missing / 3 malformed |
+| Gate wire-up | `tools/production_gate.py:apply_vm_matrix_promotion` | Reads `--vm-matrix` (default `release-evidence/vm_matrix.json`) and mutates the row |
+
+Workflow (Hyper-V, three VMs named per §2.1):
+
+```powershell
+# One-time: snapshot each clean VM
+Checkpoint-VM -Name W10-22H2 -SnapshotName clean-2026-11-03
+Checkpoint-VM -Name W11-23H2 -SnapshotName clean-2026-11-03
+Checkpoint-VM -Name W11-24H2 -SnapshotName clean-2026-11-03
+
+# Per release candidate: capture each VM
+$artifact = "C:\Users\aaron\Desktop\Lethe\release\MyApp.packed.exe"
+$evidenceDir = "C:\Users\aaron\Desktop\Lethe\release-evidence\per-vm"
+foreach ($vm in @('W10-22H2','W11-23H2','W11-24H2')) {
+    pwsh scripts/vm_matrix_run.ps1 `
+        -TargetVm $vm `
+        -VmSnapshot clean-2026-11-03 `
+        -Artifact $artifact `
+        -EvidenceOut $evidenceDir
+}
+
+# Aggregate
+python scripts/vm_matrix_aggregate.py `
+    --inputs release-evidence/per-vm `
+    --output release-evidence/vm_matrix.json
+
+# Validate (optional preview; the gate runs this internally too)
+python scripts/vm_matrix_validate.py `
+    --matrix release-evidence/vm_matrix.json `
+    --required w10-22h2,w11-23h2,w11-24h2
+
+# The production gate now promotes the row:
+python tools/production_gate.py --scope all --format json
+```
+
+Workflow (VMware Workstation, same aggregation / validation steps):
+
+```powershell
+$env:LETHE_VMWARE_GUEST_USER = 'Administrator'
+$env:LETHE_VMWARE_GUEST_PASS = '<guest-password>'
+foreach ($vm in @('W10-22H2','W11-23H2','W11-24H2')) {
+    pwsh scripts/vm_matrix_run.ps1 `
+        -TargetVm $vm `
+        -VmSnapshot clean-2026-11-03 `
+        -Artifact $artifact `
+        -EvidenceOut $evidenceDir `
+        -Hypervisor vmware
+}
+```
+
+Validator exit codes map to:
+
+| Code | Gate effect |
+|---|---|
+| `0` | row -> `proven` |
+| `1` | row -> `partial` with the first failures listed in `blocker` |
+| `2` | row stays at declared `unverified` (treated as "no matrix recorded") |
+| `3` | row -> `blocked` with the malformation named in `blocker` |
+
+The validator is contract-pinned by `tests/test_vm_matrix_validate.py`
+(21 cases) and the gate wire-up by `tests/test_production_gate_vm_matrix.py`
+(all four transition arms + absence).
+
 ---
 
 ## §7 Rollback trigger definitions

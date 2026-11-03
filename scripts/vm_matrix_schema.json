@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lethe.local/schemas/vm_matrix.json",
+  "title": "Clean-VM Windows Compatibility Matrix (release-engineering v2 §6.4)",
+  "description": "Per-VM evidence captured by scripts/vm_matrix_run.ps1, aggregated by scripts/vm_matrix_aggregate.py, validated by scripts/vm_matrix_validate.py and consumed by tools/production_gate.py to flip release.clean_vm_matrix from unverified -> proven.",
+  "type": "object",
+  "required": ["schema", "artifact_sha256", "aggregated_at", "vms", "pass_count", "fail_count"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": 1 },
+    "artifact_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "The packed artifact's SHA-256. Every per-VM entry must agree."
+    },
+    "aggregated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp when vm_matrix_aggregate.py collated the entries."
+    },
+    "vms": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/per_vm_evidence" }
+    },
+    "pass_count": { "type": "integer", "minimum": 0 },
+    "fail_count": { "type": "integer", "minimum": 0 }
+  },
+  "$defs": {
+    "per_vm_evidence": {
+      "type": "object",
+      "required": [
+        "schema",
+        "vm_name",
+        "vm_snapshot",
+        "artifact_sha256",
+        "windows_version",
+        "defender_signature_date",
+        "defender_signature_age_hours",
+        "defender_scan_verdict",
+        "defender_scan_output",
+        "authenticode_status",
+        "authenticode_signer",
+        "authenticode_timestamp_valid",
+        "launch_exit_code",
+        "launch_crash_dump_path",
+        "launch_duration_ms",
+        "evidence_captured_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": 1 },
+        "vm_name": {
+          "type": "string",
+          "description": "Logical VM identifier, e.g. W10-22H2 / W11-23H2 / W11-24H2.",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "vm_snapshot": {
+          "type": "string",
+          "description": "Snapshot name the VM was rolled back to before capture.",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "artifact_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "windows_version": {
+          "type": "string",
+          "description": "Build string from `cmd /c ver` or Get-ComputerInfo.OsBuildNumber, e.g. 10.0.26200 or 10.0.22631.4317.",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$"
+        },
+        "defender_signature_date": {
+          "type": "string",
+          "format": "date-time",
+          "description": "AntivirusSignatureLastUpdated from Get-MpComputerStatus, normalized to UTC."
+        },
+        "defender_signature_age_hours": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Hours between defender_signature_date and evidence_captured_at. Must be < 48 to pass."
+        },
+        "defender_scan_verdict": {
+          "enum": ["clean", "found", "error"],
+          "description": "clean = 0 detections. found = any detection. error = MpCmdRun non-zero without a detection list."
+        },
+        "defender_scan_output": {
+          "type": "string",
+          "description": "Raw stdout from MpCmdRun.exe (truncated to 64 KiB). Preserved verbatim."
+        },
+        "authenticode_status": {
+          "enum": ["Valid", "HashMismatch", "NotSigned", "UnknownError"],
+          "description": "Get-AuthenticodeSignature.Status value."
+        },
+        "authenticode_signer": {
+          "type": "string",
+          "description": "Subject line of the signing cert, empty string when NotSigned."
+        },
+        "authenticode_timestamp_valid": {
+          "type": "boolean",
+          "description": "True when the counter-signer timestamp is present and valid at capture time."
+        },
+        "launch_exit_code": {
+          "type": "integer",
+          "description": "Process exit code after the artifact ran. 0 required to pass."
+        },
+        "launch_crash_dump_path": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string" }
+          ],
+          "description": "Path to a WER minidump on the VM, null when no crash occurred."
+        },
+        "launch_duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wall-clock duration of the artifact run, milliseconds."
+        },
+        "evidence_captured_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO-8601 UTC timestamp when this VM's evidence was written."
+        }
+      }
+    }
+  }
+}

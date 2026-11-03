@@ -782,6 +782,143 @@ static int dvm_run(DaedalusVM *vm)
             break;
         }
 
+        /* ---- Tier-2 exception-frame fault opcodes (SS3.2) --------------- */
+        /* Mirrors lifter/exception_frame.py:fault_raise / fault_raise_record /
+         * fault_begin_try / fault_end_try / fault_handler_dispatch /
+         * fault_continue / fault_rethrow. Semantics kept narrow: state
+         * mutation + observable side-effect counters (fault_raise_count,
+         * fault_continue_count). The actual PC transfer on a handler-match
+         * happens inside fault_handler_dispatch; on a miss the opcode falls
+         * through to allow the lifter's follow-on propagate pattern. */
+        case DVM_FAULT_RAISE: {
+            uint32_t exception_code;
+            if ((uint32_t)vm->pc + 5u > vm->code_size) return -1;
+            exception_code = dvm_rd_u32(ip + 1);
+            if (exception_code == 0u) return -1;    /* 0 collides with sentinel */
+            vm->pending_fault_code = exception_code;
+            vm->pending_fault_record_offset = 0u;
+            vm->fault_raise_count++;
+            vm->pc += 5;
+            break;
+        }
+        case DVM_FAULT_RAISE_RECORD: {
+            uint16_t local_off;
+            uint32_t code_from_record;
+            if ((uint32_t)vm->pc + 3u > vm->code_size) return -1;
+            local_off = dvm_rd_u16(ip + 1);
+            /* The local slot carries the byte offset into vm->locals where
+             * the captured EXCEPTION_RECORD lives. First u32 at that offset
+             * is the ExceptionCode field (matches native EXCEPTION_RECORD
+             * layout). */
+            if ((uint32_t)local_off + 4u > DVM_LOCAL_SIZE) return -1;
+            code_from_record = dvm_rd_u32(&vm->locals[local_off]);
+            if (code_from_record == 0u) return -1;  /* record must have a code */
+            vm->pending_fault_code = code_from_record;
+            vm->pending_fault_record_offset = (uint64_t)local_off;
+            vm->fault_raise_count++;
+            vm->pc += 3;
+            break;
+        }
+        case DVM_FAULT_BEGIN_TRY: {
+            uint16_t scope_id;
+            if ((uint32_t)vm->pc + 3u > vm->code_size) return -1;
+            scope_id = dvm_rd_u16(ip + 1);
+            if (vm->scope_stack_depth >= DVM_SCOPE_STACK_MAX)
+                return -1;                           /* scope-stack overflow */
+            vm->scope_stack[vm->scope_stack_depth++] = vm->active_scope_id;
+            vm->active_scope_id = scope_id;
+            vm->pc += 3;
+            break;
+        }
+        case DVM_FAULT_END_TRY: {
+            uint16_t scope_id;
+            if ((uint32_t)vm->pc + 3u > vm->code_size) return -1;
+            scope_id = dvm_rd_u16(ip + 1);
+            if (vm->scope_stack_depth == 0u)
+                return -1;                           /* scope-stack underflow */
+            if (vm->active_scope_id != scope_id)
+                return -1;                           /* misbalanced begin/end */
+            vm->scope_stack_depth--;
+            vm->active_scope_id = vm->scope_stack[vm->scope_stack_depth];
+            vm->scope_stack[vm->scope_stack_depth] = 0u;
+            vm->pc += 3;
+            break;
+        }
+        case DVM_FAULT_HANDLER_DISPATCH: {
+            uint16_t local_off;
+            uint32_t table_off;
+            uint32_t walk;
+            uint32_t code;
+            uint32_t entry;
+            if ((uint32_t)vm->pc + 3u > vm->code_size) return -1;
+            local_off = dvm_rd_u16(ip + 1);
+            /* The operand is a local offset holding a u32 byte offset into
+             * vm->locals where the handler table begins. Each table entry is
+             * (u32 code, u32 entry); a (0, 0) pair ends the table. If no
+             * fault is pending the opcode is a no-op (safe to emit
+             * defensively per SS4.2 fast-path check). */
+            if ((uint32_t)local_off + 4u > DVM_LOCAL_SIZE) return -1;
+            table_off = dvm_rd_u32(&vm->locals[local_off]);
+            vm->handler_table_offset = table_off;
+            if (vm->pending_fault_code == 0u &&
+                vm->pending_fault_record_offset == 0u) {
+                /* No fault pending -> no-op; advance past the opcode. */
+                vm->pc += 3;
+                break;
+            }
+            walk = table_off;
+            for (;;) {
+                if (walk + 8u > DVM_LOCAL_SIZE) return -1;
+                code = dvm_rd_u32(&vm->locals[walk]);
+                entry = dvm_rd_u32(&vm->locals[walk + 4]);
+                if (code == DVM_HANDLER_TABLE_SENTINEL &&
+                    entry == DVM_HANDLER_TABLE_SENTINEL) {
+                    /* No match: advance PC; lifter emitter follows up with
+                     * fault_rethrow or the native-propagate asm shim. */
+                    vm->pc += 3;
+                    goto fault_dispatch_done;
+                }
+                if (code == DVM_HANDLER_ANY ||
+                    code == vm->pending_fault_code) {
+                    /* Match: PC transfers to the handler's VM entry. The
+                     * pending fault is preserved so the handler can inspect
+                     * pending_fault_code / pending_fault_record_offset. */
+                    if (entry >= vm->code_size) return -1;
+                    vm->pc = entry;
+                    goto fault_dispatch_done;
+                }
+                walk += 8u;
+            }
+fault_dispatch_done:
+            break;
+        }
+        case DVM_FAULT_CONTINUE: {
+            if (vm->pending_fault_code == 0u &&
+                vm->pending_fault_record_offset == 0u)
+                return -1;                           /* no fault to continue */
+            vm->pending_fault_code = 0u;
+            vm->pending_fault_record_offset = 0u;
+            vm->fault_continue_count++;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_FAULT_RETHROW: {
+            if (vm->pending_fault_code == 0u &&
+                vm->pending_fault_record_offset == 0u)
+                return -1;                           /* no fault to rethrow */
+            if (vm->scope_stack_depth == 0u)
+                return -1;                           /* nothing outer */
+            /* Preserve the pending fault; unwind one scope. The interpreter
+             * is expected to re-emit fault_handler_dispatch against the new
+             * active_scope_id's table on the next opcode. */
+            vm->scope_stack_depth--;
+            vm->active_scope_id = vm->scope_stack[vm->scope_stack_depth];
+            vm->scope_stack[vm->scope_stack_depth] = 0u;
+            vm->fault_raise_count++;  /* rethrow is another raise event */
+            vm->pc += 1;
+            break;
+        }
+
         /* ---- Tier-1 exception-frame cleanup opcodes (SS3.1) ------------- */
         /* Mirrors lifter/exception_frame.py:cleanup_push / cleanup_pop /
          * cleanup_pop_quiet. Semantics kept narrow: state manipulation +

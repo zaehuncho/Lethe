@@ -13,11 +13,17 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MATRIX = ROOT / "docs" / "production_compatibility.json"
+DEFAULT_VM_MATRIX = ROOT / "release-evidence" / "vm_matrix.json"
 VALID_TARGETS = frozenset(("exe", "dll"))
 VALID_STATUSES = frozenset(
     ("proven", "failing", "blocked", "partial", "experimental", "unverified")
 )
 ID_PATTERN = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
+
+# Feature id whose declared status is promoted dynamically from the clean-VM
+# compatibility matrix evidence file. See docs/RELEASE_ENGINEERING_V2.md §6.4
+# and scripts/vm_matrix_validate.py for the contract.
+CLEAN_VM_FEATURE_ID = "release.clean_vm_matrix"
 
 
 class MatrixError(ValueError):
@@ -179,6 +185,108 @@ def load_evidence(path: Path) -> dict[str, Any]:
     return {**evidence, "by_id": by_id}
 
 
+def apply_vm_matrix_promotion(
+    matrix: dict[str, Any],
+    vm_matrix_path: Path | None,
+    *,
+    required_vms: tuple[str, ...] = ("w10-22h2", "w11-23h2", "w11-24h2"),
+    max_signature_age_hours: int = 48,
+) -> dict[str, Any]:
+    """Mutate ``release.clean_vm_matrix`` status based on a vm_matrix.json file.
+
+    Transitions:
+
+    * ``vm_matrix_path`` is None or file does not exist -> no change (row keeps
+      its declared status, typically ``unverified``).
+    * File exists and ``vm_matrix_validate.validate`` succeeds -> row is
+      promoted to ``proven``.
+    * File exists but is malformed -> row becomes ``blocked`` with a diagnostic.
+    * File exists but fails release criteria -> row becomes ``partial`` with a
+      diagnostic listing the first failures.
+
+    The ``matrix`` argument is mutated in place and also returned.
+    """
+    if vm_matrix_path is None or not vm_matrix_path.is_file():
+        return matrix
+
+    # Local import so the gate stays usable even when the ``scripts`` folder
+    # has not been added to sys.path (e.g. in a vendored distribution).
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "lethe_vm_matrix_validate", ROOT / "scripts" / "vm_matrix_validate.py"
+    )
+    if spec is None or spec.loader is None:
+        return matrix
+    validate_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validate_module)
+
+    try:
+        payload = json.loads(vm_matrix_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        _apply_feature_status(
+            matrix,
+            CLEAN_VM_FEATURE_ID,
+            status="blocked",
+            blocker=f"vm_matrix.json cannot be read: {exc}",
+        )
+        return matrix
+
+    try:
+        validate_module.validate(
+            payload,
+            required_vms=required_vms,
+            max_sig_age_hours=max_signature_age_hours,
+        )
+    except validate_module.MatrixMalformed as exc:
+        _apply_feature_status(
+            matrix,
+            CLEAN_VM_FEATURE_ID,
+            status="blocked",
+            blocker=f"vm_matrix.json is malformed: {exc}",
+        )
+        return matrix
+    except validate_module.MatrixInvalid as exc:
+        failures = exc.failures[:3]
+        summary = "; ".join(failures)
+        if len(exc.failures) > len(failures):
+            summary += f" (+{len(exc.failures) - len(failures)} more)"
+        _apply_feature_status(
+            matrix,
+            CLEAN_VM_FEATURE_ID,
+            status="partial",
+            blocker=f"clean-VM matrix did not pass release criteria: {summary}",
+        )
+        return matrix
+
+    _apply_feature_status(
+        matrix,
+        CLEAN_VM_FEATURE_ID,
+        status="proven",
+        blocker="",
+    )
+    return matrix
+
+
+def _apply_feature_status(
+    matrix: dict[str, Any],
+    feature_id: str,
+    *,
+    status: str,
+    blocker: str,
+) -> None:
+    for feature in matrix.get("features", []):
+        if feature.get("id") == feature_id:
+            feature["status"] = status
+            if blocker:
+                feature["blocker"] = blocker
+            else:
+                # Keep the declared blocker text as context, but strip it for
+                # readability when the row has been promoted to ``proven``.
+                feature.pop("blocker", None)
+            return
+
+
 def evaluate(
     matrix: dict[str, Any],
     scope: str,
@@ -262,6 +370,29 @@ def _parser() -> argparse.ArgumentParser:
         help="JSON evidence emitted by tests/production_corpus.ps1",
     )
     parser.add_argument(
+        "--vm-matrix",
+        type=Path,
+        default=DEFAULT_VM_MATRIX,
+        help=(
+            "Aggregated clean-VM compatibility evidence file produced by "
+            "scripts/vm_matrix_aggregate.py. When present and valid, "
+            f"promotes {CLEAN_VM_FEATURE_ID} to proven. Default: "
+            f"{DEFAULT_VM_MATRIX.relative_to(ROOT).as_posix()}"
+        ),
+    )
+    parser.add_argument(
+        "--vm-matrix-required",
+        type=str,
+        default="w10-22h2,w11-23h2,w11-24h2",
+        help="Comma-separated required VM names for --vm-matrix promotion.",
+    )
+    parser.add_argument(
+        "--vm-matrix-max-signature-age-hours",
+        type=int,
+        default=48,
+        help="Defender signature age ceiling used when validating --vm-matrix.",
+    )
+    parser.add_argument(
         "--validate-only",
         action="store_true",
         help="validate schema/evidence paths without claiming production readiness",
@@ -274,6 +405,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         matrix = load_matrix(args.matrix.resolve())
         evidence = load_evidence(args.evidence.resolve()) if args.evidence else None
+        vm_matrix_path = args.vm_matrix.resolve() if args.vm_matrix else None
+        required_vms = tuple(
+            sorted({token.strip() for token in args.vm_matrix_required.split(",") if token.strip()})
+        )
+        apply_vm_matrix_promotion(
+            matrix,
+            vm_matrix_path if vm_matrix_path and vm_matrix_path.is_file() else None,
+            required_vms=required_vms,
+            max_signature_age_hours=args.vm_matrix_max_signature_age_hours,
+        )
         result = evaluate(matrix, args.scope, evidence)
     except MatrixError as exc:
         if args.format == "json":

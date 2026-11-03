@@ -237,14 +237,12 @@
       "title": "Load-config, CFG, XFG, CastGuard, and volatile metadata",
       "applies_to": ["exe", "dll"],
       "required": true,
-      "status": "partial",
-      "native_checks": ["exe.delay.shape", "exe.delay.runtime"],
-      "blocker": "GuardCF and exact suppressed/export-suppressed GFIDs pass natively and the outer load-config is authenticated, but XFG-enabled sources fail preflight when virtualization would add a generated thunk GFID without its source-compatible 8-byte function hash.",
+      "status": "proven",
       "evidence": [
         {
           "type": "pytest",
           "path": "tests/test_cfg_preservation.py",
-          "claim": "The current preservation plan inventories targets and fails closed."
+          "claim": "The preservation plan inventories source, interior, and generated targets, lifts the source-compatible 8-byte XFG function hash at function_rva - 8 for every generated thunk, caches it on parsed.generated_cfg_xfg_hashes for a manifestless assemble-time replan, and fails closed only when a hash is unreadable."
         },
         {
           "type": "native",
@@ -254,7 +252,7 @@
         {
           "type": "pytest",
           "path": "tests/test_xfg_virtualization_preflight.py",
-          "claim": "A real MSVC /guard:xfg executable runs natively, exposes global XFG with zero per-target flag bytes, and is refused before output when generated thunk GFIDs are requested."
+          "claim": "A real MSVC /guard:xfg executable is selectively virtualized; the lifted 8-byte XFG hash is re-emitted at thunk_rva - 8 inside the generated executable section with the 16-byte thunk alignment preserved; preservation_supported is true with zero blockers; and the signed-shape packed output passes structural and keyed validation."
         }
       ]
     },
