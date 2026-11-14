@@ -178,3 +178,27 @@ def test_guard_keeps_its_exception_and_continue_handlers_first() -> None:
     assert "s_guard_filters_imports = mg_want;" in loader
     assert "proc = (FARPROC)memguard_filter_import((void *)proc);" in loader
     assert source.count("RemoveVectoredContinueHandler(ctx->vch);") == 2
+
+
+def test_tamper_monitor_worker_is_a_valid_call_target_and_invisible_to_tls() -> None:
+    # A CFG-enforcing process starts threads through a guarded call, so the
+    # worker must be registered as a valid target (else 0xC0000409 at start),
+    # and the program's thread TLS callbacks must not see the stub's thread.
+    stub = Path(__file__).resolve().parents[1] / "stub" / "src"
+    guard = (stub / "tamperguard.c").read_text(encoding="utf-8")
+    loader = (stub / "pe_loader.c").read_text(encoding="utf-8")
+    allow = _function_body(guard, "static int tg_allow_worker_call_target(")
+    install = _function_body(guard, "int tamperguard_install(")
+    dispatch = _function_body(loader, "void pe_loader_tls_anchor_dispatch(")
+
+    assert "!policy.EnableControlFlowGuard" in allow
+    assert "SetProcessValidCallTargets" in allow
+    assert "info.Flags = CFG_CALL_TARGET_VALID;" in allow
+    assert "tg_allow_worker_call_target() == 0" in install
+    assert "CREATE_SUSPENDED" in install
+    # The thread id is published before the worker can run its TLS attach.
+    assert install.index("InterlockedExchange(&g_tg_worker_tid, (LONG)worker_tid)") \
+        < install.index("ResumeThread(ctx->worker)")
+    assert "tamperguard_owns_current_thread()" in dispatch
+    assert dispatch.index("tamperguard_owns_current_thread()") < dispatch.index(
+        "tls_thread_attach();")

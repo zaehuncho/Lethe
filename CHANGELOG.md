@@ -50,6 +50,17 @@ All notable changes to Lethe are documented here. The project follows
   fault, Go's vectored continue handler treated the resumed access violation as
   its own panic and rewrote R8/R9. The guard now keeps a continue handler of
   its own first, which claims exactly the faults the guard resolved.
+- `--tamper-monitor` killed any program built with Control Flow Guard at
+  startup (`0xC0000409`): the monitor's worker thread was not a valid CFG call
+  target. The stub now registers it before starting the thread.
+- `--tamper-monitor` made the protected program's thread attach/detach TLS
+  callbacks fire for the monitor's own worker thread. The loader's TLS
+  dispatch now skips that thread.
+- `scripts/vm_matrix_run.ps1` could not drive a VMware guest: it never passed
+  the password of an encrypted VM (`LETHE_VMWARE_VM_PASS`), assumed `vmrun.exe`
+  was on `PATH`, did not wait for VMware Tools, read the artifact path in the
+  guest from a variable that was never set, and recorded "clean" when Defender
+  was not running. `-SkipRevert` tests the guest in its current state.
 - CI's "Build shard bootstrap" step could not configure: the bootstrap requires
   `LETHE_ORION_ACTIVATE_SHA256` and CI did not pass it. CI now binds the
   documented test digest.

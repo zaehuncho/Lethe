@@ -231,6 +231,65 @@ static DWORD tg_next_interval(const TamperCtx *ctx, uint32_t tick)
                    (j % (TG_INTERVAL_MAX_MS - TG_INTERVAL_MIN_MS + 1u)));
 }
 
+static DWORD WINAPI tg_worker(LPVOID param);
+
+/* The monitor's worker is the stub's thread, not the protected program's. The
+ * loader's TLS dispatch asks this before running the program's thread
+ * attach/detach TLS callbacks, so the program never observes a thread it did
+ * not create. */
+static volatile LONG g_tg_worker_tid;
+
+int tamperguard_owns_current_thread(void)
+{
+    LONG tid = g_tg_worker_tid;
+    return tid != 0 && (DWORD)tid == GetCurrentThreadId();
+}
+
+/*
+ * In a process that enforces Control Flow Guard, Windows starts a thread
+ * through a guarded indirect call, so the start routine must be a valid call
+ * target. The packer lists only the stub's entry point and TLS callbacks in
+ * the output image's guard table, not this worker; without registering it
+ * here a CFG-enabled program is fast-failed (0xC0000409) the instant the
+ * worker starts. Returns nonzero when the target could not be made valid.
+ */
+static int tg_allow_worker_call_target(void)
+{
+    typedef BOOL (WINAPI *GetPolicyFn)(HANDLE, PROCESS_MITIGATION_POLICY,
+                                       PVOID, SIZE_T);
+    typedef BOOL (WINAPI *SetValidTargetsFn)(HANDLE, PVOID, SIZE_T, ULONG,
+                                             PCFG_CALL_TARGET_INFO);
+    PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY policy;
+    CFG_CALL_TARGET_INFO info;
+    HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+    GetPolicyFn get_policy;
+    SetValidTargetsFn set_valid_targets;
+    uintptr_t target = (uintptr_t)(void *)tg_worker;
+    uintptr_t page = target & ~(uintptr_t)0xFFFu;
+
+    if (!kernelbase) {
+        return 1;
+    }
+    get_policy = (GetPolicyFn)(void *)GetProcAddress(
+        kernelbase, "GetProcessMitigationPolicy");
+    tg_zero(&policy, sizeof(policy));
+    if (get_policy &&
+        get_policy(GetCurrentProcess(), ProcessControlFlowGuardPolicy,
+                   &policy, sizeof(policy)) &&
+        !policy.EnableControlFlowGuard) {
+        return 0;   /* CFG is not enforced: every address is callable. */
+    }
+    set_valid_targets = (SetValidTargetsFn)(void *)GetProcAddress(
+        kernelbase, "SetProcessValidCallTargets");
+    if (!set_valid_targets) {
+        return 1;
+    }
+    info.Offset = (ULONG_PTR)(target - page);
+    info.Flags = CFG_CALL_TARGET_VALID;
+    return set_valid_targets(GetCurrentProcess(), (PVOID)page, 0x1000u, 1u,
+                             &info) ? 0 : 1;
+}
+
 static DWORD WINAPI tg_worker(LPVOID param)
 {
     TamperCtx *ctx = (TamperCtx *)param;
@@ -334,7 +393,24 @@ int tamperguard_install(void *image_base, const PackInfo *pi)
     /* Publish before starting the worker so the worker sees a complete ctx. */
     g_tg = ctx;
 
-    ctx->worker = CreateThread(NULL, 0, tg_worker, ctx, 0, NULL);
+    /* Start suspended so the worker's thread id is published before its
+     * thread-attach TLS dispatch runs (see tamperguard_owns_current_thread). */
+    {
+        DWORD worker_tid = 0;
+        ctx->worker = tg_allow_worker_call_target() == 0
+            ? CreateThread(NULL, 0, tg_worker, ctx, CREATE_SUSPENDED,
+                           &worker_tid)
+            : NULL;
+        if (ctx->worker) {
+            InterlockedExchange(&g_tg_worker_tid, (LONG)worker_tid);
+            if (ResumeThread(ctx->worker) == (DWORD)-1) {
+                InterlockedExchange(&g_tg_worker_tid, 0);
+                (void)TerminateThread(ctx->worker, 1);
+                CloseHandle(ctx->worker);
+                ctx->worker = NULL;
+            }
+        }
+    }
     if (!ctx->worker) {
         g_tg = NULL;
         CloseHandle(ctx->stop_evt);
@@ -375,6 +451,7 @@ void tamperguard_shutdown(void)
     if (worker) {
         (void)WaitForSingleObject(worker, 5000);
         CloseHandle(worker);
+        InterlockedExchange(&g_tg_worker_tid, 0);
     }
     if (stop_evt) {
         CloseHandle(stop_evt);

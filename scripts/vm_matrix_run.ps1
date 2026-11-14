@@ -63,7 +63,12 @@ param(
     [Parameter(Mandatory = $true)][string]$EvidenceOut,
     [ValidateSet('hyperv', 'vmware', 'auto')][string]$Hypervisor = 'auto',
     [string]$GuestStagingDir = 'C:\scan-staging',
-    [int]$LaunchTimeoutSec = 300
+    [int]$LaunchTimeoutSec = 300,
+    # VMware only: use the VM exactly as it is running now instead of reverting
+    # to -VmSnapshot first. vmrun cannot take a live snapshot of an encrypted
+    # VM, so this is the way to test a prepared, logged-in guest. Name the
+    # state honestly in -VmSnapshot; the evidence records that string.
+    [switch]$SkipRevert
 )
 
 $ErrorActionPreference = 'Stop'
@@ -205,13 +210,43 @@ function Capture-ViaHyperV {
     return $capture
 }
 
+# vmrun.exe is rarely on PATH; fall back to the default install locations.
+function Resolve-Vmrun {
+    $onPath = Get-Command vmrun.exe -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    foreach ($candidate in @(
+            "$env:ProgramFiles\VMware\VMware Workstation\vmrun.exe",
+            "${env:ProgramFiles(x86)}\VMware\VMware Workstation\vmrun.exe")) {
+        if (Test-Path $candidate) { return $candidate }
+    }
+    throw 'VMware: vmrun.exe not found on PATH or in the default install directory.'
+}
+
+# Run one vmrun command. Encrypted VMs (any Windows 11 guest with a virtual
+# TPM) need the VM password on every call; it comes from LETHE_VMWARE_VM_PASS
+# so it never appears on a command line that is logged. A failed command
+# throws unless -AllowFailure is given, so a broken step cannot be mistaken
+# for evidence.
+function Invoke-Vmrun {
+    param([string[]]$Arguments, [switch]$AllowFailure)
+    $prefix = @('-T', 'ws')
+    if ($env:LETHE_VMWARE_VM_PASS) { $prefix += @('-vp', $env:LETHE_VMWARE_VM_PASS) }
+    $output = & (Resolve-Vmrun) @prefix @Arguments 2>&1
+    $code = $LASTEXITCODE
+    if ($code -ne 0 -and -not $AllowFailure) {
+        throw "vmrun $($Arguments[0]) failed (exit $code): $($output | Out-String)".Trim()
+    }
+    return [pscustomobject]@{ ExitCode = $code; Output = ($output | Out-String).Trim() }
+}
+
 function Capture-ViaVmware {
     param(
         [string]$Vm,
         [string]$Snapshot,
         [string]$HostArtifact,
         [string]$GuestStaging,
-        [int]$TimeoutSec
+        [int]$TimeoutSec,
+        [switch]$NoRevert
     )
     # VMware uses .vmx paths rather than names. If -TargetVm is not a path,
     # look it up in common inventory directories.
@@ -227,8 +262,21 @@ function Capture-ViaVmware {
         $vmxPath = $candidates[0].FullName
     }
     Write-Verbose "[vmware] reverting $vmxPath to snapshot $Snapshot"
-    & vmrun.exe -T ws revertToSnapshot $vmxPath $Snapshot | Out-Null
-    & vmrun.exe -T ws start $vmxPath nogui | Out-Null
+    if (-not $NoRevert) {
+        Invoke-Vmrun @('revertToSnapshot', $vmxPath, $Snapshot) | Out-Null
+        Invoke-Vmrun @('start', $vmxPath, 'nogui') | Out-Null
+    }
+
+    # Guest operations fail until VMware Tools is up; wait for it.
+    $toolsDeadline = (Get-Date).AddSeconds(300)
+    do {
+        $tools = Invoke-Vmrun @('checkToolsState', $vmxPath) -AllowFailure
+        if ($tools.Output -match 'running') { break }
+        Start-Sleep -Seconds 5
+    } while ((Get-Date) -lt $toolsDeadline)
+    if ($tools.Output -notmatch 'running') {
+        throw "VMware: guest tools did not start within 300 s (state: $($tools.Output))."
+    }
 
     $artifactName = Split-Path -Leaf $HostArtifact
     $guestArtifact = Join-Path $GuestStaging $artifactName
@@ -241,21 +289,24 @@ function Capture-ViaVmware {
         throw "VMware path requires LETHE_VMWARE_GUEST_USER and LETHE_VMWARE_GUEST_PASS environment variables for guest ops."
     }
 
-    & vmrun.exe -T ws -gu $guestUser -gp $guestPass createDirectoryInGuest $vmxPath $GuestStaging 2>$null | Out-Null
-    & vmrun.exe -T ws -gu $guestUser -gp $guestPass copyFileFromHostToGuest $vmxPath $HostArtifact $guestArtifact | Out-Null
+    $guest = @('-gu', $guestUser, '-gp', $guestPass)
+    # The directory survives in snapshots that already ran once.
+    Invoke-Vmrun ($guest + @('createDirectoryInGuest', $vmxPath, $GuestStaging)) -AllowFailure | Out-Null
+    Invoke-Vmrun ($guest + @('copyFileFromHostToGuest', $vmxPath, $HostArtifact, $guestArtifact)) | Out-Null
 
     $launchSw = [System.Diagnostics.Stopwatch]::StartNew()
     # runProgramInGuest -activeWindow -interactive is the closest to a normal launch.
-    $runArgs = @('-T','ws','-gu',$guestUser,'-gp',$guestPass,'runProgramInGuest',$vmxPath,'-activeWindow','-interactive',$guestArtifact)
-    $runProc = Start-Process -FilePath 'vmrun.exe' -ArgumentList $runArgs -PassThru -NoNewWindow -Wait
+    # vmrun reports the guest program's own exit status, so a nonzero value is
+    # evidence, not a harness failure.
+    $run = Invoke-Vmrun ($guest + @('runProgramInGuest', $vmxPath, '-activeWindow', '-interactive', $guestArtifact)) -AllowFailure
     $launchSw.Stop()
-    $launchExitCode = $runProc.ExitCode
+    $launchExitCode = $run.ExitCode
 
     # Pull a minimal evidence bundle back via a guest-side harness script written
     # inline. This mirrors the Hyper-V Invoke-Command block.
     $harness = @'
 $ErrorActionPreference = "SilentlyContinue"
-$ga = $env:LETHE_GUEST_ARTIFACT
+$ga = "__LETHE_GUEST_ARTIFACT__"
 $mpCmd = Get-ChildItem "C:\ProgramData\Microsoft\Windows Defender\Platform" -Recurse -Filter MpCmdRun.exe | Sort-Object FullName -Descending | Select-Object -First 1
 $scanOutput = ""
 $scanExit = -1
@@ -266,10 +317,16 @@ if ($mpCmd) {
 }
 if ($scanOutput.Length -gt 65536) { $scanOutput = $scanOutput.Substring(0,65536) }
 $det = @(Get-MpThreatDetection | Where-Object { $_.Resources -like "*$ga*" })
-$verdict = if ($det.Count -gt 0) { "found" } elseif ($scanExit -eq 0) { "clean" } else { "error" }
 $mp = Get-MpComputerStatus
-$sigDate = if ($mp) { $mp.AntivirusSignatureLastUpdated.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } else { $null }
-$sigAge = if ($mp) { [int]([math]::Floor(((Get-Date).ToUniversalTime() - $mp.AntivirusSignatureLastUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
+# A scan only counts when Defender is actually running. With the service
+# stopped MpCmdRun can still exit 0 without scanning anything, which must not
+# be recorded as "clean".
+$avOn = [bool]($mp -and $mp.AMServiceEnabled -and $mp.AntivirusEnabled)
+if (-not $avOn) { $scanOutput = "Defender is not running in this guest; no scan was performed.`n" + $scanOutput }
+$verdict = if (-not $avOn) { "error" } elseif ($det.Count -gt 0) { "found" } elseif ($scanExit -eq 0) { "clean" } else { "error" }
+$sigUpdated = if ($mp) { $mp.AntivirusSignatureLastUpdated } else { $null }
+$sigDate = if ($sigUpdated) { $sigUpdated.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } else { "" }
+$sigAge = if ($sigUpdated) { [int]([math]::Floor(((Get-Date).ToUniversalTime() - $sigUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
 $sig = Get-AuthenticodeSignature -FilePath $ga
 $auStatus = if ($sig) { $sig.Status.ToString() } else { "UnknownError" }
 $auSigner = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "" }
@@ -299,13 +356,16 @@ if (Test-Path $werDir) {
 '@
     $harnessHost = Join-Path ([IO.Path]::GetTempPath()) "lethe-vm-matrix-harness-$([Guid]::NewGuid().ToString('N')).ps1"
     $harnessGuest = Join-Path $GuestStaging 'harness.ps1'
+    # The guest has no environment from the host, so the artifact path is
+    # written into the harness text itself.
+    $harness = $harness.Replace('__LETHE_GUEST_ARTIFACT__', $guestArtifact)
     Set-Content -Path $harnessHost -Value $harness -Encoding utf8
-    & vmrun.exe -T ws -gu $guestUser -gp $guestPass copyFileFromHostToGuest $vmxPath $harnessHost $harnessGuest | Out-Null
-    & vmrun.exe -T ws -gu $guestUser -gp $guestPass runProgramInGuest $vmxPath -activeWindow -interactive 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' '-NoProfile' '-File' $harnessGuest | Out-Null
+    Invoke-Vmrun ($guest + @('copyFileFromHostToGuest', $vmxPath, $harnessHost, $harnessGuest)) | Out-Null
+    Invoke-Vmrun ($guest + @('runProgramInGuest', $vmxPath, '-activeWindow', '-interactive', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $harnessGuest)) | Out-Null
 
     $evidenceGuest = Join-Path $GuestStaging 'evidence.json'
     $evidenceHost = Join-Path ([IO.Path]::GetTempPath()) "lethe-vm-matrix-evidence-$([Guid]::NewGuid().ToString('N')).json"
-    & vmrun.exe -T ws -gu $guestUser -gp $guestPass copyFileFromGuestToHost $vmxPath $evidenceGuest $evidenceHost | Out-Null
+    Invoke-Vmrun ($guest + @('copyFileFromGuestToHost', $vmxPath, $evidenceGuest, $evidenceHost)) | Out-Null
     $raw = Get-Content -Raw -Path $evidenceHost
     Remove-Item $evidenceHost -ErrorAction SilentlyContinue
     Remove-Item $harnessHost -ErrorAction SilentlyContinue
@@ -328,7 +388,7 @@ Write-Verbose "[vm-matrix] hypervisor=$hv vm=$TargetVm snapshot=$VmSnapshot arti
 
 $capture = switch ($hv) {
     'hyperv' { Capture-ViaHyperV -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec }
-    'vmware' { Capture-ViaVmware -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec }
+    'vmware' { Capture-ViaVmware -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec -NoRevert:$SkipRevert }
 }
 
 $entry = [ordered]@{

@@ -275,6 +275,11 @@ int  tamperguard_install(void *image_base, const PackInfo *pi);
  */
 void tamperguard_shutdown(void);
 
+/* Nonzero when the calling thread is the tamper monitor's own worker. The
+ * loader's TLS dispatch skips the protected program's thread attach/detach
+ * callbacks for it. */
+int  tamperguard_owns_current_thread(void);
+
 #ifdef __cplusplus
 }
 #endif

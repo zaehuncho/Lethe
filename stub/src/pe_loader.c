@@ -2140,6 +2140,10 @@ void pe_loader_tls_anchor_dispatch(void *image_base, DWORD reason,
     (void)reserved;
     if (!s_tls_active || image_base != s_tls_base)
         return;
+    /* The tamper monitor's worker is not one of the program's threads. */
+    if ((reason == DLL_THREAD_ATTACH || reason == DLL_THREAD_DETACH) &&
+        tamperguard_owns_current_thread())
+        return;
 
     switch (reason) {
     case DLL_THREAD_ATTACH:
