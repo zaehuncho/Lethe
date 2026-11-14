@@ -397,8 +397,8 @@ Checkpoint-VM -Name W11-23H2 -SnapshotName clean-2026-11-03
 Checkpoint-VM -Name W11-24H2 -SnapshotName clean-2026-11-03
 
 # Per release candidate: capture each VM
-$artifact = "C:\Users\aaron\Desktop\Lethe\release\MyApp.packed.exe"
-$evidenceDir = "C:\Users\aaron\Desktop\Lethe\release-evidence\per-vm"
+$artifact = "C:\src\Lethe\release\MyApp.packed.exe"
+$evidenceDir = "C:\src\Lethe\release-evidence\per-vm"
 foreach ($vm in @('W10-22H2','W11-23H2','W11-24H2')) {
     pwsh scripts/vm_matrix_run.ps1 `
         -TargetVm $vm `

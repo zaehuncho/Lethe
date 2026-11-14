@@ -100,6 +100,7 @@
 #if defined(LETHE_MEMGUARD_TEST_FAIL_VIRTUAL_LOCK)
 #define VirtualLock(address, size) ((void)(address), (void)(size), FALSE)
 #endif
+#include "lock_quota.h"
 
 /* --- tunables ------------------------------------------------------------ */
 #define MG_PAGE_SIZE              4096u  /* x64 page (named MG_* to be safe)  */
@@ -147,6 +148,7 @@ typedef struct MemGuardCtx {
     void            *image_base;
     const PackInfo  *pi;            /* persistent PackInfo (not wiped)          */
     void            *veh;           /* AddVectoredExceptionHandler handle       */
+    void            *vch;           /* AddVectoredContinueHandler handle        */
     GuardSection    *secs;          /* -> inside the guarded region             */
     GuardPage       *pages;         /* -> inside the guarded region             */
     uint8_t        (*keys)[32];     /* per-page XOR keys, inside guarded region  */
@@ -481,7 +483,7 @@ static int mg_decrypt_section(MemGuardCtx *ctx, GuardSection *S,
     if (!scratch) {
         return -1;
     }
-    if (!VirtualLock(scratch, S->stored_size)) {
+    if (!lethe_virtual_lock(scratch, S->stored_size)) {
         mg_zero(scratch, S->stored_size);
         VirtualFree(scratch, 0, MEM_RELEASE);
         return -1;
@@ -689,6 +691,151 @@ LONG NTAPI memguard_veh_impl(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/*
+ * Keep the guard's handler FIRST in the vectored chain.
+ *
+ * A protected program may register its own first-in-line vectored handler
+ * after startup (the Go runtime and Node both do). That handler then runs
+ * before ours for every guarded-page fault. If its code sits on a page that is
+ * still NOACCESS, calling it faults inside exception dispatch, which calls it
+ * again, recursing until the stack is gone; if it is resident it may claim the
+ * fault as the program's own crash. The loader therefore routes the image's
+ * imported RtlAddVectoredExceptionHandler through this wrapper, which performs
+ * the program's registration unchanged and then re-registers the guard ahead
+ * of it. A handler registered through a pointer obtained with GetProcAddress
+ * is not seen here.
+ *
+ * The same holds for vectored CONTINUE handlers, which Windows runs after a
+ * vectored exception handler returns EXCEPTION_CONTINUE_EXECUTION. The Go
+ * runtime's continue handler assumes every resumed access violation at a Go
+ * PC is its own panic and rewrites R8/R9/RSP/RIP in the context, corrupting
+ * the code the guard is about to resume. The guard therefore keeps its own
+ * continue handler first; it claims exactly the faults the guard resolved,
+ * which ends the continue chain before the program's handlers see them.
+ */
+typedef PVOID (WINAPI *MgAddVeh_t)(ULONG, PVECTORED_EXCEPTION_HANDLER);
+static MgAddVeh_t g_real_add_veh;
+static MgAddVeh_t g_real_add_vch;
+static volatile LONG g_veh_order_busy;
+
+/* A read/execute access violation whose address lies on a resident guarded
+ * page can only be one this guard has just resolved: resident pages are RX. */
+static LONG NTAPI mg_continue_handler(PEXCEPTION_POINTERS ep)
+{
+    MemGuardCtx *ctx = g_ctx;
+    EXCEPTION_RECORD *er;
+    ULONG_PTR fault;
+    uint32_t i;
+
+    if (!ctx || !ep || !ep->ExceptionRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        er->NumberParameters < 2 ||
+        (er->ExceptionInformation[0] != 0u &&
+         er->ExceptionInformation[0] != 8u)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    fault = (ULONG_PTR)er->ExceptionInformation[1];
+    for (i = 0; i < ctx->sec_count; ++i) {
+        const GuardSection *S = &ctx->secs[i];
+        ULONG_PTR lo = (ULONG_PTR)S->va;
+        if (fault >= lo && fault < lo + S->virtual_size) {
+            uint32_t gp = S->first_page +
+                          (uint32_t)((fault - lo) / MG_PAGE_SIZE);
+            return ctx->pages[gp].state == PG_ACTIVE
+                ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void mg_order_lock(void)
+{
+    while (InterlockedCompareExchange(&g_veh_order_busy, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+static PVOID WINAPI mg_add_veh_keep_guard_first(
+    ULONG first, PVECTORED_EXCEPTION_HANDLER handler)
+{
+    PVOID handle = g_real_add_veh(first, handler);
+    MemGuardCtx *ctx;
+
+    if (!handle || !first) {
+        return handle;
+    }
+    mg_order_lock();
+    ctx = g_ctx;
+    if (ctx && ctx->veh) {
+        /* Add the new registration before dropping the old one so a guarded
+         * fault on another thread always finds the guard in the chain. */
+        PVOID again = AddVectoredExceptionHandler(1 /* first */, memguard_veh);
+        if (again) {
+            PVOID old = ctx->veh;
+            ctx->veh = again;
+            RemoveVectoredExceptionHandler(old);
+        }
+    }
+    InterlockedExchange(&g_veh_order_busy, 0);
+    return handle;
+}
+
+static PVOID WINAPI mg_add_vch_keep_guard_first(
+    ULONG first, PVECTORED_EXCEPTION_HANDLER handler)
+{
+    PVOID handle = g_real_add_vch(first, handler);
+    MemGuardCtx *ctx;
+
+    if (!handle || !first) {
+        return handle;
+    }
+    mg_order_lock();
+    ctx = g_ctx;
+    if (ctx && ctx->vch) {
+        PVOID again = AddVectoredContinueHandler(1 /* first */,
+                                                 mg_continue_handler);
+        if (again) {
+            PVOID old = ctx->vch;
+            ctx->vch = again;
+            RemoveVectoredContinueHandler(old);
+        }
+    }
+    InterlockedExchange(&g_veh_order_busy, 0);
+    return handle;
+}
+
+void *memguard_filter_import(void *resolved)
+{
+    if (!resolved) {
+        return resolved;
+    }
+    if (!g_real_add_veh || !g_real_add_vch) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        char eh[] = {'R','t','l','A','d','d','V','e','c','t','o','r','e','d',
+                     'E','x','c','e','p','t','i','o','n','H','a','n','d','l',
+                     'e','r','\0'};
+        char ch[] = {'R','t','l','A','d','d','V','e','c','t','o','r','e','d',
+                     'C','o','n','t','i','n','u','e','H','a','n','d','l','e',
+                     'r','\0'};
+        if (ntdll) {
+            g_real_add_veh = (MgAddVeh_t)(void *)GetProcAddress(ntdll, eh);
+            g_real_add_vch = (MgAddVeh_t)(void *)GetProcAddress(ntdll, ch);
+        }
+        mg_zero(eh, sizeof(eh));
+        mg_zero(ch, sizeof(ch));
+    }
+    if (g_real_add_veh && resolved == (void *)g_real_add_veh) {
+        return (void *)mg_add_veh_keep_guard_first;
+    }
+    if (g_real_add_vch && resolved == (void *)g_real_add_vch) {
+        return (void *)mg_add_vch_keep_guard_first;
+    }
+    return resolved;
+}
+
 /* Zero + unlock + release the guarded region. ctx lives INSIDE it, so capture
  * the fields we need before wiping. */
 static void mg_free_region(MemGuardCtx *ctx)
@@ -832,7 +979,7 @@ int memguard_install(void *image_base, const PackInfo *pi,
         VirtualFree(region, 0, MEM_RELEASE);
         return 1;
     }
-    if (!VirtualLock(data, data_bytes)) {
+    if (!lethe_virtual_lock(data, data_bytes)) {
         mg_zero(data, data_bytes);
         VirtualFree(region, 0, MEM_RELEASE);
         return 1;
@@ -909,6 +1056,14 @@ int memguard_install(void *image_base, const PackInfo *pi,
     /* Publish, then register the first-chance VEH BEFORE arming NOACCESS. */
     g_ctx = ctx;
     ctx->veh = AddVectoredExceptionHandler(1 /* first */, memguard_veh);
+    if (ctx->veh) {
+        ctx->vch = AddVectoredContinueHandler(1 /* first */,
+                                              mg_continue_handler);
+        if (!ctx->vch) {
+            RemoveVectoredExceptionHandler(ctx->veh);
+            ctx->veh = NULL;
+        }
+    }
     if (!ctx->veh) {
         g_ctx = NULL;
         mg_free_owned_relocs(ctx);
@@ -933,6 +1088,7 @@ int memguard_install(void *image_base, const PackInfo *pi,
                 }
             }
             RemoveVectoredExceptionHandler(ctx->veh);
+            RemoveVectoredContinueHandler(ctx->vch);
             g_ctx = NULL;
             mg_free_owned_relocs(ctx);
             mg_zero(data, data_bytes);
@@ -1431,6 +1587,10 @@ void memguard_shutdown(void)
     if (ctx->veh) {
         RemoveVectoredExceptionHandler(ctx->veh);
         ctx->veh = NULL;
+    }
+    if (ctx->vch) {
+        RemoveVectoredContinueHandler(ctx->vch);
+        ctx->vch = NULL;
     }
     mg_free_owned_relocs(ctx);
     g_ctx = NULL;

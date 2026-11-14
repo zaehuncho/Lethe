@@ -371,6 +371,7 @@ class PackWorker(QThread):
                 memory_guard=bool(self._options.get("memory_guard", False)),
                 process_hardening=bool(
                     self._options.get("process_hardening", False)),
+                keep_overlay=bool(self._options.get("keep_overlay", False)),
                 compression_level=int(self._options.get("compression_level", 9)),
                 output_path=self._output_for(input_path),
                 is_dll=None,  # auto-detect authoritatively in the core
@@ -459,6 +460,7 @@ class VeniceBackend(QObject):
     antiDebugChanged = Signal()
     memoryGuardChanged = Signal()
     processHardeningChanged = Signal()
+    keepOverlayChanged = Signal()
     compressionLevelChanged = Signal()
     outputDirectoryChanged = Signal()
     isPackingChanged = Signal()
@@ -473,6 +475,7 @@ class VeniceBackend(QObject):
         self._anti_debug = False
         self._memory_guard = False
         self._process_hardening = False
+        self._keep_overlay = False
         self._compression_level = 9
         self._output_directory = ""
         self._is_packing = False
@@ -534,6 +537,19 @@ class VeniceBackend(QObject):
     processHardening = Property(bool, _get_process_hardening,
                                 _set_process_hardening,
                                 notify=processHardeningChanged)
+
+    # -- keepOverlay (r/w) ------------------------------------------------
+    def _get_keep_overlay(self) -> bool:
+        return self._keep_overlay
+
+    def _set_keep_overlay(self, value: bool) -> None:
+        value = bool(value)
+        if self._keep_overlay != value:
+            self._keep_overlay = value
+            self.keepOverlayChanged.emit()
+
+    keepOverlay = Property(bool, _get_keep_overlay, _set_keep_overlay,
+                           notify=keepOverlayChanged)
 
     # -- validateAfterPack (r/w) ------------------------------------------
     def _get_validate_after_pack(self) -> bool:
@@ -651,6 +667,7 @@ class VeniceBackend(QObject):
             "anti_debug": self._anti_debug,
             "memory_guard": self._memory_guard,
             "process_hardening": self._process_hardening,
+            "keep_overlay": self._keep_overlay,
             "compression_level": self._compression_level,
             "output_directory": self._output_directory or None,
         }

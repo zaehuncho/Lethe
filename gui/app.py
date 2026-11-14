@@ -386,6 +386,7 @@ class PackWorker(QThread):
                 anti_debug=self._opts["anti_debug"],
                 memory_guard=self._opts["memory_guard"],
                 process_hardening=self._opts["process_hardening"],
+                keep_overlay=bool(self._opts.get("keep_overlay", False)),
                 compression_level=self._opts["level"],
                 output_path=output_path,
                 is_dll=None,  # auto-detect authoritatively in the core
@@ -542,6 +543,11 @@ class MainWindow(QMainWindow):
             "Process hardening (EXE only; irreversible policies)")
         self.process_hardening_cb.setChecked(False)
         layout.addWidget(self.process_hardening_cb)
+
+        self.keep_overlay_cb = QCheckBox(
+            "Keep appended data (overlay) — needed by installers and launchers")
+        self.keep_overlay_cb.setChecked(False)
+        layout.addWidget(self.keep_overlay_cb)
         self._add_divider(layout)
 
         # compression
@@ -681,6 +687,7 @@ class MainWindow(QMainWindow):
             "anti_debug": self.anti_debug_cb.isChecked(),
             "memory_guard": self.memguard_cb.isChecked(),
             "process_hardening": self.process_hardening_cb.isChecked(),
+            "keep_overlay": self.keep_overlay_cb.isChecked(),
             "level": self.level_slider.value(),
             "out_dir": out_dir or None,
         }
@@ -708,6 +715,7 @@ class MainWindow(QMainWindow):
             f"packing {len(jobs)} file(s)  ·  anti-debug={'on' if opts['anti_debug'] else 'off'}"
             f"  memory-guard={'on' if opts['memory_guard'] else 'off'}"
             f"  process-hardening={'on' if opts['process_hardening'] else 'off'}"
+            f"  keep-overlay={'on' if opts['keep_overlay'] else 'off'}"
             f"  level={opts['level']}"
             + (f"  out={opts['out_dir']}" if opts["out_dir"] else "  out=beside input")
         )
@@ -773,6 +781,7 @@ class MainWindow(QMainWindow):
         self.anti_debug_cb.setEnabled(not running)
         self.memguard_cb.setEnabled(not running)
         self.process_hardening_cb.setEnabled(not running)
+        self.keep_overlay_cb.setEnabled(not running)
         self.level_slider.setEnabled(not running)
         self.table.setEnabled(not running)
         if running:

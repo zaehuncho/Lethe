@@ -631,8 +631,10 @@ def test_fuzz_mem_ops():
     "movsb",                # string op
     "mul qword ptr fs:[rbx]",  # segment-overridden source
     # lea forms outside the faithful subset. (RIP-relative lea/load/store are now
-    # supported via the live image-base local -- see tests/test_lifter_riprel.py.)
-    "lea rax, [ebx+ecx]",   # 32-bit-addressed lea (mod-2^32, not modeled)
+    # supported via the live image-base local -- see tests/test_lifter_riprel.py.
+    # 32-bit-addressed lea is now modeled mod 2^32 -- see
+    # tests/test_lifter_realworld_shapes.py; 32-bit-addressed loads stay out.)
+    "mov rax, [ebx+ecx]",   # 32-bit-addressed load (mod-2^32 deref, not modeled)
     "lea rax, fs:[rbx]",    # segment-overridden lea
     # memory forms still outside the faithful subset
     "mov rax, fs:[rbx]",    # segment-overridden load

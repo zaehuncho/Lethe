@@ -43,16 +43,16 @@ Wall-clock budget for running the artifact in the guest. Default 300.
 pwsh scripts/vm_matrix_run.ps1 `
     -TargetVm W11-24H2 `
     -VmSnapshot clean-2026-11-03 `
-    -Artifact "C:\Users\aaron\Desktop\Lethe\release\MyApp.packed.exe" `
-    -EvidenceOut "C:\Users\aaron\Desktop\Lethe\release-evidence\per-vm"
+    -Artifact "C:\src\Lethe\release\MyApp.packed.exe" `
+    -EvidenceOut "C:\src\Lethe\release-evidence\per-vm"
 
 .EXAMPLE
 # VMware Workstation (explicit)
 pwsh scripts/vm_matrix_run.ps1 `
     -TargetVm W10-22H2 `
     -VmSnapshot clean-2026-11-03 `
-    -Artifact "C:\Users\aaron\Desktop\Lethe\release\MyApp.packed.exe" `
-    -EvidenceOut "C:\Users\aaron\Desktop\Lethe\release-evidence\per-vm" `
+    -Artifact "C:\src\Lethe\release\MyApp.packed.exe" `
+    -EvidenceOut "C:\src\Lethe\release-evidence\per-vm" `
     -Hypervisor vmware
 #>
 [CmdletBinding()]

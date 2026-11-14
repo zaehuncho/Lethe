@@ -1,7 +1,7 @@
 # Bail Heatmap — `OrionNative.exe`
 
 Source: `tools/virtualization_report.py --format json` over
-`C:\Users\aaron\Desktop\NexusVision\native_orion\build\Release\OrionNative.exe`.
+a private production target (`OrionNative.exe`).
 4,874 candidate functions total; 5 liftable, 4,869 rejected.
 
 ## Bail reasons ranked by function count

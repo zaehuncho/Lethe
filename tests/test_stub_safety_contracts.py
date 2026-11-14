@@ -280,8 +280,9 @@ def test_loader_sensitive_buffers_are_locked_or_startup_fails() -> None:
     decrypt = loader[loader.index("static int decrypt_section("):
                      loader.index("static int pl_all_zero(")]
 
-    lock = loader[loader.index("static BOOL pl_virtual_lock("):
-                  loader.index("static int decrypt_section(")]
+    header = _read(SRC / "lock_quota.h")
+    lock = header[header.index("static BOOL lethe_virtual_lock("):
+                  header.index("#endif /* LETHE_LOCK_QUOTA_H */")]
 
     # The helper may only retry after raising the working-set floor on a quota
     # error; every other outcome must surface as a failed lock.
@@ -290,11 +291,11 @@ def test_loader_sensitive_buffers_are_locked_or_startup_fails() -> None:
     assert ("if (!SetProcessWorkingSetSize(GetCurrentProcess(), new_min, new_max))\n"
             "        return FALSE;") in lock
     assert lock.rstrip().endswith("return VirtualLock(address, size);\n}")
-    assert "if (!pl_virtual_lock(scratch, sd->stored_size))" in decrypt
+    assert "if (!lethe_virtual_lock(scratch, sd->stored_size))" in decrypt
     assert "VirtualUnlock(scratch, sd->stored_size);" in decrypt
-    assert "if (!pl_virtual_lock(meta_dec, cpi->meta_stored_size))" in run
-    assert "if (!pl_virtual_lock(meta_buf, cpi->meta_uncompressed_size))" in run
-    assert "VirtualLock(" not in run.replace("pl_virtual_lock(", "")
+    assert "if (!lethe_virtual_lock(meta_dec, cpi->meta_stored_size))" in run
+    assert "if (!lethe_virtual_lock(meta_buf, cpi->meta_uncompressed_size))" in run
+    assert "VirtualLock(" not in run.replace("lethe_virtual_lock(", "")
     assert "VirtualUnlock(meta_dec, cpi->meta_stored_size);" in run
     assert "VirtualUnlock(meta_buf, cpi->meta_uncompressed_size);" in run
     assert "if (wipe_stored(base, &secs[i]) != 0)" in run

@@ -36,8 +36,29 @@ All notable changes to Lethe are documented here. The project follows
   `python3.dll`) were rejected at pack time and again at load time. Only
   `DYNAMIC_BASE` combined with `RELOCS_STRIPPED` is rejected now.
 
+- `--memory-guard` terminated ordinary large programs with exit status 13: the
+  first fault into a guarded section locked a section-sized scratch buffer
+  without raising the working-set floor. Memory guard now shares the loader's
+  quota-aware lock (`stub/src/lock_quota.h`).
+- `--memory-guard` crashed programs that register their own first-in-line
+  vectored exception handler after startup (Node, the Go runtime). That handler
+  ran ahead of the guard's, on a page that was still inaccessible, and recursed
+  until the stack was exhausted. The image's imported
+  `RtlAddVectoredExceptionHandler` now goes through a wrapper that re-registers
+  the guard first.
+- `--memory-guard` corrupted Go programs: after the guard resolved a page
+  fault, Go's vectored continue handler treated the resumed access violation as
+  its own panic and rewrote R8/R9. The guard now keeps a continue handler of
+  its own first, which claims exactly the faults the guard resolved.
+- CI's "Build shard bootstrap" step could not configure: the bootstrap requires
+  `LETHE_ORION_ACTIVATE_SHA256` and CI did not pass it. CI now binds the
+  documented test digest.
+
 ### Added
 
+- Both GUIs have a "Keep appended data" toggle for `--keep-overlay`.
+- Diagnostic stub builds (`-DLETHE_ENABLE_DIAG=ON`) record the source line and
+  last error of the check that rejected the image (`S=99` in `lethe_diag.txt`).
 - `tools/dev_shard_gate.py` and `tools/dev_shard_broker.py`: a loopback-only
   development gate and broker for the V3 server-shard protocol, so a
   shard-gated build can be packed, uploaded, granted and launched locally.

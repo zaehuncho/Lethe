@@ -81,7 +81,11 @@ jobs:
       - name: Build shard bootstrap
         shell: powershell
         run: |
-          cmake -S bootstrap -B bootstrap/build -G "Visual Studio 17 2022" -A x64
+          # The bootstrap refuses to configure without a broker digest. CI only
+          # compiles it, so it binds the documented test digest (SHA-256 of "abc"),
+          # the same value tools/qualify_v3_pipe_exe.py uses; never a release value.
+          cmake -S bootstrap -B bootstrap/build -G "Visual Studio 17 2022" -A x64 `
+            -DLETHE_ORION_ACTIVATE_SHA256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
           cmake --build bootstrap/build --config Release
       - name: Build native fixtures
         shell: powershell

@@ -594,6 +594,21 @@ ApplicationWindow {
 
                                             ToggleSwitch {
                                                 Layout.fillWidth: true
+                                                text: "Keep appended data"
+                                                description: "Preserve the overlay — needed by installers and launchers"
+                                                checked: venice.keepOverlay
+                                                enabled: !venice.isPacking
+                                                onToggled: function(checked) { venice.keepOverlay = checked }
+                                            }
+
+                                            Rectangle {
+                                                Layout.fillWidth: true
+                                                implicitHeight: 1
+                                                color: Theme.border
+                                            }
+
+                                            ToggleSwitch {
+                                                Layout.fillWidth: true
                                                 text: "Validate output"
                                                 description: "structural round-trip check (no run)"
                                                 checked: venice.validateAfterPack

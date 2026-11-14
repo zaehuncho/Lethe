@@ -193,6 +193,13 @@ Concrete, honest limitations of the offline layer:
   live in `docs/MEMGUARD_CYCLING_DESIGN.md`. Selected VM bytecode continues
   to use the stronger authenticated one-page cache because the interpreter
   owns every fetch.
+- **Memory guard must stay first in the vectored exception chain.** Programs
+  that register their own first-in-line vectored exception or continue handler
+  (Node, the Go runtime) are supported when they import
+  `AddVectoredExceptionHandler` / `AddVectoredContinueHandler` normally: the
+  loader routes those imports through a wrapper that re-registers the guard
+  ahead of them. A handler registered through a pointer obtained at run time
+  with `GetProcAddress` is not intercepted and can break a guarded program.
 - **Supported GuardCF load-configs are preserved, not downgraded.** The output
   publishes a loader-visible load config, relocations, GFIDs, restored support
   slots, volatile metadata, CastGuard/GuardMemcpy slots, and runtime target

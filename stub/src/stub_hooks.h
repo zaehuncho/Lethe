@@ -171,6 +171,14 @@ int  memguard_install(void *image_base, const PackInfo *pi,
 void memguard_shutdown(void);
 
 /*
+ * Import filter for memory-guarded images. Given an import's resolved address,
+ * returns the address to store in the IAT: a wrapper for
+ * RtlAddVectoredExceptionHandler that keeps the guard's handler first in the
+ * vectored chain, and the address unchanged for everything else.
+ */
+void *memguard_filter_import(void *resolved);
+
+/*
  * Continuous self-integrity check for the runtime tamper monitor.
  *
  * Under the existing memguard lock, recompute the CRC32 of every currently

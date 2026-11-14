@@ -128,8 +128,8 @@ def test_memguard_key_region_lock_failure_is_fatal() -> None:
     source = _source()
     install = _function_body(source, "int memguard_install(")
 
-    assert "if (!VirtualLock(data, data_bytes))" in install
-    lock_failure = install[install.index("if (!VirtualLock(data, data_bytes))"):
+    assert "if (!lethe_virtual_lock(data, data_bytes))" in install
+    lock_failure = install[install.index("if (!lethe_virtual_lock(data, data_bytes))"):
                            install.index("ctx = (MemGuardCtx *)data")]
     assert "VirtualFree(region, 0, MEM_RELEASE);" in lock_failure
     assert "return 1;" in lock_failure
@@ -139,11 +139,42 @@ def test_memguard_decryption_scratch_lock_failure_is_fatal() -> None:
     source = _source()
     decrypt = _function_body(source, "mg_decrypt_section(")
 
-    assert "if (!VirtualLock(scratch, S->stored_size))" in decrypt
+    assert "if (!lethe_virtual_lock(scratch, S->stored_size))" in decrypt
     lock_failure = decrypt[
-        decrypt.index("if (!VirtualLock(scratch, S->stored_size))"):
+        decrypt.index("if (!lethe_virtual_lock(scratch, S->stored_size))"):
         decrypt.index("/* Prefer the scattered key")
     ]
     assert "VirtualFree(scratch, 0, MEM_RELEASE);" in lock_failure
     assert "return -1;" in lock_failure
     assert decrypt.count("VirtualUnlock(scratch, S->stored_size);") >= 5
+
+
+def test_guard_keeps_its_exception_and_continue_handlers_first() -> None:
+    # Go and Node register their own first-in-line vectored handlers after
+    # startup. The loader must route those registrations through the guard so
+    # it stays ahead of them, and the guard must end the continue chain for
+    # the faults it resolved (Go's continue handler rewrites R8/R9 otherwise).
+    source = _source()
+    loader = (Path(__file__).resolve().parents[1] / "stub" / "src" / "pe_loader.c").read_text(encoding="utf-8")
+    install = _function_body(source, "int memguard_install(")
+    keep_veh = _function_body(source, "mg_add_veh_keep_guard_first(")
+    keep_vch = _function_body(source, "mg_add_vch_keep_guard_first(")
+    claim = _function_body(source, "mg_continue_handler(")
+    import_filter = _function_body(source, "void *memguard_filter_import(")
+
+    assert "AddVectoredContinueHandler(1 /* first */" in install
+    assert install.index("AddVectoredExceptionHandler(1") < install.index(
+        "AddVectoredContinueHandler(1")
+    for body, add, remove in (
+            (keep_veh, "AddVectoredExceptionHandler(1", "RemoveVectoredExceptionHandler(old)"),
+            (keep_vch, "AddVectoredContinueHandler(1", "RemoveVectoredContinueHandler(old)")):
+        assert "if (!handle || !first)" in body
+        # The replacement is registered before the old one is dropped.
+        assert body.index(add) < body.index(remove)
+    assert "state == PG_ACTIVE" in claim
+    assert "EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH" in claim
+    assert "resolved == (void *)g_real_add_veh" in import_filter
+    assert "resolved == (void *)g_real_add_vch" in import_filter
+    assert "s_guard_filters_imports = mg_want;" in loader
+    assert "proc = (FARPROC)memguard_filter_import((void *)proc);" in loader
+    assert source.count("RemoveVectoredContinueHandler(ctx->vch);") == 2

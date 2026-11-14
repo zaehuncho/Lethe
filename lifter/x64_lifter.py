@@ -886,6 +886,23 @@ class _Lifter:
                 self.a.label(of_skip)
             self.a.label(skip)
 
+    def _push_ip_relative_address(self, instr) -> None:
+        """Push the runtime address of a RIP- or EIP-relative memory operand.
+
+        iced folds the instruction pointer into `memory_displacement` as an
+        RVA-based target, so the runtime address is `image_base + that RVA`.
+        An address-size override (0x67) makes the operand EIP-relative: the
+        CPU truncates the sum to 32 bits and zero-extends it. Truncation
+        commutes with the addition, so masking `image_base + RVA` reproduces
+        it exactly; without the mask an image mapped above 4 GiB (every ASLR
+        x64 image) would yield the untruncated address."""
+        if instr.memory_base not in (Register.RIP, Register.EIP):
+            raise LiftUnsupported("unrecognized IP-relative memory base")
+        self.push_imm(instr.memory_displacement & MASK64)
+        self.rd_local(IMAGE_BASE); self.a("add")
+        if instr.memory_base == Register.EIP:
+            self.push_imm(MASK32); self.a("and")
+
     def _emit_effective_address(self, instr) -> None:
         """Push the effective address of the instruction's memory operand.
         Used by memory load (push_operand) and store (_mov). Bails on
@@ -899,8 +916,7 @@ class _Lifter:
         if instr.segment_prefix != Register.NONE:
             raise LiftUnsupported("segment-overridden memory operand")
         if instr.is_ip_rel_memory_operand:
-            self.push_imm(instr.memory_displacement & MASK64)
-            self.rd_local(IMAGE_BASE); self.a("add")
+            self._push_ip_relative_address(instr)
             return
         base = instr.memory_base
         index = instr.memory_index
@@ -929,29 +945,44 @@ class _Lifter:
             # RIP-relative: dst = image_base + RVA target (see
             # _emit_effective_address). A 32-bit dst truncates via wr_reg, exactly
             # the x86 zero-extension of the 32-bit effective address.
-            self.push_imm(instr.memory_displacement & MASK64)
-            self.rd_local(IMAGE_BASE); self.a("add")
+            self._push_ip_relative_address(instr)
             self.wr_reg(dst)
             return
         base = instr.memory_base
         index = instr.memory_index
         scale = instr.memory_index_scale
         disp = instr.memory_displacement & MASK64
-        # Require 64-bit base/index (or none): a 32-bit-addressed lea computes the
-        # address mod 2^32, which our 64-bit arithmetic would not reproduce.
-        if base != Register.NONE and base not in REG_OFF:
+        # Base and index must share one address size. 64-bit addressing computes
+        # the address mod 2^64. Address-size-override (0x67) forms name 32-bit
+        # base/index registers and compute the address mod 2^32, zero-extended:
+        # the sum is formed from the registers' low 32 bits and masked to 32
+        # bits before it reaches the destination. LEA never dereferences, so
+        # this is the complete semantics. A register-less operand needs no
+        # mask (iced already decodes its absolute displacement sign-extended
+        # for 64-bit and zero-extended for 32-bit addressing), and mixed or
+        # non-GPR registers stay rejected.
+        used = [reg for reg in (base, index) if reg != Register.NONE]
+        if all(reg in REG_OFF for reg in used):
+            address_mask = None
+        elif used and all(reg in REG32_OFF for reg in used):
+            address_mask = MASK32
+        elif base != Register.NONE and base not in REG_OFF and base not in REG32_OFF:
             raise LiftUnsupported("lea base is not a supported 64-bit GPR")
-        if index != Register.NONE and index not in REG_OFF:
+        elif index != Register.NONE and index not in REG_OFF and index not in REG32_OFF:
             raise LiftUnsupported("lea index is not a supported 64-bit GPR")
-        # addr = disp + base + index*scale (mod 2^64). For a 32-bit destination
-        # wr_reg masks to 32 bits (zero-extending the parent) -- exactly the x86
-        # truncation of the 64-bit effective address.
+        else:
+            raise LiftUnsupported("lea mixes 32-bit and 64-bit address registers")
+        # addr = disp + base + index*scale. For a 32-bit destination wr_reg
+        # masks to 32 bits (zero-extending the parent) -- exactly the x86
+        # truncation of the effective address.
         self.push_imm(disp)
         if base != Register.NONE:
             self.rd_reg(base); self.a("add")
         if index != Register.NONE:
             self.rd_reg(index); self.push_imm(scale & MASK64)
             self.a("mul"); self.a("add")
+        if address_mask is not None:
+            self.push_imm(address_mask); self.a("and")
         self.wr_reg(dst)
 
     def _implicit_mul_registers(self, width: int):
@@ -1845,6 +1876,25 @@ def _decode_exact(code: bytes, base: int):
             f"decoder consumed 0x{cursor - base:X} bytes, expected 0x{len(code):X}"
         )
     return instructions
+
+
+def is_closed_terminator(instruction) -> bool:
+    """True when `instruction`, as the LAST instruction of an extent, cannot
+    fall through past the extent's end.
+
+    Accepted: a plain `ret`, or an unconditional direct near `jmp`. The caller
+    must separately prove the jump target is an instruction boundary inside the
+    same extent (both extent validators do). Everything else -- `ret imm16`,
+    conditional/indirect/far branches, calls, traps, ordinary instructions --
+    is rejected, so no accepted extent can execute bytes beyond itself."""
+    if instruction.mnemonic == Mnemonic.RET:
+        return instruction.op_count == 0
+    return (
+        instruction.mnemonic == Mnemonic.JMP
+        and instruction.flow_control == FlowControl.UNCONDITIONAL_BRANCH
+        and instruction.op_count == 1
+        and instruction.op_kind(0) == OpKind.NEAR_BRANCH64
+    )
 
 
 def _analyze_internal_calls(instructions, base: int, end: int) -> InternalCallAnalysis:

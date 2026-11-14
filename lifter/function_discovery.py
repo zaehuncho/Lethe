@@ -573,10 +573,14 @@ def _strict_decode(
                     UnsupportedInstruction(instruction.ip, str(instruction)),
                 )
     final = instructions[-1]
-    if final.mnemonic != Mnemonic.RET or final.op_count != 0:
+    # The extent must not fall off its end. A plain RET guarantees that, and so
+    # does a terminal unconditional near JMP: the loop above already proved its
+    # target is an instruction boundary inside this extent (the usual shape of a
+    # function whose epilogue is laid out before a loop or cold tail).
+    if not x64_lifter.is_closed_terminator(final):
         return (
             instructions,
-            "declared extent must end in a plain RET",
+            "declared extent must end in a plain RET or an in-extent near JMP",
             UnsupportedInstruction(final.ip, str(final)),
         )
     return instructions, None, None

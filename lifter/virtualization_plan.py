@@ -895,8 +895,10 @@ def _decode_exact(spec: FunctionSpec, code: bytes):
                     f"branch target RVA 0x{target:X} is not an instruction boundary",
                 )
     final = instructions[-1]
-    if final.mnemonic != Mnemonic.RET or final.op_count != 0:
-        raise FunctionRejected(spec, "declared extent must end in a plain RET")
+    # No fall-through off the extent: a plain RET, or a terminal unconditional
+    # near JMP whose in-extent instruction-boundary target was proven above.
+    if not x64_lifter.is_closed_terminator(final):
+        raise FunctionRejected(spec, "declared extent must end in a plain RET or an in-extent near JMP")
     return instructions
 
 

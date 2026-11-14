@@ -37,6 +37,8 @@
     VirtualProtect((address), (size), (protection), (old_protection))
 #endif
 
+#include "lock_quota.h"
+
 #define RELOC_ABSOLUTE 0
 #define RELOC_DIR64    10
 #define RELOC_FILTER_ALL      0
@@ -144,39 +146,6 @@ static int validate_section_desc(const SectionDesc *sd,
     return 0;
 }
 
-/* Lock a decrypted-plaintext scratch buffer out of the pagefile.
- *
- * The number of pages a process may lock is bounded by its MINIMUM
- * working-set size, which is small by default (about 200 KiB). The loader
- * holds the metadata buffers locked while it locks each section scratch, so a
- * large image (big relocation/import recipe or big sections) exceeds that
- * floor and VirtualLock fails with ERROR_WORKING_SET_QUOTA, rejecting a
- * perfectly valid image. On that error only, raise the floor by this buffer's
- * page-rounded size plus slack -- on top of the current floor, so buffers that
- * are already locked keep their share -- and retry once. Any other failure,
- * or a lock that still fails, returns FALSE and startup is still rejected. */
-static BOOL pl_virtual_lock(void *address, SIZE_T size)
-{
-    SIZE_T ws_min = 0, ws_max = 0, grow, new_min, new_max;
-
-    if (VirtualLock(address, size))
-        return TRUE;
-    if (GetLastError() != ERROR_WORKING_SET_QUOTA)
-        return FALSE;
-    if (!GetProcessWorkingSetSize(GetCurrentProcess(), &ws_min, &ws_max))
-        return FALSE;
-    grow = ((size + (SIZE_T)0xFFFu) & ~(SIZE_T)0xFFFu) + (SIZE_T)0x40000u;
-    if (grow < size || ws_min > ~(SIZE_T)0 - grow - (SIZE_T)0x100000u)
-        return FALSE;
-    new_min = ws_min + grow;
-    new_max = ws_max;
-    if (new_max < new_min + (SIZE_T)0x100000u)
-        new_max = new_min + (SIZE_T)0x100000u;
-    if (!SetProcessWorkingSetSize(GetCurrentProcess(), new_min, new_max))
-        return FALSE;
-    return VirtualLock(address, size);
-}
-
 static int decrypt_section(const uint8_t key[32], uint8_t *base,
                            const SectionDesc *sd, uint32_t target_bound,
                            uint32_t stored_bound)
@@ -208,9 +177,9 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
         return 1;
     }
     /* Keep the decrypted-plaintext scratch out of the pagefile; see
-       pl_virtual_lock for the working-set quota handling. If the lock fails,
+       lethe_virtual_lock for the working-set quota handling. If the lock fails,
        startup is rejected. */
-    if (!pl_virtual_lock(scratch, sd->stored_size)) {
+    if (!lethe_virtual_lock(scratch, sd->stored_size)) {
         VirtualFree(scratch, 0, MEM_RELEASE);
         if (target_writable)
             VirtualProtect(base + sd->rva, sd->virtual_size,
@@ -567,6 +536,9 @@ static FARPROC resolve_export(void *mod_base, uint32_t func_hash,
 
 /* ---- import resolution (public entry) ----------------------------------- */
 
+/* Set before import resolution when the image is memory-guarded. */
+static int s_guard_filters_imports;
+
 static int resolve_imports(uint8_t *base, const uint8_t *blob, uint32_t blob_size,
                            uint32_t image_size)
 {
@@ -660,6 +632,8 @@ static int resolve_imports(uint8_t *base, const uint8_t *blob, uint32_t blob_siz
 
             if (!proc)
                 return 1;
+            if (s_guard_filters_imports)
+                proc = (FARPROC)memguard_filter_import((void *)proc);
 
             *(uint64_t *)(base + iat_rva) = (uint64_t)(uintptr_t)proc;
         }
@@ -1635,7 +1609,18 @@ static void diag_dump(int step, uint64_t a, uint64_t b, uint64_t c)
 }
 #define DIAG(n) diag_write(n)
 #define DIAG3(n, a, b, c) diag_dump(n, (uint64_t)(a), (uint64_t)(b), (uint64_t)(c))
+/* Diagnostic builds only: every `goto` from here on first records its source
+ * line and the thread's last error, so the trace names the exact check that
+ * rejected the image ("S=99 A=<line, hex> B=<GetLastError, hex>"). Shipped
+ * builds never define LETHE_DIAG and compile the plain statement. */
+static volatile uint32_t s_diag_fail_line;
+static volatile DWORD s_diag_fail_error;
+#define goto \
+    for (s_diag_fail_line = (uint32_t)__LINE__, \
+         s_diag_fail_error = GetLastError();;) goto
+#define DIAG_FAIL() DIAG3(99, s_diag_fail_line, s_diag_fail_error, 0)
 #else
+#define DIAG_FAIL() ((void)0)
 #define DIAG(n) ((void)0)
 #define DIAG3(n, a, b, c) ((void)0)
 #endif
@@ -1750,7 +1735,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         goto fail;
     /* Swap-hardening is a security contract: never continue if the decrypted
        metadata scratch cannot be pinned out of the pagefile. */
-    if (!pl_virtual_lock(meta_dec, cpi->meta_stored_size))
+    if (!lethe_virtual_lock(meta_dec, cpi->meta_stored_size))
         goto fail;
     meta_dec_locked = 1;
     DIAG3(22, (uintptr_t)base, cpi->meta_rva, (uintptr_t)cpi);
@@ -1793,7 +1778,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         goto fail;
     /* The decompressed recipe contains all section tags and loader metadata;
        pinning it is mandatory rather than a silent best-effort downgrade. */
-    if (!pl_virtual_lock(meta_buf, cpi->meta_uncompressed_size))
+    if (!lethe_virtual_lock(meta_buf, cpi->meta_uncompressed_size))
         goto fail;
     meta_buf_locked = 1;
 
@@ -1866,6 +1851,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
        section, zero that local immediately, and migrate the fragments to fresh
        pages between sections so the key never rests contiguously for long. */
     mg_want = memguard_enabled(cpi);
+    s_guard_filters_imports = mg_want;
     for (i = 0; i < cpi->section_count; i++) {
         uint8_t master[32];
         uint8_t skey[32];
@@ -2112,6 +2098,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
     return 0;
 
 fail:
+    DIAG_FAIL();
     pl_zero(key, sizeof(key));
     discard_preloaded_iat(&preloaded_iat, &preloaded_iat_count);
     tls_release_state();
