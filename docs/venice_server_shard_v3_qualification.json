@@ -14,7 +14,7 @@
     "packer/orchestrator.py": "d303b48fdd42be7bfe6c36c13d442f16e5d87b8c0d78c704590a08913027fa44",
     "packer/report.py": "e7f2bc82b9de6b3c68da605f404983059193a177e8701b735d4d26cfdb9e8846",
     "stub/src/pack_info.h": "c45687f814248bf6a6c0a6894cec61914f4e81bdc56915b84e0971d3c3604b97",
-    "stub/src/pe_loader.c": "3d25b6a8105688209c82838d9339352a941432c26b08c31caf8a6ae477035b09"
+    "stub/src/pe_loader.c": "69270c6f176ccf803cc9557001d69054ab37c4eaaa6cc9dbb5f3ba5b9b233eb9"
   },
   "forbidden_markers": [
     "NV_RT_GATE",
@@ -97,5 +97,5 @@
     ]
   },
   "schema": "lethe.venice_server_shard_v3_qualification.v1",
-  "v3_source_commit": "d5723be31b303a772c95865e0491571e2bc169f3"
+  "v3_source_commit": "05d88db721899ee703fb0595af801c233efff055"
 }
