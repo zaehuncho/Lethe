@@ -144,6 +144,39 @@ static int validate_section_desc(const SectionDesc *sd,
     return 0;
 }
 
+/* Lock a decrypted-plaintext scratch buffer out of the pagefile.
+ *
+ * The number of pages a process may lock is bounded by its MINIMUM
+ * working-set size, which is small by default (about 200 KiB). The loader
+ * holds the metadata buffers locked while it locks each section scratch, so a
+ * large image (big relocation/import recipe or big sections) exceeds that
+ * floor and VirtualLock fails with ERROR_WORKING_SET_QUOTA, rejecting a
+ * perfectly valid image. On that error only, raise the floor by this buffer's
+ * page-rounded size plus slack -- on top of the current floor, so buffers that
+ * are already locked keep their share -- and retry once. Any other failure,
+ * or a lock that still fails, returns FALSE and startup is still rejected. */
+static BOOL pl_virtual_lock(void *address, SIZE_T size)
+{
+    SIZE_T ws_min = 0, ws_max = 0, grow, new_min, new_max;
+
+    if (VirtualLock(address, size))
+        return TRUE;
+    if (GetLastError() != ERROR_WORKING_SET_QUOTA)
+        return FALSE;
+    if (!GetProcessWorkingSetSize(GetCurrentProcess(), &ws_min, &ws_max))
+        return FALSE;
+    grow = ((size + (SIZE_T)0xFFFu) & ~(SIZE_T)0xFFFu) + (SIZE_T)0x40000u;
+    if (grow < size || ws_min > ~(SIZE_T)0 - grow - (SIZE_T)0x100000u)
+        return FALSE;
+    new_min = ws_min + grow;
+    new_max = ws_max;
+    if (new_max < new_min + (SIZE_T)0x100000u)
+        new_max = new_min + (SIZE_T)0x100000u;
+    if (!SetProcessWorkingSetSize(GetCurrentProcess(), new_min, new_max))
+        return FALSE;
+    return VirtualLock(address, size);
+}
+
 static int decrypt_section(const uint8_t key[32], uint8_t *base,
                            const SectionDesc *sd, uint32_t target_bound,
                            uint32_t stored_bound)
@@ -174,25 +207,10 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
                            target_old, &ignored);
         return 1;
     }
-    /* VirtualLock keeps the decrypted-plaintext scratch out of the pagefile,
-       but the number of pages a process may lock is bounded by its MINIMUM
-       working-set size, which is small by default. A large section's stored
-       size exceeds it, so VirtualLock fails with ERROR_WORKING_SET_QUOTA and
-       would reject a perfectly valid image. Raise the working-set floor to
-       cover this buffer (plus slack for the already-locked metadata buffers)
-       before locking. This does NOT relax the fail-closed contract below: if
-       the lock still fails, startup is still rejected. */
-    {
-        SIZE_T ws_min = 0, ws_max = 0;
-        SIZE_T need = (SIZE_T)sd->stored_size + (SIZE_T)0x200000; /* +2 MiB */
-        if (GetProcessWorkingSetSize(GetCurrentProcess(), &ws_min, &ws_max) &&
-            ws_min < need) {
-            SIZE_T new_max = (ws_max > need + (SIZE_T)0x100000)
-                           ? ws_max : need + (SIZE_T)0x100000;
-            SetProcessWorkingSetSize(GetCurrentProcess(), need, new_max);
-        }
-    }
-    if (!VirtualLock(scratch, sd->stored_size)) {
+    /* Keep the decrypted-plaintext scratch out of the pagefile; see
+       pl_virtual_lock for the working-set quota handling. If the lock fails,
+       startup is rejected. */
+    if (!pl_virtual_lock(scratch, sd->stored_size)) {
         VirtualFree(scratch, 0, MEM_RELEASE);
         if (target_writable)
             VirtualProtect(base + sd->rva, sd->virtual_size,
@@ -773,6 +791,29 @@ static int restore_load_config_slots(uint8_t *base, uint32_t packed_size,
     return 0;
 }
 
+/* Whether the loader enforces CFG in this process. A CFG-enabled DLL is often
+ * loaded by a host EXE built without /guard:cf; such a process has no CFG
+ * bitmap, SetProcessValidCallTargets fails with ERROR_INVALID_PARAMETER, and no
+ * indirect call is ever checked, so there is nothing to register. When the
+ * policy cannot be read, report "enforced" so registration is still attempted
+ * and any failure still aborts startup. */
+static int process_enforces_cfg(void *kernelbase)
+{
+    typedef BOOL (WINAPI *GetPolicyFn)(
+        HANDLE, PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
+    PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY policy;
+    GetPolicyFn get_policy = (GetPolicyFn)(uintptr_t)GetProcAddress(
+        (HMODULE)kernelbase, "GetProcessMitigationPolicy");
+
+    if (!get_policy)
+        return 1;
+    pl_zero(&policy, sizeof(policy));
+    if (!get_policy(GetCurrentProcess(), ProcessControlFlowGuardPolicy,
+                    &policy, sizeof(policy)))
+        return 1;
+    return policy.EnableControlFlowGuard != 0;
+}
+
 static int register_load_config_targets(uint8_t *base,
                                         const PackInfo *pi,
                                         const uint8_t *metadata,
@@ -801,6 +842,8 @@ static int register_load_config_targets(uint8_t *base,
     kernelbase = find_module_by_hash(0xBD6D247Au); /* hash("kernelbase.dll") */
     if (!kernelbase)
         return 0x1002;
+    if (target_count == 0 || !process_enforces_cfg(kernelbase))
+        return 0;
     set_valid_targets = (SetValidTargetsFn)(uintptr_t)GetProcAddress(
         (HMODULE)kernelbase, "SetProcessValidCallTargets");
     if (!set_valid_targets)
@@ -888,7 +931,10 @@ static int walk_preloaded_iat(uint8_t *base, const uint8_t *blob,
             uint32_t preload_iat_rva = *(const uint32_t *)(blob + pos + 10u);
             uint64_t value;
             pos += 14u;
-            if ((iat_rva & 7u) != 0u ||
+            /* Source IAT slots may be 4-byte aligned (GNU ld); the copy into
+               them is an unaligned 8-byte store, which x64 handles. The
+               packer-built preload table itself is always 8-byte aligned. */
+            if ((iat_rva & 3u) != 0u ||
                 (uint64_t)iat_rva + sizeof(uint64_t) > source_image_size ||
                 (preload_iat_rva & 7u) != 0u ||
                 preload_iat_rva < source_image_size ||
@@ -1649,9 +1695,14 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
        SizeOfImage from its PE header so we can bounds-check those regions.
        PE32+: e_lfanew + 4 (sig) + 20 (COFF) + 56 (OptHdr.SizeOfImage). */
     uint32_t packed_image_size;
+    int image_dynamic_base;
     {
         uint32_t e_lfanew = *(const uint32_t *)(base + 0x3C);
         packed_image_size = *(const uint32_t *)(base + e_lfanew + 0x50);
+        /* DllCharacteristics (carried over from the source image); read now
+           because anti-dump erases the headers before relocation. */
+        image_dynamic_base =
+            (*(const uint16_t *)(base + e_lfanew + 0x5E) & 0x0040u) != 0;
     }
     reloc_delta = (int64_t)(uintptr_t)base -
                   (int64_t)cpi->original_image_base;
@@ -1699,7 +1750,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         goto fail;
     /* Swap-hardening is a security contract: never continue if the decrypted
        metadata scratch cannot be pinned out of the pagefile. */
-    if (!VirtualLock(meta_dec, cpi->meta_stored_size))
+    if (!pl_virtual_lock(meta_dec, cpi->meta_stored_size))
         goto fail;
     meta_dec_locked = 1;
     DIAG3(22, (uintptr_t)base, cpi->meta_rva, (uintptr_t)cpi);
@@ -1742,7 +1793,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         goto fail;
     /* The decompressed recipe contains all section tags and loader metadata;
        pinning it is mandatory rather than a silent best-effort downgrade. */
-    if (!VirtualLock(meta_buf, cpi->meta_uncompressed_size))
+    if (!pl_virtual_lock(meta_buf, cpi->meta_uncompressed_size))
         goto fail;
     meta_buf_locked = 1;
 
@@ -1900,7 +1951,10 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         goto fail;
 
     /* 7. apply base relocations */
-    if (reloc_delta != 0 && cpi->relocs_size == 0)
+    /* A moved image without relocation data is only valid when it declares
+       DYNAMIC_BASE: the packer accepts that solely for relocation-free images
+       (no fixups exist, e.g. a forwarder-only DLL). */
+    if (reloc_delta != 0 && cpi->relocs_size == 0 && !image_dynamic_base)
         goto fail;
     if (cpi->relocs_size > 0 &&
         apply_relocs(base, meta_buf + cpi->relocs_off,

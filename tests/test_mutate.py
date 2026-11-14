@@ -407,3 +407,12 @@ def _main():
 
 if __name__ == "__main__":
     raise SystemExit(_main())
+
+
+def test_mutation_above_level_zero_requires_explicit_seed():
+    # seed=None used to derive every pass from the constant repr(None), which
+    # produced a public expansion that looked seeded. It must fail instead.
+    with pytest.raises(ValueError, match="explicit seed"):
+        MU.mutate_source("push_imm8 1\nhalt\n", seed=None, level=1)
+    # Level 0 is documented as seed-independent and must keep working.
+    assert MU.mutate_source("push_imm8 1\nhalt\n", seed=None, level=0)

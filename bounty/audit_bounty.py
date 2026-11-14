@@ -35,6 +35,21 @@ from typing import Dict, List
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lethe_bounty as lb  # noqa: E402
 
+# Below this many distinct wrong guesses the "wrong guesses reveal nothing"
+# check is too thin to mean anything, so the audit fails instead of passing.
+MIN_WRONG_GUESSES = 5
+
+
+def _wrong_guess_battery(password: bytes, flag: bytes) -> List[bytes]:
+    """Distinct guesses that must not decrypt the flag.
+
+    A candidate equal to the real password is not a wrong guess and is dropped;
+    duplicates collapse. Short or simple passwords therefore shrink the battery,
+    which is why the caller enforces MIN_WRONG_GUESSES."""
+    candidates = [password + b"x", password[:-1] or b"_", password.upper(),
+                  password.lower(), b"", b"password", b"admin", password[::-1], flag]
+    return list(dict.fromkeys(w for w in candidates if w != password))
+
 
 def audit(challenge: lb.Challenge, password: bytes, flag: bytes,
           artifacts: Dict[str, bytes]) -> List[str]:
@@ -55,11 +70,11 @@ def audit(challenge: lb.Challenge, password: bytes, flag: bytes,
         fails.append("real password does NOT recover the flag (challenge broken)")
 
     # 5: wrong guesses reveal nothing -- including feeding the flag as the guess.
-    wrong = [password + b"x", password[:-1] or b"_", password.upper(),
-             password.lower(), b"", b"password", b"admin", password[::-1], flag]
+    wrong = _wrong_guess_battery(password, flag)
+    if len(wrong) < MIN_WRONG_GUESSES:
+        fails.append(f"wrong-guess battery has only {len(wrong)} distinct guesses "
+                     f"(need {MIN_WRONG_GUESSES}); use a longer, mixed-case password")
     for w in wrong:
-        if w == password:            # a mutation collided with the real pw
-            continue
         if lb.attempt(challenge, w) is not None:
             fails.append(f"a WRONG guess ({w!r}) decrypted the flag")
 

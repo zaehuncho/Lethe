@@ -30,10 +30,14 @@ def test_native_relocation_addition_checks_both_overflow_directions() -> None:
 
 
 def test_nonzero_delta_without_original_relocations_fails() -> None:
+    # A moved image with no relocation data fails unless the image declares
+    # DYNAMIC_BASE, which the packer accepts only for relocation-free images.
     assert re.search(
-        r"reloc_delta != 0 && cpi->relocs_size == 0\)\s*goto fail",
+        r"reloc_delta != 0 && cpi->relocs_size == 0 && !image_dynamic_base\)"
+        r"\s*goto fail",
         LOADER,
     )
+    assert "(base + e_lfanew + 0x5E) & 0x0040u" in LOADER
 
 
 def test_relocation_blob_is_parsed_even_when_delta_is_zero() -> None:

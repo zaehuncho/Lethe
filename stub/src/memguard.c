@@ -1192,25 +1192,27 @@ static int mg_sweep_inner(MemGuardCtx *ctx, uint32_t ms_threshold)
         return 0;
     }
 
-    for (i = 0; i < thread_count; ++i) {
-        /* A fail to suspend one thread is non-fatal; we treat its Rip as
-         * "could be anywhere" by refusing to re-arm any page below. */
-        (void)SuspendThread(handles[i]);
-    }
-
+    /* The rip table is allocated before any thread is frozen. HeapAlloc takes
+     * the process heap lock, and a thread frozen while it holds that lock
+     * would block this sweeper with every other thread stopped. */
     if (thread_count > 0) {
         rips = (ULONG_PTR *)HeapAlloc(GetProcessHeap(), 0,
                                       thread_count * sizeof(ULONG_PTR));
         if (!rips) {
-            /* OOM mid-sweep: resume and bail. */
+            /* OOM before anything was frozen: close the handles and bail. */
             for (i = 0; i < thread_count; ++i) {
-                (void)ResumeThread(handles[i]);
                 CloseHandle(handles[i]);
             }
             HeapFree(GetProcessHeap(), 0, handles);
             HeapFree(GetProcessHeap(), 0, candidates);
             return 0;
         }
+    }
+
+    for (i = 0; i < thread_count; ++i) {
+        /* A fail to suspend one thread is non-fatal; we treat its Rip as
+         * "could be anywhere" by refusing to re-arm any page below. */
+        (void)SuspendThread(handles[i]);
     }
 
     for (i = 0; i < thread_count; ++i) {

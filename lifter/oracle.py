@@ -73,8 +73,9 @@ def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE):
 
 
 def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
-                  lift_base=BASE, image_base=0):
-    blob = daedalus_asm.assemble(L.lift_function(code, base=lift_base))
+                  lift_base=BASE, image_base=0, *, optimize_flags=True):
+    blob = daedalus_asm.assemble(L.lift_function(
+        code, base=lift_base, optimize_flags=optimize_flags))
     ds = struct.unpack_from("<H", blob, 0)[0]
     data, prog = blob[2:2 + ds], blob[2 + ds:]
     vm = RefVM(prog, data, args=[],
@@ -93,7 +94,8 @@ def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
 
 
 def check(code: bytes, init=None, flags=("CF", "PF", "ZF", "SF", "OF"), mem=None,
-          mem_base=MEM_BASE, *, code_rva=BASE, runtime_image_base=0):
+          mem_base=MEM_BASE, *, code_rva=BASE, runtime_image_base=0,
+          optimize_flags=True):
     """Assert the lifted bytecode matches Unicorn on regs, the given flags, and
     (when `mem` initial bytes are given) the final memory region. Raises
     AssertionError on any mismatch.
@@ -107,7 +109,8 @@ def check(code: bytes, init=None, flags=("CF", "PF", "ZF", "SF", "OF"), mem=None
     code_base = (runtime_image_base + code_rva) & MASK64
     ur, uf, um = run_unicorn(code, init, mem, mem_base, code_base=code_base)
     dr, df, dm = run_daedalus(code, init, mem, mem_base,
-                              lift_base=code_rva, image_base=runtime_image_base)
+                              lift_base=code_rva, image_base=runtime_image_base,
+                              optimize_flags=optimize_flags)
     for i in range(16):
         assert ur[i] == dr[i], (
             f"reg {L.GPR_NAMES[i]} mismatch: unicorn=0x{ur[i]:016X} "

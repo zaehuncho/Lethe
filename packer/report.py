@@ -96,6 +96,7 @@ class _PELayout:
     export_rva: int
     export_size: int
     sections: List[_RawSection]
+    dll_characteristics: int = 0
 
     def section_for_file_range(self, offset: int, size: int) -> Optional[_RawSection]:
         return next((s for s in self.sections
@@ -130,6 +131,7 @@ def _parse_pe_layout(data: bytes) -> _PELayout:
     if struct.unpack_from("<H", data, optional)[0] != _PE32_PLUS:
         raise ValueError("output is not PE32+ (x64)")
     image_size = struct.unpack_from("<I", data, optional + 0x38)[0]
+    dll_characteristics = struct.unpack_from("<H", data, optional + 0x46)[0]
     export_rva, export_size = struct.unpack_from("<II", data, optional + 0x70)
     if image_size == 0:
         raise ValueError("output has a zero SizeOfImage")
@@ -151,7 +153,7 @@ def _parse_pe_layout(data: bytes) -> _PELayout:
             rva, virtual_size, raw_size, raw_ptr, section_chars))
     return _PELayout(
         bool(characteristics & _IMAGE_FILE_DLL), image_size,
-        export_rva, export_size, sections)
+        export_rva, export_size, sections, dll_characteristics)
 
 
 def _parse_sections(data: bytes) -> List[SectionInfo]:

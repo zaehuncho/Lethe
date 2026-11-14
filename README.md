@@ -85,7 +85,7 @@ fails closed unless that manifest records a matching clean-source build; use
 ```
 python lethe.py INPUT [OUTPUT] [--anti-debug {on,off}]
                                [--memory-guard] [--process-hardening]
-                               [--level N]
+                               [--keep-overlay] [--level N]
                                [--virtualize-function NAME:RVA:SIZE]
                                [--enable-experimental-virtualization]
                                [--stub-path PATH] [--verbose]
@@ -98,11 +98,19 @@ python lethe.py INPUT [OUTPUT] [--anti-debug {on,off}]
 | `--anti-debug` | `off` | experimental debugger checks; enable only for targeted validation |
 | `--memory-guard` | off | experimental on-demand page decryption; not release-approved |
 | `--process-hardening` | off | opt in to irreversible EXE process mitigations and restricted default DLL search directories; unavailable for DLL mode |
+| `--keep-overlay` | off | append the input's overlay (data after its last section: appended archives, launcher scripts, installer payloads) unchanged to the output. Without it, an input with an overlay is refused instead of silently broken. Overlay bytes are not encrypted, and only programs that find them relative to end-of-file keep working |
 | `--virtualize-function NAME:RVA:SIZE` | none | select one exact first-party function extent; repeatable |
 | `--enable-experimental-virtualization` | off | acknowledge the selected-function path; requires an explicit fresh `--stub-path` |
 | `--level N` | `9` | deflate compression level (0–9) |
 | `--stub-path PATH` | tracked prebuilt | use a fresh stub without promoting it |
 | `--verbose` | off | stream builder/stub progress |
+
+Inputs whose load config carries CFG instrumentation without the `GUARD_CF`
+header bit (MSVC CRT objects linked without `/guard:cf`, the common case for
+MSVC, Rust, and Node builds) are packed with CFG off, exactly as Windows runs
+them. Exception tables that are valid but not sorted (the Go linker) are
+registered sorted. An input's Authenticode signature never carries over; sign
+the packed output.
 
 Managed/.NET assemblies are refused up front. DLL packing is disabled unless the
 caller supplies the explicit experimental acknowledgment. The guarded DLL path
@@ -114,10 +122,19 @@ for release artifacts.
 ### Server shard mode
 
 Server shard mode is an experimental integration and is disabled by default. It
-requires `--server-shard --enable-experimental-server-shard`, HTTPS, a license
-ID, a target HWID SHA-256, and a builder secret. It is not a supported release
-path until a versioned backend contract and signed end-to-end deployment test are
-available.
+requires `--server-shard --enable-experimental-server-shard`, an HTTPS
+`--shard-url`, a `--shard-reason`, and a local Ed25519 release key whose PEM path
+is in `LETHE_SHARD_PUBLISH_SIGNING_KEY_PEM`. The shard is per build; licence and
+device checks belong to the backend's grant path, not the upload. It is not a
+supported release path until a versioned backend contract and signed end-to-end
+deployment test are available.
+
+No production backend or broker ships in this repository. For local testing,
+`tools/dev_shard_gate.py` implements the store contract on loopback (in memory,
+no KMS, no customer checks) and `tools/dev_shard_broker.py` fetches the shard
+and launches the packed EXE; `tests/test_dev_shard_gate.py` runs the whole chain.
+A sharded EXE receives the shard as its entire stdin, so the program itself
+cannot read stdin.
 
 The packer publishes the output only after the server accepts its 32-byte shard
 and echoes the matching `build_id`. That ID is a signing-stable SHA-256 PE

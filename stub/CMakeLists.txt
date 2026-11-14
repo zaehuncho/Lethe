@@ -56,15 +56,14 @@ endif()
 # Shadow Stack bit -- so the .text key-binding hash and reloc-free invariant
 # are preserved.
 #
-# Forward-edge CFI (CET-IBT) is now preserved too. The four public ASM entry
-# points (entry_thunks.asm::StubExeEntry, StubDllMain;
-# daedalus_x64_thunk.asm::daedalus_x64_enter_common;
-# daedalus_trampoline.asm::daedalus_trampoline_call) carry hand-written
-# endbr64 landing pads, and the two address-taken C callbacks
-# (tls_anchor::lethe_stub_tls_callback, memguard::memguard_veh) start with
-# LETHE_ENDBR64() from stub_intrin.h. See packer/pe_analyze.py
-# SUPPORTED_EXTENDED_DLL_CHARACTERISTICS and docs/MITIGATION_PRESERVATION.md §1
-# for the preservation contract.
+# Forward-edge CFI (CET-IBT, extended bit 0x40) is NOT declared. The public
+# ASM entry points and the two address-taken C callbacks carry hand-written
+# endbr64 landing pads, but the MSVC linker has no option that emits the
+# FORWARD_CFI_COMPAT bit (a "/CETIBT" switch is rejected as LNK4044 and
+# ignored), and MSVC does not emit endbr64 for ordinary C code. The packer's
+# capability gate therefore refuses sources that declare CET-IBT bits rather
+# than re-declaring a mitigation the stub cannot back. See
+# docs/MITIGATION_PRESERVATION.md §1.
 target_link_options(lethe_stub_x64 PRIVATE
     /NODEFAULTLIB
     /NOENTRY
@@ -72,7 +71,6 @@ target_link_options(lethe_stub_x64 PRIVATE
     /NXCOMPAT
     /HIGHENTROPYVA
     /CETCOMPAT
-    /CETIBT
     /EXPORT:daedalus_x64_enter_common
     /EXPORT:StubExeEntry
     /EXPORT:StubDllMain

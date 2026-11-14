@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bind"))
 import lethe_bind as lb  # noqa: E402
@@ -51,6 +52,32 @@ def test_json_roundtrip(tmp_path):
     exe = _w(tmp_path / "a.exe", b"MZ")
     m = lb.build_manifest(exe, [])
     assert lb.Manifest.from_json(m.to_json()) == m
+
+
+def test_same_basename_dependencies_are_refused(tmp_path):
+    # Two different files that share a name must not collapse into one pin:
+    # the second would otherwise go unverified.
+    exe = _w(tmp_path / "app.exe", b"MZ")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    dep_a = _w(tmp_path / "a" / "x.dll", b"first")
+    dep_b = _w(tmp_path / "b" / "x.dll", b"second")
+    with pytest.raises(ValueError, match="share the file name 'x.dll'"):
+        lb.build_manifest(exe, [dep_a, dep_b])
+
+
+def test_from_json_rejects_unknown_scheme_and_missing_keys():
+    with pytest.raises(ValueError, match="unsupported binding manifest scheme"):
+        lb.Manifest.from_json('{"scheme": "other-v9", "main": "a.exe", '
+                              '"main_sha256": "00"}')
+    with pytest.raises(ValueError, match="missing required key 'main'"):
+        lb.Manifest.from_json('{"scheme": "lethe-bind-v1", "main_sha256": "00"}')
+
+
+def test_verify_fails_closed_on_unknown_scheme(tmp_path):
+    m = lb.Manifest(scheme="other-v9", main="a.exe", main_sha256="00", deps={})
+    fails = lb.verify_manifest(m, str(tmp_path))
+    assert fails and "unsupported binding scheme" in fails[0]
 
 
 def test_signature_roundtrip_wrong_key_and_tamper(tmp_path):

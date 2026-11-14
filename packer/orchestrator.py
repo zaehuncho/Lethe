@@ -118,6 +118,10 @@ class PackOptions:
         VirtualizationTailExitApproval, ...
     ] = ()
     acknowledge_unproven_indirect_targets: bool = False
+    # Append the input's non-certificate overlay (data after its last section)
+    # unchanged to the output. Off by default: an input with an overlay is
+    # refused rather than silently stripped.
+    keep_overlay: bool = False
 
 
 @dataclass
@@ -863,6 +867,28 @@ def pack_file(input_path: str, options: PackOptions,
             getattr(pe_analyze, "analyze")
         parsed = _analyze(source_snapshot_path)
 
+        # Data appended after the last section is read back by the program
+        # itself (archives, installer payloads, launcher scripts). The packed
+        # image does not carry it, so refuse unless the caller opts in to
+        # appending it unchanged.
+        overlay_size = int(getattr(parsed, "overlay_size", 0) or 0)
+        keep_overlay = bool(getattr(eff, "keep_overlay", False))
+        if overlay_size and not keep_overlay:
+            raise ValueError(
+                f"input carries {overlay_size:,} bytes of overlay data after its "
+                "last section (for example an appended archive, installer "
+                "payload, or launcher script); packing would drop it and break "
+                "the program. Pass --keep-overlay to append it unchanged after "
+                "the packed image. Overlay bytes are not encrypted, and only "
+                "programs that locate them relative to the end of the file keep "
+                "working.")
+        if getattr(parsed, "certificate_table_size", 0):
+            _emit(progress, "input Authenticode signature is not carried over; "
+                            "sign the packed output")
+        if getattr(parsed, "pdata_reordered", False):
+            _emit(progress, "input exception table was not sorted by address; "
+                            "the packed image registers a sorted copy")
+
         # Function virtualization is an explicit, experimental transform of the
         # analyzed original image. Its generated sections then flow through the
         # ordinary compression, encryption, assembly, and keyed-validation path.
@@ -977,6 +1003,16 @@ def pack_file(input_path: str, options: PackOptions,
             parsed, artifacts, stage_path, input_path=source_snapshot_path,
             options=eff,
             stub_path=eff.stub_path, **assembly_pins)
+
+        if overlay_size and keep_overlay:
+            overlay, _certificate_size = pe_analyze.extract_overlay(
+                source_snapshot_path)
+            if len(overlay) != overlay_size:
+                raise RuntimeError("input overlay changed during packing")
+            _emit(progress, f"appending {overlay_size:,} B of input overlay "
+                            "unchanged (not encrypted)")
+            with open(stage_path, "ab") as staged:
+                staged.write(overlay)
 
         # Reject a corrupt, truncated, or unpopulated staged PE before deriving
         # an external identifier, uploading a shard, or replacing an existing

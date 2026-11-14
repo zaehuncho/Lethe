@@ -12,7 +12,6 @@ from __future__ import annotations
 import struct
 from types import SimpleNamespace
 
-import pytest
 
 from packer import assemble
 from packer import pe_analyze

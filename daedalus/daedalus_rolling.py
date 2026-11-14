@@ -59,7 +59,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from daedalus_disasm import OPCODE_TABLE  # noqa: E402
 from daedalus_ref import (  # noqa: E402
-    compute_leaders, iter_instructions, DaedalusError, MAX_INSTR_LEN,
+    compute_leaders, iter_instructions, DaedalusError,
 )
 
 MASK64 = (1 << 64) - 1

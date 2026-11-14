@@ -28,6 +28,7 @@ _SERVER_SHARD_SIZE = 32
 _SCN_MEM_EXECUTE = 0x20000000
 _SCN_MEM_READ = 0x40000000
 _SCN_MEM_WRITE = 0x80000000
+_DLLCHAR_GUARD_CF = 0x4000
 _U32_MAX = 0xFFFFFFFF
 
 
@@ -388,7 +389,11 @@ def validate_staged_output(
             mapped_protection = target_owner.characteristics & (
                 _SCN_MEM_READ | _SCN_MEM_WRITE | _SCN_MEM_EXECUTE)
             expected_protection = _SCN_MEM_READ | _SCN_MEM_WRITE
+            # The assembler keeps code placeholders RX only for an output the
+            # loader puts under CFG (GUARD_CF), so GFID metadata lands on
+            # executable pages. A load config without GUARD_CF is CFG-off.
             if ((info.flags & container.FLAG_LOAD_CONFIG)
+                    and layout.dll_characteristics & _DLLCHAR_GUARD_CF
                     and staged_desc.characteristics & _SCN_MEM_EXECUTE):
                 expected_protection = _SCN_MEM_READ | _SCN_MEM_EXECUTE
             _require(

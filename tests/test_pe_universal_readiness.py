@@ -420,7 +420,6 @@ def test_bound_import_shape_survives_section_round_trip(tmp_path) -> None:
         name = data[entry:entry + 8].rstrip(b"\0")
         if name == b".idata":
             raw_ptr = struct.unpack_from("<I", data, entry + 20)[0]
-            raw_size = struct.unpack_from("<I", data, entry + 16)[0]
             # Compare only the descriptor+terminator prefix (padding may be
             # file-aligned to a larger block).
             assert data[raw_ptr:raw_ptr + len(raw)].startswith(
@@ -492,7 +491,9 @@ def test_aslr_off_contract_rejects_contradictory_combinations() -> None:
     with pytest.raises(ValueError, match="RELOCS_STRIPPED"):
         pe_analyze._validate_aslr_contract(0x0001, 0, b"stripped-but-present")
     with pytest.raises(ValueError, match="DYNAMIC_BASE"):
-        pe_analyze._validate_aslr_contract(0, 0x40, b"")
+        pe_analyze._validate_aslr_contract(0x0001, 0x40, b"")
+    # DYNAMIC_BASE with no relocation directory is a relocation-free image.
+    pe_analyze._validate_aslr_contract(0, 0x40, b"")
 
 
 def test_aslr_off_serializer_emits_zero_reloc_directory(tmp_path) -> None:

@@ -11,7 +11,6 @@ The matrix contract itself is documented at
 """
 from __future__ import annotations
 
-import copy
 import importlib.util
 import json
 from datetime import datetime, timedelta, timezone

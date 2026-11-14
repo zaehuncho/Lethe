@@ -59,8 +59,32 @@ def test_rejects_unaligned_table_and_unwind_rvas() -> None:
 def test_rejects_overlapping_runtime_functions() -> None:
     pdata = (_runtime(end=TEXT_RVA + 0x100) +
              _runtime(begin=TEXT_RVA + 0x80, end=TEXT_RVA + 0x180))
-    with pytest.raises(ValueError, match="unsorted or overlap"):
+    with pytest.raises(ValueError, match="entries overlap"):
         _validate(bytes((1, 0, 0, 0)), pdata)
+    # Overlap is still found when the overlapping entries are out of order.
+    with pytest.raises(ValueError, match="entries overlap"):
+        _validate(bytes((1, 0, 0, 0)), pdata[12:] + pdata[:12])
+
+
+def test_unsorted_runtime_functions_are_returned_in_address_order() -> None:
+    # The Go linker emits tables that are not fully sorted. They are valid as
+    # long as no two entries overlap; the parse returns them in address order.
+    later = _runtime(begin=TEXT_RVA + 0x200, end=TEXT_RVA + 0x280)
+    earlier = _runtime(begin=TEXT_RVA, end=TEXT_RVA + 0x100)
+    parsed = pe_analyze._parse_pdata(
+        later + earlier, PDATA_RVA, IMAGE_SIZE, _sections(bytes((1, 0, 0, 0))))
+    assert [item.begin_rva for item in parsed] == [TEXT_RVA, TEXT_RVA + 0x200]
+    assert pe_analyze._pack_pdata(parsed) == earlier + later
+
+
+def test_sorted_table_is_written_back_over_the_section_bytes() -> None:
+    later = _runtime(begin=TEXT_RVA + 0x200, end=TEXT_RVA + 0x280)
+    earlier = _runtime(begin=TEXT_RVA, end=TEXT_RVA + 0x100)
+    prefix = b"\xCC" * 8
+    sections = [_section(".pdata", PDATA_RVA - len(prefix),
+                         prefix + later + earlier + b"\xDD" * 4)]
+    pe_analyze._replace_at_rva(sections, PDATA_RVA, earlier + later)
+    assert sections[0].raw == prefix + earlier + later + b"\xDD" * 4
 
 
 @pytest.mark.parametrize(

@@ -47,6 +47,13 @@ class Manifest:
     @classmethod
     def from_json(cls, text: str) -> "Manifest":
         d = json.loads(text)
+        if not isinstance(d, dict):
+            raise ValueError("binding manifest must be a JSON object")
+        for key in ("scheme", "main", "main_sha256"):
+            if key not in d:
+                raise ValueError(f"binding manifest is missing required key {key!r}")
+        if d["scheme"] != SCHEME:
+            raise ValueError(f"unsupported binding manifest scheme {d['scheme']!r}")
         return cls(scheme=d["scheme"], main=d["main"],
                    main_sha256=d["main_sha256"], deps=dict(d.get("deps", {})))
 
@@ -57,8 +64,21 @@ class Manifest:
 
 
 def build_manifest(exe_path: str, dependency_paths: List[str]) -> Manifest:
-    """Hash the main EXE and each first-party dependency into a manifest."""
-    deps = {os.path.basename(p): sha256_file(p) for p in dependency_paths}
+    """Hash the main EXE and each first-party dependency into a manifest.
+
+    Dependencies are keyed by file name, so two inputs that share a name (in
+    different directories) would collapse into one entry and leave one of them
+    unpinned. That is refused rather than silently merged."""
+    deps: Dict[str, str] = {}
+    origin: Dict[str, str] = {}
+    for p in dependency_paths:
+        name = os.path.basename(p)
+        if name in origin:
+            raise ValueError(
+                f"dependencies share the file name {name!r}: {origin[name]} and {p}; "
+                "rename one or ship them in separate binding manifests")
+        origin[name] = p
+        deps[name] = sha256_file(p)
     return Manifest(scheme=SCHEME, main=os.path.basename(exe_path),
                     main_sha256=sha256_file(exe_path), deps=deps)
 
@@ -71,6 +91,9 @@ def verify_manifest(manifest: Manifest, base_dir: str, *,
     also re-hashes the EXE itself (the stub normally relies on its own code-hash
     binding for that, so it defaults off)."""
     fails: List[str] = []
+    if manifest.scheme != SCHEME:
+        fails.append(f"unsupported binding scheme: {manifest.scheme!r}")
+        return fails
     if check_main:
         mp = os.path.join(base_dir, manifest.main)
         if not os.path.isfile(mp):

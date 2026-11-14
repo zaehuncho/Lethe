@@ -487,10 +487,12 @@ def main():
                     help="comma-separated ops to expand (default: xor,add)")
     args = ap.parse_args()
     ops = tuple(o.strip() for o in args.ops.split(",") if o.strip())
-    text = open(args.input, encoding="utf-8").read()
+    with open(args.input, encoding="utf-8") as fh:
+        text = fh.read()
     rewritten = rewrite_source(text, ops=ops)
     if args.output:
-        open(args.output, "w", encoding="utf-8").write(rewritten)
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(rewritten)
     else:
         import sys
         sys.stdout.write(rewritten)

@@ -3,6 +3,47 @@
 All notable changes to Lethe are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Ordinary MSVC/Rust/Node executables were rejected as "malformed Guard CF":
+  a load config with CFG instrumentation but no `GUARD_CF` header bit (CRT
+  objects linked without `/guard:cf`) is valid and runs with CFG off. The
+  packed output now keys CFG off the header bit, as the loader does, and no
+  longer turns CFG on for images that never had it.
+- Large executables exited with status 1 at startup: the stub locked its
+  metadata buffers without raising the working-set floor, so `VirtualLock`
+  hit `ERROR_WORKING_SET_QUOTA`. Every loader lock now grows the floor on that
+  error and retries once; any other lock failure still aborts startup.
+- Go executables were rejected because the Go linker emits an exception table
+  that is not fully sorted. Only overlapping entries are rejected now; the
+  table is sorted before the stub registers it.
+- Inputs with an overlay (appended archives, launcher scripts, installer
+  payloads) were packed with the overlay silently dropped. They are now
+  refused with an explanation unless `--keep-overlay` is passed, which
+  appends the overlay unchanged.
+- The stub was linked with `/CETIBT`, which MSVC ignores (`LNK4044`), while the
+  docs claimed CET-IBT preservation. The flag is removed and the docs and the
+  stub self-check now state that only CET Shadow Stack is declared.
+- A packed CFG DLL failed to initialise in a host process that does not
+  enforce CFG (`SetProcessValidCallTargets` returns `ERROR_INVALID_PARAMETER`
+  there). The stub skips call-target registration when the process does not
+  enforce CFG or the image has no targets.
+- GNU-linked DLLs were rejected because their import address table is 4-byte
+  aligned. The packer and the stub's preload check now accept that alignment.
+- Relocation-free `DYNAMIC_BASE` DLLs (pure export forwarders such as
+  `python3.dll`) were rejected at pack time and again at load time. Only
+  `DYNAMIC_BASE` combined with `RELOCS_STRIPPED` is rejected now.
+
+### Added
+
+- `tools/dev_shard_gate.py` and `tools/dev_shard_broker.py`: a loopback-only
+  development gate and broker for the V3 server-shard protocol, so a
+  shard-gated build can be packed, uploaded, granted and launched locally.
+  Not a production backend: shards are held in memory and grants are
+  unauthenticated.
+
 ## [0.1.0] - 2026-08-31
 
 ### Added

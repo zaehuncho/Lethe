@@ -27,7 +27,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import sysconfig
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -311,7 +310,8 @@ def test_stub_public_entries_carry_endbr64_landing_pads(tmp_path: Path) -> None:
         capture_output=True, text=True, timeout=180,
     )
     if configure.returncode != 0:
-        pytest.skip(
+        # A stub that fails to configure is a real break, not a missing toolchain.
+        pytest.fail(
             f"cmake configure failed: {configure.stderr.strip()[:400]}")
 
     build = subprocess.run(
@@ -320,7 +320,7 @@ def test_stub_public_entries_carry_endbr64_landing_pads(tmp_path: Path) -> None:
         capture_output=True, text=True, timeout=600,
     )
     if build.returncode != 0:
-        pytest.skip(f"cmake build failed: {build.stderr.strip()[:400]}")
+        pytest.fail(f"cmake build failed: {build.stderr.strip()[:400]}")
 
     # CMake lays the DLL at build_dir/Release/lethe_stub_x64.dll under the
     # multi-config generator; fall back to a shallow glob otherwise.
@@ -347,11 +347,14 @@ def test_stub_public_entries_carry_endbr64_landing_pads(tmp_path: Path) -> None:
 
 
 @pytest.mark.slow
-def test_stub_declares_cet_ibt_in_extended_dll_characteristics(
+def test_stub_declares_only_the_cet_bits_its_linker_emits(
         tmp_path: Path) -> None:
-    """The stub must link with /CETIBT so its own debug directory carries the
-    FORWARD_CFI_COMPAT bit; otherwise the capability gate refuses to let the
-    bit round-trip onto a packed output.
+    """The built stub declares CET Shadow Stack (/CETCOMPAT) and nothing else.
+
+    The MSVC linker has no switch that emits FORWARD_CFI_COMPAT (0x40):
+    "/CETIBT" is rejected with LNK4044 and silently ignored, and MSVC emits no
+    endbr64 for ordinary C code. The stub therefore must not claim CET-IBT,
+    and the capability gate refuses sources that declare it.
     """
     cmake, msvc_available = _find_cmake_and_msvc()
     if cmake is None:
@@ -368,7 +371,8 @@ def test_stub_declares_cet_ibt_in_extended_dll_characteristics(
         capture_output=True, text=True, timeout=180,
     )
     if configure.returncode != 0:
-        pytest.skip(
+        # A stub that fails to configure is a real break, not a missing toolchain.
+        pytest.fail(
             f"cmake configure failed: {configure.stderr.strip()[:400]}")
     build = subprocess.run(
         [cmake, "--build", str(build_dir), "--config", "Release",
@@ -376,7 +380,7 @@ def test_stub_declares_cet_ibt_in_extended_dll_characteristics(
         capture_output=True, text=True, timeout=600,
     )
     if build.returncode != 0:
-        pytest.skip(f"cmake build failed: {build.stderr.strip()[:400]}")
+        pytest.fail(f"cmake build failed: {build.stderr.strip()[:400]}")
 
     dll_path = next(iter(build_dir.rglob("lethe_stub_x64.dll")), None)
     assert dll_path is not None, "stub DLL not found after build"
@@ -394,8 +398,6 @@ def test_stub_declares_cet_ibt_in_extended_dll_characteristics(
     debug_blob = bytes(binary.get_content_from_virtual_address(
         debug_rva + binary.optional_header.imagebase, debug_size))
 
-    section = pe_analyze.ParsedSection(
-        ".rdata", debug_rva, len(debug_blob), debug_blob, 0x40000040)
     # Re-use the parser; it reads the entire debug directory for us.
     # We synthesize a sections list sufficient to locate the characteristics
     # DWORD; LIEF already resolved it inline above, so parse the entry itself.
@@ -410,10 +412,9 @@ def test_stub_declares_cet_ibt_in_extended_dll_characteristics(
 
     assert found & CET_SHADOW_STACK, (
         f"stub lost /CETCOMPAT declaration (got 0x{found:x})")
-    assert found & CET_IBT_FORWARD, (
-        f"stub lost /CETIBT declaration (got 0x{found:x}); the forward-CFI "
-        "bit is required to let a source's CET-IBT round-trip onto a packed "
-        "output")
+    assert not found & CET_IBT_FORWARD, (
+        f"stub declares forward-CFI (got 0x{found:x}) although MSVC cannot "
+        "emit it and C code carries no endbr64 landing pads")
 
 
 # ---------------------------------------------------------------------------

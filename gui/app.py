@@ -365,16 +365,29 @@ class PackWorker(QThread):
 
         total = len(self._jobs)
         done = 0
+        claimed_outputs: set[str] = set()
         for row, input_path in self._jobs:
             if self._cancel:
                 break
+            output_path = self._output_for(input_path)
+            claim = os.path.normcase(os.path.abspath(output_path))
+            if claim in claimed_outputs:
+                # Two inputs with the same file name share one output name in
+                # this folder; packing both would silently overwrite the first.
+                self.fileError.emit(
+                    row, f"output {output_path} is already produced by another "
+                         "file in this batch; rename one input or use a separate folder")
+                done += 1
+                self.countChanged.emit(done, total)
+                continue
+            claimed_outputs.add(claim)
             self.fileStarted.emit(row)
             options = PackOptions(
                 anti_debug=self._opts["anti_debug"],
                 memory_guard=self._opts["memory_guard"],
                 process_hardening=self._opts["process_hardening"],
                 compression_level=self._opts["level"],
-                output_path=self._output_for(input_path),
+                output_path=output_path,
                 is_dll=None,  # auto-detect authoritatively in the core
             )
 
@@ -814,9 +827,16 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- events
     def closeEvent(self, event):  # noqa: N802
-        if self._worker is not None:
-            self._worker.cancel()
-            self._worker.wait(3000)
+        worker = self._worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            if not worker.wait(3000):
+                # Destroying a running QThread aborts the process. The worker
+                # stops after the current file, so keep the window open until then.
+                self.log_line("Packing is still finishing the current file; "
+                              "close the window again once it stops.")
+                event.ignore()
+                return
         super().closeEvent(event)
 
 

@@ -52,7 +52,6 @@ import json
 import os
 import struct
 import tempfile
-import time
 import zlib
 from dataclasses import dataclass, replace
 from typing import Iterable, List, Optional, Tuple
@@ -1214,7 +1213,10 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
         try:
             artifacts.load_config_blob = cfg_preservation.build_runtime_slot_blob(
                 live_load_config.runtime_slot_copies,
-                cfg_plan.merged_declared_targets,
+                # The stub registers these with SetProcessValidCallTargets,
+                # which only applies to an image the loader put under CFG.
+                cfg_plan.merged_declared_targets
+                if cfg_plan.source_guard_cf_enabled else (),
                 live_load_config=live_load_config,
                 dll_characteristics=outer_dll_characteristics,
             )

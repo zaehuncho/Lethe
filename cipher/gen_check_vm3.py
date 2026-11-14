@@ -36,7 +36,6 @@ PKG = HERE.parent
 sys.path.insert(0, str(PKG / "daedalus"))
 import daedalus_asm            # noqa: E402
 import daedalus_rolling as vr  # noqa: E402
-from daedalus_ref import RefVM  # noqa: E402
 from daedalus_disasm import OPCODE_TABLE  # noqa: E402
 
 sys.path.insert(0, str(HERE))

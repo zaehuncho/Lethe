@@ -344,6 +344,13 @@ class ParsedPE:
     delay_import_size: int = 0             # exact delay-import directory size
     dir64_relocations: tuple[ParsedDir64Relocation, ...] = ()
     runtime_functions: tuple[ParsedRuntimeFunction, ...] = ()
+    # True when the input exception table was not sorted by BeginAddress and
+    # the section bytes now hold the sorted copy (see _parse_pdata).
+    pdata_reordered: bool = False
+    # Bytes of non-certificate data after the last section (see
+    # extract_overlay) and of the Authenticode certificate table.
+    overlay_size: int = 0
+    certificate_table_size: int = 0
     load_config: Optional[ParsedLoadConfig] = None
     requires_paged_vm: bool = False
     generated_cfg_targets: tuple[ParsedGuardTarget, ...] = ()
@@ -1036,16 +1043,12 @@ def _parse_pdata(blob: bytes, pdata_rva: int, image_size: int,
             f"{_RUNTIME_FUNCTION_SIZE}")
     if blob and (pdata_rva <= 0 or pdata_rva & 3):
         raise ValueError("malformed x64 exception table: unaligned directory RVA")
-    previous_end = 0
     runtime_functions = []
     for offset in range(0, len(blob), _RUNTIME_FUNCTION_SIZE):
         begin, end, unwind = struct.unpack_from("<III", blob, offset)
         if not (0 < begin < end <= image_size) or not (0 < unwind < image_size):
             raise ValueError(
                 f"malformed RUNTIME_FUNCTION at RVA 0x{pdata_rva + offset:X}")
-        if begin < previous_end:
-            raise ValueError(
-                "malformed x64 exception table: entries are unsorted or overlap")
         if unwind & 3:
             raise ValueError(
                 f"malformed RUNTIME_FUNCTION at RVA 0x{pdata_rva + offset:X}: "
@@ -1059,8 +1062,41 @@ def _parse_pdata(blob: bytes, pdata_rva: int, image_size: int,
             unwind_info_rva=unwind,
             unwind_flags=unwind_flags,
         ))
-        previous_end = end
+    # Some toolchains (notably the Go linker) emit a table that is not fully
+    # sorted. Windows binary-searches the table, so only overlapping entries
+    # are malformed; order is normalized here and analyze_pe writes the sorted
+    # table back so the stub registers a table every lookup can use.
+    runtime_functions.sort(key=lambda item: item.begin_rva)
+    previous_end = 0
+    for item in runtime_functions:
+        if item.begin_rva < previous_end:
+            raise ValueError(
+                "malformed x64 exception table: entries overlap at RVA "
+                f"0x{item.begin_rva:X}")
+        previous_end = item.end_rva
     return tuple(runtime_functions)
+
+
+def _pack_pdata(runtime_functions: tuple[ParsedRuntimeFunction, ...]) -> bytes:
+    return b"".join(
+        struct.pack("<III", item.begin_rva, item.end_rva, item.unwind_info_rva)
+        for item in runtime_functions)
+
+
+def _replace_at_rva(sections: List[ParsedSection], rva: int, data: bytes) -> None:
+    """Overwrite file-backed bytes at ``rva`` (which _slice_at_rva accepted)."""
+    cursor = rva
+    view = memoryview(data)
+    while view:
+        owner = next(
+            sec for sec in sections if sec.rva <= cursor < sec.rva + len(sec.raw))
+        start = cursor - owner.rva
+        take = min(len(view), len(owner.raw) - start)
+        raw = bytearray(owner.raw)
+        raw[start:start + take] = view[:take]
+        owner.raw = bytes(raw)
+        view = view[take:]
+        cursor += take
 
 
 def _validate_pdata(blob: bytes, pdata_rva: int, image_size: int,
@@ -1078,10 +1114,14 @@ def _validate_aslr_contract(file_characteristics: int,
         raise ValueError(
             "malformed ASLR contract: IMAGE_FILE_RELOCS_STRIPPED is set "
             "but a base relocation directory is present")
-    if dynamic and not reloc_blob:
+    # DYNAMIC_BASE without a relocation directory is a relocation-free image
+    # (the linker omits .reloc when no fixup exists, e.g. forwarder-only DLLs
+    # such as python3.dll); the loader relocates it with zero fixups. Only a
+    # header that also says relocations were stripped is contradictory.
+    if dynamic and stripped:
         raise ValueError(
-            "malformed ASLR contract: DYNAMIC_BASE is set but no base "
-            "relocation directory is present")
+            "malformed ASLR contract: DYNAMIC_BASE is set but "
+            "IMAGE_FILE_RELOCS_STRIPPED says the image cannot be relocated")
 
 
 def _iat_slot_rva(imp, entry, index: int, image_base: int) -> int:
@@ -1902,6 +1942,53 @@ def _parse_load_config(
 # ---------------------------------------------------------------------------
 
 
+def extract_overlay(path: str) -> tuple[bytes, int]:
+    """Return ``(overlay, certificate_size)`` for the PE file at ``path``.
+
+    The overlay is every file byte after the last section's raw data, minus
+    the Authenticode certificate table (DataDirectory[4], which holds a file
+    offset rather than an RVA). Appended archives, installer payloads, and
+    script launchers keep their data there and read it back from the file at
+    run time. Zero-only padding is not treated as overlay. The certificate
+    table is reported separately: packing changes the signed bytes, so a
+    signature can never carry over and the output must be signed again.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return b"", 0
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
+        return b"", 0
+    section_count = struct.unpack_from("<H", data, pe + 6)[0]
+    optional_size = struct.unpack_from("<H", data, pe + 20)[0]
+    optional = pe + 24
+    section_table = optional + optional_size
+    if section_table + section_count * 40 > len(data) or optional_size < 0x70:
+        return b"", 0
+    end = struct.unpack_from("<I", data, optional + 0x3C)[0]  # SizeOfHeaders
+    for index in range(section_count):
+        raw_size, raw_pointer = struct.unpack_from(
+            "<II", data, section_table + index * 40 + 16)
+        if raw_size:
+            end = max(end, raw_pointer + raw_size)
+    end = min(end, len(data))
+
+    cert_offset = cert_size = 0
+    number_of_rva_and_sizes = struct.unpack_from("<I", data, optional + 0x6C)[0]
+    if number_of_rva_and_sizes > 4 and optional_size >= 0x70 + 5 * 8:
+        cert_offset, cert_size = struct.unpack_from("<II", data, optional + 0x70 + 4 * 8)
+    tail = bytearray(data[end:])
+    certificate = 0
+    if cert_size and end <= cert_offset < len(data):
+        cert_end = min(cert_offset + cert_size, len(data))
+        certificate = cert_end - cert_offset
+        del tail[cert_offset - end:cert_end - end]
+    if not any(tail):
+        return b"", certificate
+    return bytes(tail), certificate
+
+
 def analyze_pe(path: str) -> ParsedPE:
     """Parse ``path`` as an x64 PE and return a :class:`ParsedPE`.
 
@@ -1911,6 +1998,7 @@ def analyze_pe(path: str) -> ParsedPE:
     binary = lief.parse(path)
     if binary is None:
         raise ValueError(f"LIEF could not parse {path!r} as a PE file")
+    overlay, certificate_size = extract_overlay(path)
     if not isinstance(binary, lief.PE.Binary):
         raise PEArchError(
             f"{path!r} is not a PE binary (got {type(binary).__name__}); "
@@ -1990,6 +2078,10 @@ def analyze_pe(path: str) -> ParsedPE:
     runtime_functions = _parse_pdata(
         pdata_blob, pdata_rva, image_size, sections)
     pdata_count = len(runtime_functions)
+    sorted_pdata = _pack_pdata(runtime_functions)
+    pdata_reordered = sorted_pdata != pdata_blob
+    if pdata_reordered:
+        _replace_at_rva(sections, pdata_rva, sorted_pdata)
 
     rsrc_directory_rva, rsrc_directory_size = _data_dir(
         binary, "RESOURCE_TABLE")
@@ -2077,10 +2169,12 @@ def analyze_pe(path: str) -> ParsedPE:
         raise ValueError(
             "malformed Guard CF image: DllCharacteristics declares GUARD_CF "
             "without a matching load-config Guard CF contract")
-    if load_config is not None and load_config.has_guard_cf and not header_guard_cf:
-        raise ValueError(
-            "malformed Guard CF image: load-config declares Guard CF while "
-            "DllCharacteristics omits GUARD_CF")
+    # The reverse case (CFG-instrumented load config, no GUARD_CF header bit)
+    # is not malformed: it is what MSVC emits whenever CFG-instrumented CRT
+    # objects are linked without /guard:cf. The Windows loader enables CFG only
+    # from the header bit, so such an image runs with CFG off and its check
+    # pointer left on the CRT's no-op routine. cfg_preservation keys the
+    # packed output's CFG state off the same header bit.
 
     return ParsedPE(
         path=path,
@@ -2106,6 +2200,9 @@ def analyze_pe(path: str) -> ParsedPE:
         delay_import_size=delay_import_size,
         dir64_relocations=dir64_relocations,
         runtime_functions=runtime_functions,
+        pdata_reordered=pdata_reordered,
+        overlay_size=len(overlay),
+        certificate_table_size=certificate_size,
         load_config=load_config,
         section_alignment=section_alignment,
         extended_dll_characteristics=preserved_extended_dll_characteristics,

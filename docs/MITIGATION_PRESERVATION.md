@@ -1,5 +1,17 @@
 # Mitigation Preservation — tracks (2026-11-03)
 
+> **Correction (2026-11-14): CET-IBT is not preserved.** The MSVC linker has
+> no switch that emits `IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT`
+> (0x40): `/CETIBT` is rejected with `LNK4044 unrecognized option` and
+> ignored, so every stub built from this tree declares only CET Shadow Stack
+> (0x1). The slow self-check that claimed otherwise had only ever been
+> skipped. `/CETIBT` has been removed from `stub/CMakeLists.txt`, and the
+> capability gate refuses (fail-closed) any source that declares a bit the
+> stub does not, which now includes every CET-IBT bit. Also note that per
+> `winnt.h`, 0x04 is `CET_SET_CONTEXT_IP_VALIDATION_RELAXED_MODE` and 0x10 is
+> reserved; the "strict"/"relaxed IBT" names used for them below and in
+> `pe_analyze.py` are wrong. §1 is kept as a record of the attempted design.
+
 **Status (2026-11-03):** all three remaining mitigations after XFG
 preservation have now **shipped**. CET-IBT (§1), DVRT (§2), and
 CodeIntegrity (§3) are preserved end-to-end — see each section's

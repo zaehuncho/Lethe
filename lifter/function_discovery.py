@@ -8,6 +8,7 @@ packer pipeline.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -710,7 +711,6 @@ def _build_extents(
         parsed: Any, sections: Sequence[Any], runtime: Sequence[_RuntimeRange],
         exports: Sequence[ExportSymbol], maps: Sequence[MapSymbol], leaf_cap: int,
 ) -> tuple[_Extent, ...]:
-    runtime_by_begin = {item.begin: item for item in runtime}
     exports_by_rva: dict[int, ExportSymbol] = {}
     export_names: set[str] = set()
     for symbol in exports:
@@ -822,6 +822,12 @@ def discover_functions(
         direct_status = "rejected"
         direct_error = str(exc)
 
+    # Index direct transfers by target so each candidate inspects only the
+    # transfers that land strictly inside it; a linear scan per candidate was
+    # quadratic on large inputs.
+    indexed_targets = sorted((t.target_rva, idx) for idx, t in enumerate(direct_transfers))
+    target_keys = [target for target, _ in indexed_targets]
+
     candidates = []
     for extent in extents:
         liftable, rejection, first = _lift_status(extent, sections)
@@ -843,15 +849,20 @@ def discover_functions(
             control_status = "rejected"
             control_reason = "global direct-control analysis rejected: " + direct_error
         elif extent.size:
-            for transfer in direct_transfers:
-                if (extent.rva < transfer.target_rva < extent.rva + extent.size
-                        and not extent.rva <= transfer.source_rva < extent.rva + extent.size):
-                    control_status = "rejected"
-                    control_reason = (
-                        f"direct {transfer.kind} at RVA 0x{transfer.source_rva:X} "
-                        f"enters candidate interior RVA 0x{transfer.target_rva:X}"
-                    )
-                    break
+            end = extent.rva + extent.size
+            lo = bisect.bisect_right(target_keys, extent.rva)
+            hi = bisect.bisect_left(target_keys, end)
+            # Same answer as the original first-match scan: the lowest-index
+            # transfer that enters this candidate from outside it.
+            entering = [idx for _, idx in indexed_targets[lo:hi]
+                        if not extent.rva <= direct_transfers[idx].source_rva < end]
+            if entering:
+                transfer = direct_transfers[min(entering)]
+                control_status = "rejected"
+                control_reason = (
+                    f"direct {transfer.kind} at RVA 0x{transfer.source_rva:X} "
+                    f"enters candidate interior RVA 0x{transfer.target_rva:X}"
+                )
         candidates.append(FunctionCandidate(
             name=extent.name,
             source=extent.source,

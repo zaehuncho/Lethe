@@ -152,9 +152,13 @@ class _Lifter:
         self._lblctr = 0
         self.live_flags_by_ip: dict[int, set[str]] = {}
 
-    def _get_live_flags(self, ip: int) -> set[str] | None:
+    def _get_live_flags(self, ip: int) -> set[str]:
+        # With flag optimization off, every flag is live. Returning None here
+        # made some paths (NEG, shifts, rotates) treat it as "no flags live"
+        # and silently drop their flag writes, while the add/sub emitters read
+        # None as "all live". One representation keeps every path consistent.
         if not self.optimize_flags:
-            return None
+            return ALL_FLAGS
         return self.live_flags_by_ip.get(ip, ALL_FLAGS)
 
     def _new_label(self) -> str:
@@ -659,6 +663,10 @@ class _Lifter:
         cnt = instr.immediate(1) & cnt_mask
         if cnt == 0:
             if dst is not None and width == 32:
+                # A zero-count 32-bit shift still zero-extends the destination.
+                # The write-back stores SR, which holds nothing for this path
+                # yet, so load the source value (masked to 32 bits) into SR first.
+                self.rd_local(SA); self._mask_sr(width); self.wr_local(SR)
                 self._write_rmw_destination(dst, width)
             return
         self.rd_local(SA); self.push_imm(cnt); self.a(vmop)
@@ -1399,6 +1407,13 @@ class _Lifter:
             bit_idx = instr.immediate(1) & bit_mask
             is_imm = True
         elif k1 == OpKind.REGISTER:
+            if dst is None:
+                # A register bit offset on a memory operand addresses a bit
+                # string that can extend past the operand; masking it to the
+                # operand width (as done for register targets) mis-lifts it.
+                # Reject the whole function instead, per the lifter's contract.
+                raise LiftUnsupported(
+                    "register bit offset on a memory operand is not supported")
             src_reg = instr.op_register(1)
             self.rd_reg(src_reg); self.push_imm(bit_mask); self.a("and"); self.wr_local(T0)
             is_imm = False

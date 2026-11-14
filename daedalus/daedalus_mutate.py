@@ -253,6 +253,10 @@ def mutate_source(text: str, seed=None, level: int = 0) -> str:
     if level <= 0:
         # Byte-identical default: exactly the legacy fixed expansion.
         return daedalus_mba.rewrite_source(text)
+    if seed is None:
+        # Without this, every pass would derive from the constant repr(None),
+        # i.e. a public expansion that looks seeded but is not.
+        raise ValueError("mutate_source needs an explicit seed when level > 0")
 
     # Pass 1: instruction substitution (domain: noise, label 'subst').
     if level >= 2:
@@ -288,10 +292,12 @@ def main():  # pragma: no cover - thin CLI
     ap.add_argument("--seed", default=None)
     ap.add_argument("--level", type=int, default=0)
     args = ap.parse_args()
-    text = open(args.input, encoding="utf-8").read()
+    with open(args.input, encoding="utf-8") as fh:
+        text = fh.read()
     out = mutate_source(text, seed=args.seed, level=args.level)
     if args.output:
-        open(args.output, "w", encoding="utf-8").write(out)
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(out)
     else:
         import sys
         sys.stdout.write(out)

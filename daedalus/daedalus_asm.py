@@ -137,6 +137,29 @@ def _parse_int(s):
     return int(s)
 
 
+def _resolve_value(tok, constants, ln):
+    """A named constant or an integer literal, with a line-numbered error."""
+    if tok in constants:
+        return constants[tok]
+    try:
+        return _parse_int(tok)
+    except ValueError:
+        raise SyntaxError(
+            f"line {ln}: unknown constant or invalid integer {tok!r}") from None
+
+
+def _fit_imm(val, nbytes, ln, what):
+    """Reject a value the encoder would otherwise truncate silently.
+
+    Accepts anything representable in ``nbytes`` bytes as either signed or
+    unsigned, so -1 and 0xFF both fit in one byte; anything else is an error."""
+    bits = 8 * nbytes
+    if not -(1 << (bits - 1)) <= val <= (1 << bits) - 1:
+        raise SyntaxError(
+            f"line {ln}: {what} value {val} does not fit in {bits} bits")
+    return val
+
+
 def assemble(source, opcodes=None):
     """
     Two-pass assembly of Daedalus .vasm source.
@@ -191,7 +214,8 @@ def assemble(source, opcodes=None):
                 for tok in line[3:].split(','):
                     tok = tok.strip()
                     if tok:
-                        data_bytes.append(_parse_int(tok) & 0xFF)
+                        data_bytes.append(
+                            _fit_imm(_resolve_value(tok, {}, ln), 1, ln, 'db') & 0xFF)
             else:
                 raise SyntaxError(f"line {ln}: unexpected in .data: {line}")
             continue
@@ -251,7 +275,7 @@ def assemble(source, opcodes=None):
         elif kind == 'imm':
             if operand_str is None:
                 raise SyntaxError(f"line {ln}: {mnemonic} requires an operand")
-            val = constants[operand_str] if operand_str in constants else _parse_int(operand_str)
+            val = _fit_imm(_resolve_value(operand_str, constants, ln), width, ln, mnemonic)
             if width == 1:
                 code.append(val & 0xFF)
             elif width == 2:

@@ -147,7 +147,6 @@ def test_vm_fault_state_default_is_not_shared_between_instances():
     b = ef.VmFaultState()
     assert a == b
     assert a is not b
-    assert a.cleanup_stack is not b.cleanup_stack or True  # tuples may be interned; equality is what matters
     a2 = ef.VmFaultState(pending_fault_code=5)
     assert a2.pending_fault_code == 5
     assert b.pending_fault_code == 0  # mutation of one does not leak to another

@@ -178,7 +178,8 @@ def test_pack_uses_one_source_snapshot_and_removes_it(monkeypatch, tmp_path):
     def fake_analyze(path):
         analyzed.append(path)
         assert path != str(source)
-        assert open(path, "rb").read() == b"source A"
+        with open(path, "rb") as fh:
+            assert fh.read() == b"source A"
         return SimpleNamespace(is_dll=False)
 
     monkeypatch.setattr(pe_analyze, "analyze_pe", fake_analyze)
@@ -186,7 +187,8 @@ def test_pack_uses_one_source_snapshot_and_removes_it(monkeypatch, tmp_path):
 
     def capture_assemble(parsed, artifacts, output_path, **kwargs):
         assembled.append(kwargs["input_path"])
-        assert open(kwargs["input_path"], "rb").read() == b"source A"
+        with open(kwargs["input_path"], "rb") as fh:
+            assert fh.read() == b"source A"
         return original_assemble(parsed, artifacts, output_path, **kwargs)
 
     monkeypatch.setattr(assemble, "build_output_pe", capture_assemble)
@@ -210,7 +212,8 @@ def test_source_replacement_during_pack_refuses_publication(monkeypatch, tmp_pat
     assembled_inputs: list[str] = []
 
     def mutate_after_snapshot(path):
-        assert open(path, "rb").read() == b"source A"
+        with open(path, "rb") as fh:
+            assert fh.read() == b"source A"
         source.write_bytes(b"source B")
         return SimpleNamespace(is_dll=False)
 
@@ -219,7 +222,8 @@ def test_source_replacement_during_pack_refuses_publication(monkeypatch, tmp_pat
 
     def capture_assemble(parsed, artifacts, output_path, **kwargs):
         assembled_inputs.append(kwargs["input_path"])
-        assert open(kwargs["input_path"], "rb").read() == b"source A"
+        with open(kwargs["input_path"], "rb") as fh:
+            assert fh.read() == b"source A"
         return original_assemble(parsed, artifacts, output_path, **kwargs)
 
     monkeypatch.setattr(assemble, "build_output_pe", capture_assemble)

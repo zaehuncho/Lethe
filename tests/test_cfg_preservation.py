@@ -138,6 +138,28 @@ def test_present_non_guard_load_config_is_not_silently_dropped() -> None:
     assert cfg_preservation.require_cfg_preservation_supported(parsed) == plan
 
 
+def test_cfg_instrumented_load_config_without_header_bit_stays_cfg_off() -> None:
+    # MSVC emits this whenever CFG-instrumented CRT objects are linked without
+    # /guard:cf: GuardFlags has CF_INSTRUMENTED and the check pointer is set,
+    # but there is no GFID table and DllCharacteristics lacks GUARD_CF. The
+    # loader runs it with CFG off, and the packed output must not turn CFG on.
+    load_config = replace(
+        _load_config(interior=False),
+        guard_flags=0x100,
+        guard_cf_dispatch_function_pointer_rva=0,
+        guard_cf_function_table_rva=0,
+        guard_cf_targets=(),
+    )
+    assert load_config.has_guard_cf is True
+    parsed = SimpleNamespace(dll_characteristics=0x8160, load_config=load_config)
+
+    plan = cfg_preservation.build_cfg_preservation_plan(parsed)
+
+    assert plan.source_guard_cf_enabled is False
+    assert plan.preservation_supported is True
+    assert plan.live_load_config_emitted is True
+
+
 def test_global_xfg_generated_thunk_fails_closed_without_synthesized_hash() -> None:
     load_config = replace(
         _load_config(interior=False),

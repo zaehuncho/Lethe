@@ -248,7 +248,12 @@ def build_cfg_preservation_plan(parsed: Any, manifest: Any = None
     header_guard = bool(
         int(getattr(parsed, "dll_characteristics", 0))
         & IMAGE_DLLCHARACTERISTICS_GUARD_CF)
-    source_guard = bool(header_guard or load_config and load_config.has_guard_cf)
+    # CFG is in force only when the header declares GUARD_CF; that is the bit
+    # the Windows loader reads. A load config that merely carries CFG
+    # instrumentation (MSVC CRT objects linked without /guard:cf) runs with CFG
+    # off, so the packed output must not turn it on: its indirect-call targets
+    # were never recorded in a GFID table and would fail fast.
+    source_guard = header_guard
     if header_guard and load_config is None:
         raise ValueError(
             "DllCharacteristics declares GUARD_CF without a load-config inventory")

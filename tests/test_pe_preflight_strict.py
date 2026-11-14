@@ -98,13 +98,13 @@ def test_relocation_target_in_virtual_hole_is_rejected() -> None:
             _reloc_block(0x2000, 10 << 12), 0x5000, sections)
 
 
-def test_exception_table_requires_complete_sorted_runtime_functions() -> None:
+def test_exception_table_requires_complete_non_overlapping_runtime_functions() -> None:
     valid = struct.pack("<III", 0x1000, 0x1100, 0x2000)
     assert pe_analyze._validate_pdata(valid, 0x2800, 0x3000) == 1
 
     with pytest.raises(ValueError, match="multiple"):
         pe_analyze._validate_pdata(valid + b"\0", 0x2800, 0x3000)
-    with pytest.raises(ValueError, match="unsorted or overlap"):
+    with pytest.raises(ValueError, match="entries overlap"):
         pe_analyze._validate_pdata(valid + valid, 0x2800, 0x3000)
     with pytest.raises(ValueError, match="malformed RUNTIME_FUNCTION"):
         pe_analyze._validate_pdata(
@@ -114,14 +114,17 @@ def test_exception_table_requires_complete_sorted_runtime_functions() -> None:
         )
 
 
-def test_aslr_contract_rejects_missing_or_contradictory_relocations() -> None:
-    with pytest.raises(ValueError, match="DYNAMIC_BASE"):
-        pe_analyze._validate_aslr_contract(0, 0x40, b"")
-    with pytest.raises(ValueError, match="RELOCS_STRIPPED"):
+def test_aslr_contract_rejects_contradictory_relocations() -> None:
+    with pytest.raises(ValueError, match="RELOCS_STRIPPED is set"):
         pe_analyze._validate_aslr_contract(1, 0, b"relocs")
+    with pytest.raises(ValueError, match="cannot be relocated"):
+        pe_analyze._validate_aslr_contract(1, 0x40, b"")
 
     pe_analyze._validate_aslr_contract(0, 0x40, b"relocs")
     pe_analyze._validate_aslr_contract(1, 0, b"")
+    # A relocation-free DYNAMIC_BASE image (no fixups, e.g. a forwarder-only
+    # DLL) is valid: the loader relocates it without touching any bytes.
+    pe_analyze._validate_aslr_contract(0, 0x40, b"")
 
 
 def test_user_mode_contract_rejects_non_gui_cui_and_driver_images() -> None:

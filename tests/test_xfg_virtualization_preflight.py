@@ -319,7 +319,6 @@ def test_real_xfg_virtualization_accepts_lifted_hashes(
     fresh_plain_stub,
     tmp_path: Path,
 ) -> None:
-    from lifter import win64_thunk  # noqa: PLC0415
 
     stub_path, stub_bytes, table, handler_hash = fresh_plain_stub
     parsed = pe_analyze.analyze_pe(str(real_msvc_xfg_image))

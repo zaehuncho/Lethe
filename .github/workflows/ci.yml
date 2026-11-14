@@ -1,9 +1,17 @@
 name: ci
 
 on:
+  # Pushes to main are verified here; branch pushes are covered by the
+  # pull_request trigger, so every PR update no longer runs the suite twice.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+# A newer push to the same ref cancels the run it supersedes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

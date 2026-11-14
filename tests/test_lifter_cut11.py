@@ -11,8 +11,6 @@ Covers:
 """
 from __future__ import annotations
 
-import random
-import struct
 
 import pytest
 
@@ -316,6 +314,21 @@ def test_bittest_memory_immediate(mnemonic: str, size: str, bit_idx: int) -> Non
     )
 
 
+@pytest.mark.parametrize("mnemonic", ("bt", "bts", "btr", "btc"))
+@pytest.mark.parametrize("size,index_reg", (
+    ("word", "cx"),
+    ("dword", "ecx"),
+    ("qword", "rcx"),
+))
+def test_bittest_memory_register_offset_fails_closed(
+        mnemonic: str, size: str, index_reg: str) -> None:
+    # A register bit offset on a memory operand addresses a bit string that can
+    # extend past the operand; it must be rejected, never masked and mis-lifted.
+    code = _asm(f"{mnemonic} {size} ptr [rbx+24], {index_reg}")
+    with pytest.raises(L.LiftUnsupported, match="memory operand"):
+        L.lift_function(code, base=oracle.BASE)
+
+
 # =====================================================================
 # 7. Backward Liveness Dead-Flag Elimination
 # =====================================================================
@@ -364,3 +377,43 @@ skip:
 
     init_ne = _init(rax=10, rbx=20)
     oracle.check(raw_x64, init=init_ne, flags=())
+
+
+# =====================================================================
+# 8. Regression: unoptimized flags and zero-count 32-bit shifts
+# =====================================================================
+
+_ALL_FLAG_NAMES = ("CF", "PF", "ZF", "SF", "OF")
+
+
+@pytest.mark.parametrize("insn,rax,flags", [
+    # The prefix leaves ZF=1, PF=1, CF/SF/OF clear. Each input is chosen so the
+    # instruction's live result differs from that state: a dropped flag write
+    # then shows up as a mismatch instead of passing by coincidence.
+    ("neg eax", 0x80000000, _ALL_FLAG_NAMES),   # result nonzero: ZF, CF, SF change
+    ("neg rax", 0x8000000000000001, _ALL_FLAG_NAMES),
+    ("shl eax, 3", 0x1, _ALL_FLAG_NAMES),       # result 8: ZF clears
+    ("shr rax, 5", 0x8000000000000001, _ALL_FLAG_NAMES),
+    ("sar eax, 7", 0x100, _ALL_FLAG_NAMES),     # result 2: ZF clears
+    # Rotates write only CF/OF, and OF is architecturally undefined for counts
+    # other than 1, so the rotate cases assert CF (the flag at issue here).
+    ("rol eax, 9", 0x00800000, ("CF",)),        # CF becomes 1
+    ("ror rax, 13", 0x1000, ("CF",)),           # CF becomes bit 63 = 1
+])
+def test_unoptimized_lift_keeps_flag_writes(insn: str, rax: int, flags) -> None:
+    # With flag optimization off every flag is live. NEG and the shift/rotate
+    # paths used to drop their flag writes entirely in that mode.
+    code = _asm(f"cmp r14, r14; {insn}")
+    oracle.check(
+        code,
+        init=_init(rax=rax, r14=1),
+        flags=flags,
+        optimize_flags=False,
+    )
+
+
+def test_zero_count_32bit_shift_zero_extends_destination() -> None:
+    # A 32-bit shift by zero still zero-extends the destination. The lifter
+    # used to write back a stale result register on this path.
+    code = _asm("shl eax, 0")
+    oracle.check(code, init=_init(rax=0xDEADBEEF12345678), flags=_FLAGS)

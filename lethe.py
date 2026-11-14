@@ -320,6 +320,14 @@ def build_parser() -> argparse.ArgumentParser:
               "acceptance-tested)"),
     )
     parser.add_argument(
+        "--keep-overlay",
+        action="store_true",
+        help=("append the input's overlay (data after its last section, such as "
+              "an appended archive or launcher script) unchanged to the output; "
+              "without this, an input with an overlay is refused. Overlay bytes "
+              "are not encrypted"),
+    )
+    parser.add_argument(
         "--level",
         type=_level_type,
         default=9,
@@ -607,6 +615,7 @@ def main(argv: "list[str] | None" = None) -> int:
         memory_guard=args.memory_guard,
         process_hardening=args.process_hardening,
         tamper_monitor=args.tamper_monitor,
+        keep_overlay=args.keep_overlay,
         compression_level=args.level,
         output_path=output_path,
         is_dll=(True if args.dll else None),  # None => auto-detect from the header

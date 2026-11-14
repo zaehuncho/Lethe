@@ -22,6 +22,7 @@ import json
 import os
 import struct
 import sys
+import time
 from typing import List, Optional, Tuple
 
 # --- import bootstrap ------------------------------------------------------
@@ -423,10 +424,19 @@ def _presets_path() -> str:
 
 
 def _load_user_presets() -> dict:
+    path = _presets_path()
     try:
-        with open(_presets_path(), "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        # The file exists but cannot be read as presets. Move it aside so the
+        # next save does not silently replace the user's data.
+        try:
+            os.replace(path, f"{path}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}")
+        except OSError:
+            pass
         return {}
     out: dict = {}
     if isinstance(data, dict):

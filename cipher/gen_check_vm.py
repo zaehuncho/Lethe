@@ -37,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 sys.path.insert(0, str(PKG / "daedalus"))
 import daedalus_asm      # noqa: E402
-from daedalus_ref import RefVM, _LOCAL_BASE  # noqa: E402
+from daedalus_ref import RefVM  # noqa: E402
 
 BASIS = 0xCBF29CE484222325
 PRIME = 0x100000001B3

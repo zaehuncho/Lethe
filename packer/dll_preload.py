@@ -78,8 +78,12 @@ def build_dll_preload_image(
         if not funcs:
             raise DllPreloadError(f"source import {name!r} has no functions")
 
+        # GNU ld places PE32+ IATs on 4-byte boundaries. The Windows loader
+        # fills this preload table (always 8-aligned below), and the stub then
+        # copies each address into the source slot, an unaligned store that
+        # x64 performs natively. Only sub-4-byte placement is rejected.
         iat_rva = int(getattr(funcs[0], "iat_rva"))
-        if iat_rva <= 0 or iat_rva % 8:
+        if iat_rva <= 0 or iat_rva % 4:
             raise DllPreloadError(f"source import {name!r} has an unaligned IAT")
         for func_index, func in enumerate(funcs):
             actual_rva = int(getattr(func, "iat_rva"))
