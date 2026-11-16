@@ -186,33 +186,35 @@ Five blocker rows. Each row has a specific closure recipe below.
 **State:** `stub/prebuilt/lethe_stub_x64.manifest.json` records
 `legacy-unverified`.
 
-**Closure recipe:**
+**Closure recipe** (matches the actual `tools/promote_stub.py` CLI; the
+earlier `--source-sha/--dll-path/--output` form never existed):
 
 ```powershell
-# 1. Fresh clean source checkout
-git worktree add ../lethe-stub-promote hardening/native
+# 1. Fresh clean checkout of the exact release commit
+git worktree add ..\lethe-stub-promote <release-commit>
+cd ..\lethe-stub-promote
+uv sync --frozen --group dev                     # uv 0.11.29, creates .venv
+$commit = (git rev-parse HEAD).Trim()
+$seed   = '<64 hex digits>'                      # virtualization needs a 32-byte seed
 
-# 2. Clean build from scratch
-cd ../lethe-stub-promote/stub
-./build_stub.ps1 -Clean -Config Release
+# 2. Read-only preflight (clean tree, locked Python, uv/CMake/CTest versions)
+.\.venv\Scripts\python.exe tools\promote_stub.py --source-commit $commit --shuffle-seed $seed --dry-run
 
-# 3. Hash the fresh output
-Get-FileHash .\build\Release\lethe_stub_x64.dll -Algorithm SHA256
+# 3. Full staging: fresh /W4 /WX /Brepro build, CTest, EXE/DLL round trip,
+#    production corpus, all-scope production gate; writes only the stage dir
+.\.venv\Scripts\python.exe tools\promote_stub.py --source-commit $commit --shuffle-seed $seed --stage-dir .test-release-candidate
 
-# 4. Run promote_stub.py
-cd ..
-python tools/promote_stub.py `
-    --source-sha $(git rev-parse HEAD) `
-    --dll-path stub/build/Release/lethe_stub_x64.dll `
-    --output stub/prebuilt/lethe_stub_x64.manifest.json
-
-# 5. Verify the manifest no longer says legacy-unverified
-cat stub/prebuilt/lethe_stub_x64.manifest.json | ConvertFrom-Json | Format-List
-
-# 6. Replace tracked prebuilt + manifest; commit
-cp stub/build/Release/lethe_stub_x64.dll stub/prebuilt/
-git add stub/prebuilt/
+# 4. Review .test-release-candidate\lethe_stub_x64.dll + .manifest.json +
+#    evidence\, then publish both into stub\prebuilt\ in a reviewed commit.
 ```
+
+Step 3 writes the candidate manifest only when the all-scope gate is green.
+That gate includes this very row, which stays `blocked` until a promoted
+candidate is published (perf/release lane finding, 2026-11-16). Promotion
+therefore needs an owner decision: either the gate check inside the
+promotion run tolerates exactly `provenance.fresh_native_stub`, or the gate
+derives this row from the tracked manifest, the way it handles the clean-VM
+matrix.
 
 PR template for the promotion:
 

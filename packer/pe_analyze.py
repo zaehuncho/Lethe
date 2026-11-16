@@ -491,13 +491,14 @@ def _slice_at_rva(sections: List[ParsedSection], rva: int, size: int,
 
     cursor = rva
     out = bytearray()
-    ordered = sorted(sections, key=lambda sec: sec.rva)
     while cursor < end:
-        owner = next(
-            (sec for sec in ordered
-             if sec.rva <= cursor < sec.rva + len(sec.raw)),
-            None,
-        )
+        # Lowest-RVA file-backed section containing the cursor (the result the
+        # former sort-then-first-match produced), without sorting per call.
+        owner = None
+        for sec in sections:
+            if (sec.rva <= cursor < sec.rva + len(sec.raw)
+                    and (owner is None or sec.rva < owner.rva)):
+                owner = sec
         if owner is None:
             raise ValueError(
                 f"malformed {what}: RVA 0x{cursor:X} is not file-backed")

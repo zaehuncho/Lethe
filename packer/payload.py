@@ -79,6 +79,7 @@ from __future__ import annotations
 import os
 import struct
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import List, Tuple
 
@@ -273,10 +274,36 @@ def _compress_encrypt(key: bytes, plaintext: bytes, level: int,
     section RVA as a 4-byte LE uint32) -- must match what the stub passes to
     ``crypto_aes256gcm_decrypt``.
     """
-    compressed = zlib.compress(plaintext, level)
+    return _encrypt_compressed(key, zlib.compress(plaintext, level), aad)
+
+
+def _encrypt_compressed(key: bytes, compressed: bytes,
+                        aad: bytes | None = None) -> Tuple[bytes, bytes, bytes]:
+    """AES-256-GCM encrypt an already zlib-compressed unit (see
+    :func:`_compress_encrypt`); returns ``(ciphertext, nonce, tag)``."""
     nonce = os.urandom(GCM_NONCE_LEN)
     ct_and_tag = AESGCM(key).encrypt(nonce, compressed, aad)
     return ct_and_tag[:-GCM_TAG_LEN], nonce, ct_and_tag[-GCM_TAG_LEN:]
+
+
+# Below this total size threads cost more than they save.
+_PARALLEL_COMPRESS_MIN_BYTES = 4 << 20
+
+
+def _compress_units(units: List[bytes], level: int) -> List[bytes]:
+    """zlib-compress every unit at ``level``, in input order.
+
+    zlib.compress releases the GIL while deflating, so large sections compress
+    concurrently on worker threads. Each unit is still an independent
+    ``zlib.compress(unit, level)`` call, so the output bytes are identical to
+    the sequential loop; nonces and keys are drawn afterwards, in section order.
+    """
+    workers = min(len(units), os.cpu_count() or 1, 8)
+    if workers < 2 or sum(len(unit) for unit in units) < _PARALLEL_COMPRESS_MIN_BYTES:
+        return [zlib.compress(unit, level) for unit in units]
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="lethe-compress") as pool:
+        return list(pool.map(lambda unit: zlib.compress(unit, level), units))
 
 
 def decrypt_unit(key: bytes, ciphertext: bytes, nonce: bytes, tag: bytes,
@@ -430,13 +457,13 @@ def build_payload(
 
     # --- protected sections (each under its own HKDF-derived subkey) ---
     stored_sections: List[StoredSection] = []
-    for sec in parsed.sections:
-        if not _is_protected(sec):
-            continue
+    protected = [sec for sec in parsed.sections if _is_protected(sec)]
+    compressed_units = _compress_units([sec.raw for sec in protected], level)
+    for sec, compressed in zip(protected, compressed_units):
         sec_aad = struct.pack("<I", sec.rva)
         section_key = _derive_section_key(checked_master_key, salt, sec.rva)
-        ciphertext, nonce, tag = _compress_encrypt(
-            section_key, sec.raw, level, aad=sec_aad)
+        ciphertext, nonce, tag = _encrypt_compressed(
+            section_key, compressed, aad=sec_aad)
         desc = SectionDesc(
             rva=sec.rva,
             virtual_size=sec.virtual_size,

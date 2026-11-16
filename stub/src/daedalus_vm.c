@@ -149,6 +149,88 @@ static int dvm_paged_read(DaedalusVM *vm, uint32_t offset,
     orion_secure_wipe(master_key, sizeof(master_key));
     return status == DVM_PAGE_OK ? 0 : 1;
 }
+
+/* Authenticate + decrypt one page into the (single-entry) cache. The master
+ * key is reconstructed from key_scatter only for this miss and wiped after. */
+static int dvm_paged_open(DaedalusVM *vm, uint32_t page_index)
+{
+    uint8_t master_key[DVM_PAGE_MASTER_KEY_SIZE];
+    const uint8_t *page = NULL;
+    uint32_t size = 0;
+    DvmPageStatus status;
+
+    if (key_scatter_get(master_key) != 0) {
+        orion_secure_wipe(master_key, sizeof(master_key));
+        return 1;
+    }
+    status = dvm_page_cache_open(&vm->page_cache, master_key, page_index,
+                                 &page, &size);
+    orion_secure_wipe(master_key, sizeof(master_key));
+    return status == DVM_PAGE_OK ? 0 : 1;
+}
+
+/* Total encoded length (opcode + inline operands) of a canonical opcode, used
+ * only to decide whether an instruction near the end of a page really crosses
+ * into the next page. Opcodes outside the frozen 0x00..0x37 base ISA return the
+ * full fetch window, i.e. exactly the pre-existing behaviour, so ISA additions
+ * stay correct without touching this table. tests/test_daedalus_fetch_length.py
+ * pins every entry against daedalus_asm.OPCODES. */
+#define DVM_FETCH_WINDOW 9u
+static __forceinline uint32_t dvm_fetch_length(uint8_t op)
+{
+    switch (op) {
+    case DVM_PUSH_IMM8: case DVM_PUSH_ARG: case DVM_PICK:
+        return 2u;
+    case DVM_LOCAL_ADDR: case DVM_DATA_ADDR: case DVM_PUSH_IMM16:
+        return 3u;
+    case DVM_PUSH_IMM32: case DVM_JMP: case DVM_JZ: case DVM_JNZ: case DVM_CALL:
+        return 5u;
+    case DVM_PUSH_IMM64:
+        return 9u;
+    default:
+        return op <= DVM_PICK ? 1u : DVM_FETCH_WINDOW;
+    }
+}
+
+/* Plaintext of the instruction at plaintext `offset` (`size` = fetch window,
+ * clipped at the program end). An instruction inside one page is read in place
+ * from the authenticated cache page -- no second plaintext copy and no per-
+ * instruction wipe. Only an instruction whose bytes really span two pages is
+ * assembled in vm->fetch_window (wiped after dispatch). Returns NULL on any
+ * range or authentication failure. */
+static const uint8_t *dvm_paged_fetch(DaedalusVM *vm, uint32_t offset,
+                                      uint32_t size)
+{
+    DvmPageCache *cache = &vm->page_cache;
+    uint32_t page_size = cache->view.page_size;     /* validated power of two */
+    uint32_t within = offset & (page_size - 1u);
+    uint32_t start = offset - within;
+
+    if (size == 0 || (uint64_t)offset + size > cache->view.plaintext_size)
+        return NULL;
+    /* cached_index < 4096 and page_size <= 4096, so the product cannot wrap;
+     * the division only runs on a miss. */
+    if ((cache->cached_index == DVM_PAGE_NO_CACHE ||
+         cache->cached_index * page_size != start) &&
+        dvm_paged_open(vm, start / page_size) != 0)
+        return NULL;
+    if (within >= cache->cached_size)
+        return NULL;
+    if (within + size > page_size) {
+        uint8_t op = cache->page[within];
+#ifdef DVM_SHUFFLED
+        op = DVM_OPCODE_UNMAP[op];
+#endif
+        if (dvm_fetch_length(op) < size)
+            size = dvm_fetch_length(op);
+    }
+    if ((uint64_t)within + size <= cache->cached_size)
+        return cache->page + within;
+    orion_secure_wipe(vm->fetch_window, sizeof(vm->fetch_window));
+    if (dvm_paged_read(vm, offset, vm->fetch_window, size) != 0)
+        return NULL;
+    return vm->fetch_window;
+}
 #endif
 
 /* Per-build handler-body variants. All arithmetic is uint64_t, so wraparound
@@ -331,11 +413,9 @@ static int dvm_run(DaedalusVM *vm)
             uint32_t remaining = vm->code_size - vm->pc;
             uint32_t fetch_size = remaining < sizeof(vm->fetch_window) ?
                                   remaining : (uint32_t)sizeof(vm->fetch_window);
-            orion_secure_wipe(vm->fetch_window, sizeof(vm->fetch_window));
-            if (dvm_paged_read(vm, 2u + vm->pc,
-                               vm->fetch_window, fetch_size) != 0)
+            ip = dvm_paged_fetch(vm, 2u + vm->pc, fetch_size);
+            if (ip == NULL)
                 return -1;
-            ip = vm->fetch_window;
         }
 #endif
 #ifdef DVM_ROLLING
@@ -1056,7 +1136,8 @@ fault_dispatch_done:
             return -1;                       /* unknown / trap opcode */
         }
 #ifdef DVM_PAGED_RUNTIME
-        if (vm->paged)
+        /* Only a cross-page instruction is copied out of the cache page. */
+        if (vm->paged && ip == vm->fetch_window)
             orion_secure_wipe(vm->fetch_window, sizeof(vm->fetch_window));
 #endif
     }
@@ -1066,10 +1147,11 @@ fault_dispatch_done:
 
 static void dvm_state_wipe(DaedalusVM *vm)
 {
-    volatile uint8_t *z = (volatile uint8_t *)vm;
-    uint32_t n;
-    for (n = 0; n < (uint32_t)sizeof(*vm); n++)
-        z[n] = 0;
+    /* SecureZeroMemory (inline rep stosb on x64, the same primitive as
+     * orion_secure_wipe, but with no link dependency on crypto.c): the same
+     * non-elidable wipe of the whole VM state, including the cached plaintext
+     * page, as the former volatile byte loop, at a fraction of its cost. */
+    SecureZeroMemory(vm, sizeof(*vm));
 }
 
 static int dvm_prepare(DaedalusVM *vm,

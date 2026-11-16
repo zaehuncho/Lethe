@@ -12,6 +12,13 @@
  * Freestanding / no-CRT: byte loops, small fixed stack buffers, xzero/xcopy and
  * the SecureZeroMemory macro only. All key material is volatile-wiped after use.
  *
+ * AES-256-GCM has two interchangeable engines, chosen once from CPUID: the
+ * CPU's AES-NI + PCLMULQDQ instructions (compiler intrinsics: constant-time and
+ * still no OS crypto API to hook), and a portable T-table AES + 4-bit-table
+ * GHASH fallback for CPUs without them. Both authenticate the complete AAD and
+ * ciphertext before writing any plaintext; tests/test_stub_crypto_native.py pins
+ * both against the Python reference implementation.
+ *
  * SECURITY INVARIANT -- NO ATTACKER-CONTROLLED INPUTS.
  * Every input to these routines is build-time / internal: keys are per-build
  * (crypto_derive_key binds them to this stub's own .text + PackInfo), and the
@@ -29,6 +36,7 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <intrin.h>   /* __cpuid, AES-NI, PCLMULQDQ, SSSE3 intrinsics */
 #include <stdint.h>
 #include <stddef.h>
 
@@ -74,6 +82,49 @@ static uint32_t ror32(uint32_t x, int n)
     return (x >> n) | (x << (32 - n));
 }
 
+/* ---- CPU feature selection ----------------------------------------------
+ * Hardware engines are compiler intrinsics for CPU instructions (no OS crypto
+ * API, nothing to hook). LETHE_CRYPTO_FORCE_PORTABLE (native KAT builds only)
+ * pins the portable code so both engines stay covered by the same vectors. */
+#define CRYPTO_HW_AES 1u   /* AES-NI + PCLMULQDQ + SSSE3 */
+#define CRYPTO_HW_SHA 2u   /* SHA-NI + SSSE3 + SSE4.1   */
+
+static uint32_t crypto_cpu_features(void)
+{
+#ifdef LETHE_CRYPTO_FORCE_PORTABLE
+    return 0;
+#else
+    /* Bit 31 marks "probed". A racing first probe from two threads stores the
+     * same value, so no synchronization is needed. */
+    static volatile LONG probed = 0;
+    LONG state = probed;
+    if (state == 0) {
+        int regs[4];
+        int max_leaf;
+        uint32_t features = 0;
+        __cpuid(regs, 0);
+        max_leaf = regs[0];
+        if (max_leaf >= 1) {
+            const int aes = (1 << 1) | (1 << 9) | (1 << 25);  /* PCLMUL SSSE3 AES */
+            const int sse = (1 << 9) | (1 << 19);              /* SSSE3 SSE4.1    */
+            int ecx;
+            __cpuid(regs, 1);
+            ecx = regs[2];
+            if ((ecx & aes) == aes)
+                features |= CRYPTO_HW_AES;
+            if (max_leaf >= 7 && (ecx & sse) == sse) {
+                __cpuidex(regs, 7, 0);
+                if (regs[1] & (1 << 29))                       /* EBX.SHA         */
+                    features |= CRYPTO_HW_SHA;
+            }
+        }
+        state = (LONG)(features | 0x80000000u);
+        probed = state;
+    }
+    return (uint32_t)state & (CRYPTO_HW_AES | CRYPTO_HW_SHA);
+#endif
+}
+
 static void sha256_compress(uint32_t st[8], const uint8_t b[64])
 {
     uint32_t w[64];
@@ -100,7 +151,84 @@ static void sha256_compress(uint32_t st[8], const uint8_t b[64])
     }
     st[0] += a; st[1] += b0; st[2] += c; st[3] += d;
     st[4] += e; st[5] += f; st[6] += g; st[7] += h;
-    xzero(w, sizeof(w));
+    SecureZeroMemory(w, sizeof(w));   /* rep stosb; not elided */
+}
+
+/* SHA-NI compression of `blocks` consecutive 64-byte blocks (Intel SHA
+ * extensions: the state is kept as ABEF/CDGH lanes, four rounds per
+ * QROUND, message schedule via SHA256MSG1/MSG2). */
+#define SHANI_QROUND(msg, kidx)                                               \
+    do {                                                                      \
+        __m128i w_ = _mm_add_epi32((msg),                                     \
+            _mm_loadu_si128((const __m128i *)&SHA256_K[(kidx)]));             \
+        st1 = _mm_sha256rnds2_epu32(st1, st0, w_);                            \
+        st0 = _mm_sha256rnds2_epu32(st0, st1, _mm_shuffle_epi32(w_, 0x0E));   \
+    } while (0)
+#define SHANI_SCHED(next, cur, prev)                                          \
+    (next) = _mm_sha256msg2_epu32(                                            \
+        _mm_add_epi32((next), _mm_alignr_epi8((cur), (prev), 4)), (cur))
+#define SHANI_MSG1(a, b) (a) = _mm_sha256msg1_epu32((a), (b))
+
+static void sha256_blocks_shani(uint32_t st[8], const uint8_t *p, size_t blocks)
+{
+    const __m128i bswap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i tmp = _mm_loadu_si128((const __m128i *)&st[0]);
+    __m128i st1 = _mm_loadu_si128((const __m128i *)&st[4]);
+    __m128i st0, save0, save1, m0, m1, m2, m3;
+
+    tmp = _mm_shuffle_epi32(tmp, 0xB1);              /* CDAB */
+    st1 = _mm_shuffle_epi32(st1, 0x1B);              /* EFGH */
+    st0 = _mm_alignr_epi8(tmp, st1, 8);              /* ABEF */
+    st1 = _mm_blend_epi16(st1, tmp, 0xF0);           /* CDGH */
+
+    while (blocks--) {
+        save0 = st0;
+        save1 = st1;
+        m0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 0)), bswap);
+        m1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16)), bswap);
+        m2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 32)), bswap);
+        m3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 48)), bswap);
+
+        SHANI_QROUND(m0, 0);
+        SHANI_QROUND(m1, 4);  SHANI_MSG1(m0, m1);
+        SHANI_QROUND(m2, 8);  SHANI_MSG1(m1, m2);
+        SHANI_QROUND(m3, 12); SHANI_SCHED(m0, m3, m2); SHANI_MSG1(m2, m3);
+        SHANI_QROUND(m0, 16); SHANI_SCHED(m1, m0, m3); SHANI_MSG1(m3, m0);
+        SHANI_QROUND(m1, 20); SHANI_SCHED(m2, m1, m0); SHANI_MSG1(m0, m1);
+        SHANI_QROUND(m2, 24); SHANI_SCHED(m3, m2, m1); SHANI_MSG1(m1, m2);
+        SHANI_QROUND(m3, 28); SHANI_SCHED(m0, m3, m2); SHANI_MSG1(m2, m3);
+        SHANI_QROUND(m0, 32); SHANI_SCHED(m1, m0, m3); SHANI_MSG1(m3, m0);
+        SHANI_QROUND(m1, 36); SHANI_SCHED(m2, m1, m0); SHANI_MSG1(m0, m1);
+        SHANI_QROUND(m2, 40); SHANI_SCHED(m3, m2, m1); SHANI_MSG1(m1, m2);
+        SHANI_QROUND(m3, 44); SHANI_SCHED(m0, m3, m2); SHANI_MSG1(m2, m3);
+        SHANI_QROUND(m0, 48); SHANI_SCHED(m1, m0, m3); SHANI_MSG1(m3, m0);
+        SHANI_QROUND(m1, 52); SHANI_SCHED(m2, m1, m0);
+        SHANI_QROUND(m2, 56); SHANI_SCHED(m3, m2, m1);
+        SHANI_QROUND(m3, 60);
+
+        st0 = _mm_add_epi32(st0, save0);
+        st1 = _mm_add_epi32(st1, save1);
+        p += 64;
+    }
+
+    tmp = _mm_shuffle_epi32(st0, 0x1B);              /* FEBA */
+    st1 = _mm_shuffle_epi32(st1, 0xB1);              /* DCHG */
+    st0 = _mm_blend_epi16(tmp, st1, 0xF0);           /* DCBA */
+    st1 = _mm_alignr_epi8(st1, tmp, 8);              /* HGFE */
+    _mm_storeu_si128((__m128i *)&st[0], st0);
+    _mm_storeu_si128((__m128i *)&st[4], st1);
+}
+
+static void sha256_blocks(uint32_t st[8], const uint8_t *p, size_t blocks)
+{
+    if (crypto_cpu_features() & CRYPTO_HW_SHA) {
+        sha256_blocks_shani(st, p, blocks);
+        return;
+    }
+    while (blocks--) {
+        sha256_compress(st, p);
+        p += 64;
+    }
 }
 
 static void sha256_init(sha256_ctx *c)
@@ -116,12 +244,25 @@ static void sha256_init(sha256_ctx *c)
 static void sha256_update(sha256_ctx *c, const uint8_t *p, size_t len)
 {
     c->total += len;
-    while (len) {
+    if (c->n) {
         size_t take = 64 - c->n;
         if (take > len) take = len;
         xcopy(c->buf + c->n, p, take);
         c->n += take; p += take; len -= take;
-        if (c->n == 64) { sha256_compress(c->st, c->buf); c->n = 0; }
+        if (c->n < 64)
+            return;
+        sha256_blocks(c->st, c->buf, 1);
+        c->n = 0;
+    }
+    if (len >= 64) {                 /* whole blocks straight from the input */
+        size_t blocks = len / 64;
+        sha256_blocks(c->st, p, blocks);
+        p += blocks * 64;
+        len -= blocks * 64;
+    }
+    if (len) {
+        xcopy(c->buf, p, len);
+        c->n = len;
     }
 }
 
@@ -131,13 +272,13 @@ static void sha256_final(sha256_ctx *c, uint8_t out[32])
     c->buf[c->n++] = 0x80;
     if (c->n > 56) {
         while (c->n < 64) c->buf[c->n++] = 0;
-        sha256_compress(c->st, c->buf);
+        sha256_blocks(c->st, c->buf, 1);
         c->n = 0;
     }
     while (c->n < 56) c->buf[c->n++] = 0;
     for (int i = 0; i < 8; i++)
         c->buf[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
-    sha256_compress(c->st, c->buf);
+    sha256_blocks(c->st, c->buf, 1);
     for (int i = 0; i < 8; i++) {
         out[i * 4]     = (uint8_t)(c->st[i] >> 24);
         out[i * 4 + 1] = (uint8_t)(c->st[i] >> 16);
@@ -260,7 +401,80 @@ static const uint8_t AES_RCON[8] = {
     0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40
 };
 
+/* AES forward T-table (FIPS 197 SubBytes+MixColumns folded per input byte):
+ * AES_TE0[x] = S[x]*{02} || S[x] || S[x] || S[x]*{03}, big-endian. The other
+ * three column tables are byte rotations of this one. Generated from AES_SBOX
+ * (tests/test_stub_crypto_native.py recomputes and pins it). */
+static const uint32_t AES_TE0[256] = {
+    0xc66363a5, 0xf87c7c84, 0xee777799, 0xf67b7b8d, 0xfff2f20d, 0xd66b6bbd,
+    0xde6f6fb1, 0x91c5c554, 0x60303050, 0x02010103, 0xce6767a9, 0x562b2b7d,
+    0xe7fefe19, 0xb5d7d762, 0x4dababe6, 0xec76769a, 0x8fcaca45, 0x1f82829d,
+    0x89c9c940, 0xfa7d7d87, 0xeffafa15, 0xb25959eb, 0x8e4747c9, 0xfbf0f00b,
+    0x41adadec, 0xb3d4d467, 0x5fa2a2fd, 0x45afafea, 0x239c9cbf, 0x53a4a4f7,
+    0xe4727296, 0x9bc0c05b, 0x75b7b7c2, 0xe1fdfd1c, 0x3d9393ae, 0x4c26266a,
+    0x6c36365a, 0x7e3f3f41, 0xf5f7f702, 0x83cccc4f, 0x6834345c, 0x51a5a5f4,
+    0xd1e5e534, 0xf9f1f108, 0xe2717193, 0xabd8d873, 0x62313153, 0x2a15153f,
+    0x0804040c, 0x95c7c752, 0x46232365, 0x9dc3c35e, 0x30181828, 0x379696a1,
+    0x0a05050f, 0x2f9a9ab5, 0x0e070709, 0x24121236, 0x1b80809b, 0xdfe2e23d,
+    0xcdebeb26, 0x4e272769, 0x7fb2b2cd, 0xea75759f, 0x1209091b, 0x1d83839e,
+    0x582c2c74, 0x341a1a2e, 0x361b1b2d, 0xdc6e6eb2, 0xb45a5aee, 0x5ba0a0fb,
+    0xa45252f6, 0x763b3b4d, 0xb7d6d661, 0x7db3b3ce, 0x5229297b, 0xdde3e33e,
+    0x5e2f2f71, 0x13848497, 0xa65353f5, 0xb9d1d168, 0x00000000, 0xc1eded2c,
+    0x40202060, 0xe3fcfc1f, 0x79b1b1c8, 0xb65b5bed, 0xd46a6abe, 0x8dcbcb46,
+    0x67bebed9, 0x7239394b, 0x944a4ade, 0x984c4cd4, 0xb05858e8, 0x85cfcf4a,
+    0xbbd0d06b, 0xc5efef2a, 0x4faaaae5, 0xedfbfb16, 0x864343c5, 0x9a4d4dd7,
+    0x66333355, 0x11858594, 0x8a4545cf, 0xe9f9f910, 0x04020206, 0xfe7f7f81,
+    0xa05050f0, 0x783c3c44, 0x259f9fba, 0x4ba8a8e3, 0xa25151f3, 0x5da3a3fe,
+    0x804040c0, 0x058f8f8a, 0x3f9292ad, 0x219d9dbc, 0x70383848, 0xf1f5f504,
+    0x63bcbcdf, 0x77b6b6c1, 0xafdada75, 0x42212163, 0x20101030, 0xe5ffff1a,
+    0xfdf3f30e, 0xbfd2d26d, 0x81cdcd4c, 0x180c0c14, 0x26131335, 0xc3ecec2f,
+    0xbe5f5fe1, 0x359797a2, 0x884444cc, 0x2e171739, 0x93c4c457, 0x55a7a7f2,
+    0xfc7e7e82, 0x7a3d3d47, 0xc86464ac, 0xba5d5de7, 0x3219192b, 0xe6737395,
+    0xc06060a0, 0x19818198, 0x9e4f4fd1, 0xa3dcdc7f, 0x44222266, 0x542a2a7e,
+    0x3b9090ab, 0x0b888883, 0x8c4646ca, 0xc7eeee29, 0x6bb8b8d3, 0x2814143c,
+    0xa7dede79, 0xbc5e5ee2, 0x160b0b1d, 0xaddbdb76, 0xdbe0e03b, 0x64323256,
+    0x743a3a4e, 0x140a0a1e, 0x924949db, 0x0c06060a, 0x4824246c, 0xb85c5ce4,
+    0x9fc2c25d, 0xbdd3d36e, 0x43acacef, 0xc46262a6, 0x399191a8, 0x319595a4,
+    0xd3e4e437, 0xf279798b, 0xd5e7e732, 0x8bc8c843, 0x6e373759, 0xda6d6db7,
+    0x018d8d8c, 0xb1d5d564, 0x9c4e4ed2, 0x49a9a9e0, 0xd86c6cb4, 0xac5656fa,
+    0xf3f4f407, 0xcfeaea25, 0xca6565af, 0xf47a7a8e, 0x47aeaee9, 0x10080818,
+    0x6fbabad5, 0xf0787888, 0x4a25256f, 0x5c2e2e72, 0x381c1c24, 0x57a6a6f1,
+    0x73b4b4c7, 0x97c6c651, 0xcbe8e823, 0xa1dddd7c, 0xe874749c, 0x3e1f1f21,
+    0x964b4bdd, 0x61bdbddc, 0x0d8b8b86, 0x0f8a8a85, 0xe0707090, 0x7c3e3e42,
+    0x71b5b5c4, 0xcc6666aa, 0x904848d8, 0x06030305, 0xf7f6f601, 0x1c0e0e12,
+    0xc26161a3, 0x6a35355f, 0xae5757f9, 0x69b9b9d0, 0x17868691, 0x99c1c158,
+    0x3a1d1d27, 0x279e9eb9, 0xd9e1e138, 0xebf8f813, 0x2b9898b3, 0x22111133,
+    0xd26969bb, 0xa9d9d970, 0x078e8e89, 0x339494a7, 0x2d9b9bb6, 0x3c1e1e22,
+    0x15878792, 0xc9e9e920, 0x87cece49, 0xaa5555ff, 0x50282878, 0xa5dfdf7a,
+    0x038c8c8f, 0x59a1a1f8, 0x09898980, 0x1a0d0d17, 0x65bfbfda, 0xd7e6e631,
+    0x844242c6, 0xd06868b8, 0x824141c3, 0x299999b0, 0x5a2d2d77, 0x1e0f0f11,
+    0x7bb0b0cb, 0xa85454fc, 0x6dbbbbd6, 0x2c16163a,
+};
+
 typedef struct { uint32_t rk[60]; } aes256_ctx;
+
+static uint32_t rd32be(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void wr32be(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+
+static uint64_t rd64be(const uint8_t *p)
+{
+    return ((uint64_t)rd32be(p) << 32) | rd32be(p + 4);
+}
+
+static void wr64be(uint8_t *p, uint64_t v)
+{
+    wr32be(p, (uint32_t)(v >> 32));
+    wr32be(p + 4, (uint32_t)v);
+}
 
 static uint32_t aes_subword(uint32_t w)
 {
@@ -279,8 +493,7 @@ static void aes256_key_expand(aes256_ctx *ctx, const uint8_t key[32])
 {
     uint32_t *w = ctx->rk;
     for (int i = 0; i < 8; i++)
-        w[i] = ((uint32_t)key[4 * i] << 24) | ((uint32_t)key[4 * i + 1] << 16) |
-               ((uint32_t)key[4 * i + 2] << 8) | (uint32_t)key[4 * i + 3];
+        w[i] = rd32be(key + 4 * i);
     for (int i = 8; i < 60; i++) {
         uint32_t t = w[i - 1];
         if (i % 8 == 0)
@@ -291,144 +504,166 @@ static void aes256_key_expand(aes256_ctx *ctx, const uint8_t key[32])
     }
 }
 
-static uint8_t aes_xtime(uint8_t x)
-{
-    return (uint8_t)((x << 1) ^ ((x >> 7) * 0x1b));
-}
+#define AES_ROR8(x)  (((x) >> 8) | ((x) << 24))
+#define AES_ROR16(x) (((x) >> 16) | ((x) << 16))
+#define AES_ROR24(x) (((x) >> 24) | ((x) << 8))
+#define AES_TROUND(a, b, c, d, k)                                   \
+    (AES_TE0[(a) >> 24] ^ AES_ROR8(AES_TE0[((b) >> 16) & 0xff]) ^   \
+     AES_ROR16(AES_TE0[((c) >> 8) & 0xff]) ^                         \
+     AES_ROR24(AES_TE0[(d) & 0xff]) ^ (k))
+#define AES_LROUND(a, b, c, d, k)                                   \
+    ((((uint32_t)AES_SBOX[(a) >> 24] << 24) |                       \
+      ((uint32_t)AES_SBOX[((b) >> 16) & 0xff] << 16) |              \
+      ((uint32_t)AES_SBOX[((c) >> 8) & 0xff] << 8) |                \
+      (uint32_t)AES_SBOX[(d) & 0xff]) ^ (k))
 
-static void aes_add_round_key(uint8_t s[16], const uint32_t *rk, int round)
-{
-    for (int c = 0; c < 4; c++) {
-        uint32_t w = rk[round * 4 + c];
-        s[4 * c + 0] ^= (uint8_t)(w >> 24);
-        s[4 * c + 1] ^= (uint8_t)(w >> 16);
-        s[4 * c + 2] ^= (uint8_t)(w >> 8);
-        s[4 * c + 3] ^= (uint8_t)(w);
-    }
-}
-
-static void aes_sub_bytes(uint8_t s[16])
-{
-    for (int i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];
-}
-
-static void aes_shift_rows(uint8_t s[16])
-{
-    uint8_t t;
-    t = s[1];  s[1] = s[5];  s[5] = s[9];   s[9] = s[13];  s[13] = t;
-    t = s[2];  s[2] = s[10]; s[10] = t;     t = s[6];      s[6] = s[14];  s[14] = t;
-    t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3];   s[3] = t;
-}
-
-static void aes_mix_columns(uint8_t s[16])
-{
-    for (int c = 0; c < 4; c++) {
-        uint8_t a0 = s[4 * c + 0], a1 = s[4 * c + 1];
-        uint8_t a2 = s[4 * c + 2], a3 = s[4 * c + 3];
-        s[4 * c + 0] = (uint8_t)(aes_xtime(a0) ^ (aes_xtime(a1) ^ a1) ^ a2 ^ a3);
-        s[4 * c + 1] = (uint8_t)(a0 ^ aes_xtime(a1) ^ (aes_xtime(a2) ^ a2) ^ a3);
-        s[4 * c + 2] = (uint8_t)(a0 ^ a1 ^ aes_xtime(a2) ^ (aes_xtime(a3) ^ a3));
-        s[4 * c + 3] = (uint8_t)((aes_xtime(a0) ^ a0) ^ a1 ^ a2 ^ aes_xtime(a3));
-    }
-}
-
+/* Portable AES-256 block encryption: 32-bit T-table rounds over the existing
+ * big-endian key schedule. Not constant-time; see the SECURITY INVARIANT above
+ * (no attacker-chosen inputs reach this code). */
 static void aes256_encrypt_block(const aes256_ctx *ctx, const uint8_t in[16],
                                  uint8_t out[16])
 {
-    uint8_t s[16];
-    xcopy(s, in, 16);
-    aes_add_round_key(s, ctx->rk, 0);
+    const uint32_t *rk = ctx->rk;
+    uint32_t s0 = rd32be(in) ^ rk[0];
+    uint32_t s1 = rd32be(in + 4) ^ rk[1];
+    uint32_t s2 = rd32be(in + 8) ^ rk[2];
+    uint32_t s3 = rd32be(in + 12) ^ rk[3];
+    uint32_t t0, t1, t2, t3;
+
     for (int round = 1; round < 14; round++) {
-        aes_sub_bytes(s);
-        aes_shift_rows(s);
-        aes_mix_columns(s);
-        aes_add_round_key(s, ctx->rk, round);
+        rk += 4;
+        t0 = AES_TROUND(s0, s1, s2, s3, rk[0]);
+        t1 = AES_TROUND(s1, s2, s3, s0, rk[1]);
+        t2 = AES_TROUND(s2, s3, s0, s1, rk[2]);
+        t3 = AES_TROUND(s3, s0, s1, s2, rk[3]);
+        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
     }
-    aes_sub_bytes(s);
-    aes_shift_rows(s);
-    aes_add_round_key(s, ctx->rk, 14);
-    xcopy(out, s, 16);
-    xzero(s, sizeof(s));
+    rk += 4;
+    wr32be(out,      AES_LROUND(s0, s1, s2, s3, rk[0]));
+    wr32be(out + 4,  AES_LROUND(s1, s2, s3, s0, rk[1]));
+    wr32be(out + 8,  AES_LROUND(s2, s3, s0, s1, rk[2]));
+    wr32be(out + 12, AES_LROUND(s3, s0, s1, s2, rk[3]));
 }
 
-static void ghash_mul(uint8_t X[16], const uint8_t H[16])
+/* Portable GHASH: Shoup's 4-bit table method. The 16-entry table holds the
+ * GF(2^128) multiples of H by every 4-bit value in GCM's reflected bit order;
+ * GHASH_LAST4 folds the four bits shifted out of each step back in. */
+typedef struct { uint64_t hh[16]; uint64_t hl[16]; } ghash_table;
+
+static const uint16_t GHASH_LAST4[16] = {
+    0x0000, 0x1c20, 0x3840, 0x2460, 0x7080, 0x6ca0, 0x48c0, 0x54e0,
+    0xe100, 0xfd20, 0xd940, 0xc560, 0x9180, 0x8da0, 0xa9c0, 0xb5e0
+};
+
+static void ghash_table_init(ghash_table *t, const uint8_t h[16])
 {
-    uint8_t Z[16], V[16];
-    xzero(Z, 16);
-    xcopy(V, H, 16);
-    for (int i = 0; i < 128; i++) {
-        if ((X[i >> 3] >> (7 - (i & 7))) & 1)
-            for (int j = 0; j < 16; j++) Z[j] ^= V[j];
-        uint8_t lsb = V[15] & 1;
-        for (int j = 15; j > 0; j--)
-            V[j] = (uint8_t)((V[j] >> 1) | (V[j - 1] << 7));
-        V[0] >>= 1;
-        if (lsb) V[0] ^= 0xe1;
+    uint64_t vh = rd64be(h);
+    uint64_t vl = rd64be(h + 8);
+    int i, j;
+
+    t->hh[0] = 0;
+    t->hl[0] = 0;
+    t->hh[8] = vh;          /* index 0b1000 is the GF(2^128) unit */
+    t->hl[8] = vl;
+    for (i = 4; i > 0; i >>= 1) {
+        uint64_t reduce = (vl & 1u) ? UINT64_C(0xe100000000000000) : 0u;
+        vl = (vh << 63) | (vl >> 1);
+        vh = (vh >> 1) ^ reduce;
+        t->hh[i] = vh;
+        t->hl[i] = vl;
     }
-    xcopy(X, Z, 16);
+    for (i = 2; i <= 8; i *= 2) {
+        vh = t->hh[i];
+        vl = t->hl[i];
+        for (j = 1; j < i; j++) {
+            t->hh[i + j] = vh ^ t->hh[j];
+            t->hl[i + j] = vl ^ t->hl[j];
+        }
+    }
 }
 
-static void ghash_block(uint8_t X[16], const uint8_t H[16], const uint8_t blk[16])
+/* X <- X * H */
+static void ghash_mult(const ghash_table *t, uint8_t x[16])
 {
-    for (int i = 0; i < 16; i++) X[i] ^= blk[i];
-    ghash_mul(X, H);
+    uint64_t zh, zl;
+    uint8_t rem;
+    int i;
+
+    zh = t->hh[x[15] & 0x0f];
+    zl = t->hl[x[15] & 0x0f];
+    for (i = 15; i >= 0; i--) {
+        uint8_t lo = (uint8_t)(x[i] & 0x0f);
+        uint8_t hi = (uint8_t)(x[i] >> 4);
+        if (i != 15) {
+            rem = (uint8_t)(zl & 0x0f);
+            zl = (zh << 60) | (zl >> 4);
+            zh = (zh >> 4) ^ ((uint64_t)GHASH_LAST4[rem] << 48);
+            zh ^= t->hh[lo];
+            zl ^= t->hl[lo];
+        }
+        rem = (uint8_t)(zl & 0x0f);
+        zl = (zh << 60) | (zl >> 4);
+        zh = (zh >> 4) ^ ((uint64_t)GHASH_LAST4[rem] << 48);
+        zh ^= t->hh[hi];
+        zl ^= t->hl[hi];
+    }
+    wr64be(x, zh);
+    wr64be(x + 8, zl);
 }
 
-int crypto_aes256gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12],
-                             const uint8_t *ct, size_t ct_len,
-                             const uint8_t tag[16], uint8_t *out_pt,
-                             const void *aad, size_t aad_len)
+static void ghash_update(uint8_t S[16], const ghash_table *t,
+                         const uint8_t *p, size_t len)
+{
+    size_t i = 0;
+    while (i + 16 <= len) {
+        for (int k = 0; k < 16; k++) S[k] ^= p[i + k];
+        ghash_mult(t, S);
+        i += 16;
+    }
+    if (i < len) {
+        for (size_t k = 0; k < len - i; k++) S[k] ^= p[i + k];
+        ghash_mult(t, S);
+    }
+}
+
+static void gcm_length_block(uint8_t lb[16], size_t aad_len, size_t ct_len)
+{
+    wr64be(lb, (uint64_t)aad_len * 8u);
+    wr64be(lb + 8, (uint64_t)ct_len * 8u);
+}
+
+static int gcm_decrypt_portable(const uint8_t key[32], const uint8_t nonce[12],
+                                const uint8_t *ct, size_t ct_len,
+                                const uint8_t tag[16], uint8_t *out_pt,
+                                const uint8_t *aad, size_t aad_len)
 {
     aes256_ctx aes;
+    ghash_table table;
+    uint8_t H[16], J0[16], S[16], lb[16], ekj0[16], ctr[16], ks[16];
+    uint8_t diff = 0;
+    int rc = 1;
+
     aes256_key_expand(&aes, key);
+    xzero(H, 16);
+    aes256_encrypt_block(&aes, H, H);
+    ghash_table_init(&table, H);
 
-    uint8_t H[16], zero[16];
-    xzero(zero, 16);
-    aes256_encrypt_block(&aes, zero, H);
-
-    uint8_t J0[16];
     xcopy(J0, nonce, 12);
     J0[12] = 0; J0[13] = 0; J0[14] = 0; J0[15] = 1;
 
-    uint8_t S[16];
+    /* Authenticate everything before producing any plaintext. */
     xzero(S, 16);
+    ghash_update(S, &table, aad, aad_len);
+    ghash_update(S, &table, ct, ct_len);
+    gcm_length_block(lb, aad_len, ct_len);
+    ghash_update(S, &table, lb, 16);
 
-    const uint8_t *ap = (const uint8_t *)aad;
-    size_t i = 0;
-    while (i + 16 <= aad_len) { ghash_block(S, H, ap + i); i += 16; }
-    if (i < aad_len) {
-        uint8_t blk[16];
-        xzero(blk, 16);
-        xcopy(blk, ap + i, aad_len - i);
-        ghash_block(S, H, blk);
-    }
-    i = 0;
-    while (i + 16 <= ct_len) { ghash_block(S, H, ct + i); i += 16; }
-    if (i < ct_len) {
-        uint8_t blk[16];
-        xzero(blk, 16);
-        xcopy(blk, ct + i, ct_len - i);
-        ghash_block(S, H, blk);
-    }
-
-    uint8_t lb[16];
-    uint64_t aad_bits = (uint64_t)aad_len * 8;
-    uint64_t ct_bits  = (uint64_t)ct_len * 8;
-    for (int k = 0; k < 8; k++) lb[k]     = (uint8_t)(aad_bits >> (56 - 8 * k));
-    for (int k = 0; k < 8; k++) lb[8 + k] = (uint8_t)(ct_bits  >> (56 - 8 * k));
-    ghash_block(S, H, lb);
-
-    uint8_t ekj0[16];
     aes256_encrypt_block(&aes, J0, ekj0);
-
-    uint8_t diff = 0;
     for (int k = 0; k < 16; k++) diff |= (uint8_t)((S[k] ^ ekj0[k]) ^ tag[k]);
 
-    uint8_t ctr[16], ks[16];
-    int rc = 1;
     if (diff == 0) {
-        xcopy(ctr, J0, 16);
         size_t off = 0;
+        xcopy(ctr, J0, 16);
         while (off < ct_len) {
             for (int b = 15; b >= 12; b--) { if (++ctr[b]) break; }
             aes256_encrypt_block(&aes, ctr, ks);
@@ -441,6 +676,7 @@ int crypto_aes256gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12],
     }
 
     xzero(&aes, sizeof(aes));
+    xzero(&table, sizeof(table));
     xzero(H, sizeof(H));
     xzero(ekj0, sizeof(ekj0));
     xzero(J0, sizeof(J0));
@@ -448,6 +684,279 @@ int crypto_aes256gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12],
     xzero(ctr, sizeof(ctr));
     xzero(ks, sizeof(ks));
     return rc;
+}
+
+/* ---- AES-NI + PCLMULQDQ path -------------------------------------------
+ * Same algorithm and the same authenticate-before-decrypt order, executed with
+ * the CPU's AES and carry-less-multiply instructions (constant-time, and no
+ * system crypto API is involved, so there is still nothing to hook). Chosen at
+ * run time from CPUID (crypto_cpu_features); CPUs without AES/PCLMULQDQ/SSSE3
+ * use the portable path. */
+
+static int crypto_hw_available(void)
+{
+    return (crypto_cpu_features() & CRYPTO_HW_AES) != 0;
+}
+
+static __m128i aesni_expand_a(__m128i t1, __m128i t2)
+{
+    __m128i t4;
+    t2 = _mm_shuffle_epi32(t2, 0xff);
+    t4 = _mm_slli_si128(t1, 4); t1 = _mm_xor_si128(t1, t4);
+    t4 = _mm_slli_si128(t4, 4); t1 = _mm_xor_si128(t1, t4);
+    t4 = _mm_slli_si128(t4, 4); t1 = _mm_xor_si128(t1, t4);
+    return _mm_xor_si128(t1, t2);
+}
+
+static __m128i aesni_expand_b(__m128i t1, __m128i t3)
+{
+    __m128i t2, t4;
+    t4 = _mm_aeskeygenassist_si128(t1, 0x00);
+    t2 = _mm_shuffle_epi32(t4, 0xaa);
+    t4 = _mm_slli_si128(t3, 4); t3 = _mm_xor_si128(t3, t4);
+    t4 = _mm_slli_si128(t4, 4); t3 = _mm_xor_si128(t3, t4);
+    t4 = _mm_slli_si128(t4, 4); t3 = _mm_xor_si128(t3, t4);
+    return _mm_xor_si128(t3, t2);
+}
+
+#define AESNI_EXPAND_PAIR(i, rcon)                                    \
+    do {                                                              \
+        t2 = _mm_aeskeygenassist_si128(t3, (rcon));                   \
+        t1 = aesni_expand_a(t1, t2); rk[(i)] = t1;                    \
+        t3 = aesni_expand_b(t1, t3); rk[(i) + 1] = t3;                \
+    } while (0)
+
+static void aesni_key_expand(__m128i rk[15], const uint8_t key[32])
+{
+    __m128i t1 = _mm_loadu_si128((const __m128i *)key);
+    __m128i t3 = _mm_loadu_si128((const __m128i *)(key + 16));
+    __m128i t2;
+    rk[0] = t1;
+    rk[1] = t3;
+    AESNI_EXPAND_PAIR(2, 0x01);
+    AESNI_EXPAND_PAIR(4, 0x02);
+    AESNI_EXPAND_PAIR(6, 0x04);
+    AESNI_EXPAND_PAIR(8, 0x08);
+    AESNI_EXPAND_PAIR(10, 0x10);
+    AESNI_EXPAND_PAIR(12, 0x20);
+    t2 = _mm_aeskeygenassist_si128(t3, 0x40);
+    rk[14] = aesni_expand_a(t1, t2);
+}
+
+static __m128i aesni_encrypt(const __m128i rk[15], __m128i b)
+{
+    b = _mm_xor_si128(b, rk[0]);
+    for (int r = 1; r < 14; r++)
+        b = _mm_aesenc_si128(b, rk[r]);
+    return _mm_aesenclast_si128(b, rk[14]);
+}
+
+/* GF(2^128) multiply of byte-reflected operands (Intel CLMUL white paper,
+ * "Carry-Less Multiplication and Its Usage for Computing the GCM Mode",
+ * algorithm with shift-left-by-one and two-phase reduction). */
+static __m128i ghash_clmul(__m128i a, __m128i b)
+{
+    __m128i t2, t3, t4, t5, t6, t7, t8, t9;
+    t3 = _mm_clmulepi64_si128(a, b, 0x00);
+    t4 = _mm_clmulepi64_si128(a, b, 0x10);
+    t5 = _mm_clmulepi64_si128(a, b, 0x01);
+    t6 = _mm_clmulepi64_si128(a, b, 0x11);
+    t4 = _mm_xor_si128(t4, t5);
+    t5 = _mm_slli_si128(t4, 8);
+    t4 = _mm_srli_si128(t4, 8);
+    t3 = _mm_xor_si128(t3, t5);
+    t6 = _mm_xor_si128(t6, t4);
+    t7 = _mm_srli_epi32(t3, 31);
+    t8 = _mm_srli_epi32(t6, 31);
+    t3 = _mm_slli_epi32(t3, 1);
+    t6 = _mm_slli_epi32(t6, 1);
+    t9 = _mm_srli_si128(t7, 12);
+    t8 = _mm_slli_si128(t8, 4);
+    t7 = _mm_slli_si128(t7, 4);
+    t3 = _mm_or_si128(t3, t7);
+    t6 = _mm_or_si128(t6, t8);
+    t6 = _mm_or_si128(t6, t9);
+    t7 = _mm_slli_epi32(t3, 31);
+    t8 = _mm_slli_epi32(t3, 30);
+    t9 = _mm_slli_epi32(t3, 25);
+    t7 = _mm_xor_si128(t7, t8);
+    t7 = _mm_xor_si128(t7, t9);
+    t8 = _mm_srli_si128(t7, 4);
+    t7 = _mm_slli_si128(t7, 12);
+    t3 = _mm_xor_si128(t3, t7);
+    t2 = _mm_srli_epi32(t3, 1);
+    t4 = _mm_srli_epi32(t3, 2);
+    t5 = _mm_srli_epi32(t3, 7);
+    t2 = _mm_xor_si128(t2, t4);
+    t2 = _mm_xor_si128(t2, t5);
+    t2 = _mm_xor_si128(t2, t8);
+    t3 = _mm_xor_si128(t3, t2);
+    return _mm_xor_si128(t6, t3);
+}
+
+static __m128i gcm_bswap(__m128i v)
+{
+    const __m128i mask = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7,
+                                      8, 9, 10, 11, 12, 13, 14, 15);
+    return _mm_shuffle_epi8(v, mask);
+}
+
+static __m128i gcm_load_partial(const uint8_t *p, size_t n)
+{
+    uint8_t block[16];
+    __m128i v;
+    xzero(block, sizeof(block));
+    xcopy(block, p, n);
+    v = _mm_loadu_si128((const __m128i *)block);
+    xzero(block, sizeof(block));
+    return v;
+}
+
+/* S <- GHASH_H(S, data); hp[0..3] = H, H^2, H^3, H^4 (reflected). Four-block
+ * strides multiply by independent powers so the CLMULs overlap; the result is
+ * identical to the serial Horner form because GF(2^128) multiply is linear. */
+static __m128i ghash_hw_update(__m128i S, const __m128i hp[4],
+                               const uint8_t *p, size_t len)
+{
+    size_t i = 0;
+    while (i + 64 <= len) {
+        __m128i x0 = gcm_bswap(_mm_loadu_si128((const __m128i *)(p + i)));
+        __m128i x1 = gcm_bswap(_mm_loadu_si128((const __m128i *)(p + i + 16)));
+        __m128i x2 = gcm_bswap(_mm_loadu_si128((const __m128i *)(p + i + 32)));
+        __m128i x3 = gcm_bswap(_mm_loadu_si128((const __m128i *)(p + i + 48)));
+        S = _mm_xor_si128(
+                _mm_xor_si128(ghash_clmul(_mm_xor_si128(S, x0), hp[3]),
+                              ghash_clmul(x1, hp[2])),
+                _mm_xor_si128(ghash_clmul(x2, hp[1]),
+                              ghash_clmul(x3, hp[0])));
+        i += 64;
+    }
+    while (i + 16 <= len) {
+        __m128i x = gcm_bswap(_mm_loadu_si128((const __m128i *)(p + i)));
+        S = ghash_clmul(_mm_xor_si128(S, x), hp[0]);
+        i += 16;
+    }
+    if (i < len) {
+        __m128i x = gcm_bswap(gcm_load_partial(p + i, len - i));
+        S = ghash_clmul(_mm_xor_si128(S, x), hp[0]);
+    }
+    return S;
+}
+
+static __m128i gcm_counter_block(uint32_t n0, uint32_t n1, uint32_t n2,
+                                 uint32_t counter)
+{
+    return _mm_set_epi32((int)_byteswap_ulong(counter), (int)n2, (int)n1,
+                         (int)n0);
+}
+
+static int gcm_decrypt_hw(const uint8_t key[32], const uint8_t nonce[12],
+                          const uint8_t *ct, size_t ct_len,
+                          const uint8_t tag[16], uint8_t *out_pt,
+                          const uint8_t *aad, size_t aad_len)
+{
+    __m128i rk[15];
+    __m128i hp[4];
+    __m128i S, ekj0, check;
+    uint8_t lb[16], verdict[16];
+    uint8_t diff = 0;
+    uint32_t n0, n1, n2, counter;
+    int rc = 1;
+
+    aesni_key_expand(rk, key);
+    hp[0] = gcm_bswap(aesni_encrypt(rk, _mm_setzero_si128()));
+    hp[1] = ghash_clmul(hp[0], hp[0]);
+    hp[2] = ghash_clmul(hp[1], hp[0]);
+    hp[3] = ghash_clmul(hp[2], hp[0]);
+
+    n0 = (uint32_t)nonce[0] | ((uint32_t)nonce[1] << 8) |
+         ((uint32_t)nonce[2] << 16) | ((uint32_t)nonce[3] << 24);
+    n1 = (uint32_t)nonce[4] | ((uint32_t)nonce[5] << 8) |
+         ((uint32_t)nonce[6] << 16) | ((uint32_t)nonce[7] << 24);
+    n2 = (uint32_t)nonce[8] | ((uint32_t)nonce[9] << 8) |
+         ((uint32_t)nonce[10] << 16) | ((uint32_t)nonce[11] << 24);
+
+    /* Authenticate everything before producing any plaintext. */
+    S = _mm_setzero_si128();
+    S = ghash_hw_update(S, hp, aad, aad_len);
+    S = ghash_hw_update(S, hp, ct, ct_len);
+    gcm_length_block(lb, aad_len, ct_len);
+    S = ghash_hw_update(S, hp, lb, 16);
+
+    ekj0 = aesni_encrypt(rk, gcm_counter_block(n0, n1, n2, 1u));
+    check = _mm_xor_si128(_mm_xor_si128(gcm_bswap(S), ekj0),
+                          _mm_loadu_si128((const __m128i *)tag));
+    _mm_storeu_si128((__m128i *)verdict, check);
+    for (int k = 0; k < 16; k++) diff |= verdict[k];
+
+    if (diff == 0) {
+        size_t off = 0;
+        counter = 2u;
+        while (off + 64 <= ct_len) {
+            __m128i b0 = _mm_xor_si128(gcm_counter_block(n0, n1, n2, counter), rk[0]);
+            __m128i b1 = _mm_xor_si128(gcm_counter_block(n0, n1, n2, counter + 1u), rk[0]);
+            __m128i b2 = _mm_xor_si128(gcm_counter_block(n0, n1, n2, counter + 2u), rk[0]);
+            __m128i b3 = _mm_xor_si128(gcm_counter_block(n0, n1, n2, counter + 3u), rk[0]);
+            for (int r = 1; r < 14; r++) {
+                b0 = _mm_aesenc_si128(b0, rk[r]);
+                b1 = _mm_aesenc_si128(b1, rk[r]);
+                b2 = _mm_aesenc_si128(b2, rk[r]);
+                b3 = _mm_aesenc_si128(b3, rk[r]);
+            }
+            b0 = _mm_aesenclast_si128(b0, rk[14]);
+            b1 = _mm_aesenclast_si128(b1, rk[14]);
+            b2 = _mm_aesenclast_si128(b2, rk[14]);
+            b3 = _mm_aesenclast_si128(b3, rk[14]);
+            _mm_storeu_si128((__m128i *)(out_pt + off), _mm_xor_si128(
+                b0, _mm_loadu_si128((const __m128i *)(ct + off))));
+            _mm_storeu_si128((__m128i *)(out_pt + off + 16), _mm_xor_si128(
+                b1, _mm_loadu_si128((const __m128i *)(ct + off + 16))));
+            _mm_storeu_si128((__m128i *)(out_pt + off + 32), _mm_xor_si128(
+                b2, _mm_loadu_si128((const __m128i *)(ct + off + 32))));
+            _mm_storeu_si128((__m128i *)(out_pt + off + 48), _mm_xor_si128(
+                b3, _mm_loadu_si128((const __m128i *)(ct + off + 48))));
+            counter += 4u;
+            off += 64;
+        }
+        while (off < ct_len) {
+            uint8_t ks[16];
+            size_t n = ct_len - off;
+            if (n > 16) n = 16;
+            _mm_storeu_si128((__m128i *)ks, aesni_encrypt(
+                rk, gcm_counter_block(n0, n1, n2, counter)));
+            for (size_t j = 0; j < n; j++) out_pt[off + j] = ct[off + j] ^ ks[j];
+            xzero(ks, sizeof(ks));
+            counter += 1u;
+            off += n;
+        }
+        rc = 0;
+    }
+
+    xzero(rk, sizeof(rk));
+    xzero(hp, sizeof(hp));
+    xzero(verdict, sizeof(verdict));
+    return rc;
+}
+
+#ifdef LETHE_CRYPTO_TEST_HOOKS
+/* Native KAT harness only (never defined for the stub): which engines run
+ * (bit 0 = AES-NI/PCLMULQDQ GCM, bit 1 = SHA-NI). */
+int crypto_test_gcm_engine(void)
+{
+    return (int)crypto_cpu_features();
+}
+#endif
+
+int crypto_aes256gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12],
+                             const uint8_t *ct, size_t ct_len,
+                             const uint8_t tag[16], uint8_t *out_pt,
+                             const void *aad, size_t aad_len)
+{
+    if (crypto_hw_available())
+        return gcm_decrypt_hw(key, nonce, ct, ct_len, tag, out_pt,
+                              (const uint8_t *)aad, aad_len);
+    return gcm_decrypt_portable(key, nonce, ct, ct_len, tag, out_pt,
+                                (const uint8_t *)aad, aad_len);
 }
 
 int crypto_csprng(void *buf, size_t len)

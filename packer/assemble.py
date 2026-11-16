@@ -47,10 +47,12 @@ The original exception directory remains absent and is registered at runtime.
 
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import os
 import struct
+import sys
 import tempfile
 import zlib
 from dataclasses import dataclass, replace
@@ -1789,18 +1791,22 @@ def _pe_checksum(data: bytes, checksum_off: int) -> int:
     The 4-byte CheckSum field itself is treated as zero -- that is both 16-bit
     words at ``checksum_off`` and ``checksum_off + 2``.
     """
-    total = 0
     n = len(data)
-    for i in range(0, n & ~1, 2):
-        if i == checksum_off or i == checksum_off + 2:
-            continue                     # 4-byte CheckSum field reads as 0
-        total += data[i] | (data[i + 1] << 8)
-        total = (total & 0xFFFF) + (total >> 16)
+    words = array.array("H")
+    words.frombytes(memoryview(data)[:n & ~1])
+    if sys.byteorder != "little":
+        words.byteswap()
+    total = sum(words)
+    if checksum_off % 2 == 0:            # 4-byte CheckSum field reads as 0
+        for index in (checksum_off // 2, checksum_off // 2 + 1):
+            if 0 <= index < len(words):
+                total -= words[index]
     if n & 1:                            # trailing odd byte, if any
         total += data[-1]
+    # Folding the full sum once is identical to folding after every word:
+    # both are the ones'-complement sum, zero only when every word is zero.
+    while total > 0xFFFF:
         total = (total & 0xFFFF) + (total >> 16)
-    total = (total & 0xFFFF) + (total >> 16)
-    total = (total & 0xFFFF) + (total >> 16)
     return (total + n) & 0xFFFFFFFF
 
 
