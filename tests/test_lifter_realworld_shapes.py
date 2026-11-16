@@ -116,16 +116,44 @@ def test_jmp_terminated_extent_survives_flag_optimization_toggle() -> None:
     "nop; nop; nop; nop; nop",                       # falls off the end
     "xor eax, eax; nop; ret 8",                      # ret imm16
     "top: dec rcx; ret; nop; jne top",               # conditional terminator
-    "xor eax, eax; ret; int3; int3; int3",           # trap terminator
+    # A trap after a non-terminator. (INT3 alignment directly after RET/JMP is
+    # unreachable by fall-through and is now accepted; see below.)
+    "xor eax, eax; ret; nop; int3",                  # trap terminator
 ])
 def test_open_ended_extents_still_rejected(source: str) -> None:
     _validators_reject(_asm(source), "must end in a plain RET")
 
 
-def test_terminal_jmp_leaving_the_extent_still_rejected() -> None:
-    # A tail jump to another function: target is outside this extent.
-    _validators_reject(_asm("xor eax, eax; nop; jmp 0x9000"),
+def test_alignment_int3_after_final_ret_closes_the_extent() -> None:
+    # MSVC places INT3 alignment inside the .pdata range of most EH-bearing
+    # functions. It is unreachable by fall-through; if a branch reached it the
+    # lift would reject the function.
+    code = _asm("xor eax, eax; ret; int3; int3; int3")
+    _validators_accept(code)
+    L.lift_function(code, base=_CODE_RVA, strict_frame=True)
+    with pytest.raises(L.LiftUnsupported, match="reachable"):
+        L.analyze_internal_calls(
+            _asm("test ecx, ecx; jz pad; xor eax, eax; ret; pad: int3"),
+            base=_CODE_RVA,
+        )
+
+
+def test_terminal_jmp_leaving_the_extent_is_a_proven_tail_exit() -> None:
+    # A tail jump to another function closes the extent; the lift proves it is
+    # top-level with the frame torn down (tests/test_lifter_tail_exits.py),
+    # and production packing additionally needs an approved, decoded target.
+    code = _asm("xor eax, eax; nop; jmp 0x9000")
+    _validators_accept(code)
+    L.lift_function(code, base=_CODE_RVA, strict_frame=True)
+    with pytest.raises(L.LiftUnsupported, match="unbalanced"):
+        L.lift_function(_asm("push rbx; jmp 0x9000"), base=_CODE_RVA,
+                        strict_frame=True)
+    # A conditional jump leaving the extent is still not modeled.
+    _validators_reject(_asm("test ecx, ecx; jz 0x9000; ret"),
                        "not an instruction boundary")
+
+
+def test_terminal_jmp_into_an_instruction_still_rejected() -> None:
     # A terminal jump into the middle of an instruction.
     _validators_reject(bytes.fromhex("48B80102030405060708" "EBF6"),
                        "not an instruction boundary")

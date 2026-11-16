@@ -46,8 +46,12 @@ def _default_init():
     return [0] * 16
 
 
-def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE):
+def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE,
+                gs_base=0):
     mu = Uc(UC_ARCH_X86, UC_MODE_64)
+    if gs_base:
+        from unicorn.x86_const import UC_X86_REG_GS_BASE
+        mu.reg_write(UC_X86_REG_GS_BASE, gs_base)
     code_page = code_base & ~0xFFF
     code_size = ((code_base - code_page + max(len(code), 1) + 0xFFF) & ~0xFFF)
     mu.mem_map(code_page, code_size)
@@ -73,7 +77,8 @@ def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE):
 
 
 def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
-                  lift_base=BASE, image_base=0, *, optimize_flags=True):
+                  lift_base=BASE, image_base=0, *, optimize_flags=True,
+                  gs_base=0):
     blob = daedalus_asm.assemble(L.lift_function(
         code, base=lift_base, optimize_flags=optimize_flags))
     ds = struct.unpack_from("<H", blob, 0)[0]
@@ -85,6 +90,7 @@ def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
     vm.locals[L.IMAGE_BASE:L.IMAGE_BASE + 8] = (
         image_base & MASK64
     ).to_bytes(8, "little")
+    vm.locals[L.GS_BASE:L.GS_BASE + 8] = (gs_base & MASK64).to_bytes(8, "little")
     vm.run()
     regs = [int.from_bytes(vm.locals[i * 8:i * 8 + 8], "little") for i in range(16)]
     flags = {f: int.from_bytes(vm.locals[off:off + 8], "little")
@@ -95,7 +101,7 @@ def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
 
 def check(code: bytes, init=None, flags=("CF", "PF", "ZF", "SF", "OF"), mem=None,
           mem_base=MEM_BASE, *, code_rva=BASE, runtime_image_base=0,
-          optimize_flags=True):
+          optimize_flags=True, gs_base=0):
     """Assert the lifted bytecode matches Unicorn on regs, the given flags, and
     (when `mem` initial bytes are given) the final memory region. Raises
     AssertionError on any mismatch.
@@ -107,10 +113,11 @@ def check(code: bytes, init=None, flags=("CF", "PF", "ZF", "SF", "OF"), mem=None
     original preferred-base behaviour exactly."""
     init = list(init) if init is not None else _default_init()
     code_base = (runtime_image_base + code_rva) & MASK64
-    ur, uf, um = run_unicorn(code, init, mem, mem_base, code_base=code_base)
+    ur, uf, um = run_unicorn(code, init, mem, mem_base, code_base=code_base,
+                             gs_base=gs_base)
     dr, df, dm = run_daedalus(code, init, mem, mem_base,
                               lift_base=code_rva, image_base=runtime_image_base,
-                              optimize_flags=optimize_flags)
+                              optimize_flags=optimize_flags, gs_base=gs_base)
     for i in range(16):
         assert ur[i] == dr[i], (
             f"reg {L.GPR_NAMES[i]} mismatch: unicorn=0x{ur[i]:016X} "
@@ -166,6 +173,123 @@ def check_function(code: bytes, init=None,
         )
     assert um == dm, f"stack mismatch:\n  unicorn ={um.hex()}\n  daedalus={dm.hex()}"
     return (ur, uf), (dr, df)
+
+
+def check_function_exits(code: bytes, init=None,
+                         flags=("CF", "PF", "ZF", "SF", "OF"), *,
+                         code_rva=BASE, runtime_image_base=0, slots=None):
+    """Differential-check a function that leaves by RET or by a tail jump.
+
+    Unicorn runs until control first leaves the function's bytes: the outer
+    RET reaches a sentinel just beyond the function, a tail jump reaches its
+    target (pointer slots named in `slots` -- {slot RVA: target VA} -- are
+    mapped and filled). The VM must HALT with TAIL_TARGET equal to the VA
+    Unicorn jumped to (0 for the RET), the same GPRs and flags, the same
+    stack image, and RSP equal to the entry RSP for a tail jump (the frame is
+    gone, the caller's return address is still on top) or normalized by the
+    single boundary pop for a RET. Returns the exit VA (0 for RET)."""
+    from unicorn import UC_HOOK_CODE
+    from unicorn.x86_const import UC_X86_REG_RIP
+
+    init = list(init) if init is not None else _default_init()
+    entry_rsp = init[L.GPR_NAMES.index("rsp")] & MASK64
+    stack_base = STACK - 0x1000
+    stack = bytearray(0x2000)
+    code_va = (runtime_image_base + code_rva) & MASK64
+    sentinel = code_va + len(code)
+    struct.pack_into("<Q", stack, entry_rsp - stack_base, sentinel)
+
+    mu = Uc(UC_ARCH_X86, UC_MODE_64)
+    mapped = set()
+
+    def map_page(address):
+        page = address & ~0xFFF
+        if page not in mapped:
+            mu.mem_map(page, 0x1000)
+            mapped.add(page)
+
+    for address in range(code_va & ~0xFFF, sentinel + 1, 0x1000):
+        map_page(address)
+    map_page(sentinel)
+    mu.mem_map(stack_base, len(stack))
+    mu.mem_write(stack_base, bytes(stack))
+    mu.mem_write(code_va, code)
+    for slot_rva, target in (slots or {}).items():
+        slot_va = runtime_image_base + slot_rva
+        map_page(slot_va)
+        mu.mem_write(slot_va, struct.pack("<Q", target & MASK64))
+    exit_va = []
+
+    def on_code(uc, address, size, _data):
+        if not code_va <= address < code_va + len(code):
+            exit_va.append(address)
+            uc.emu_stop()
+
+    mu.hook_add(UC_HOOK_CODE, on_code)
+    # The hook fires only for mapped code, so map every direct tail target.
+    for instruction in L._decode_exact(code, code_rva):
+        kind = L._tail_exit_kind(instruction, code_rva, code_rva + len(code))
+        if kind and kind[0] == "direct":
+            map_page(runtime_image_base + kind[1])
+    for target in (slots or {}).values():
+        map_page(target)
+    mu.reg_write(UC_X86_REG_EFLAGS, 0x2)
+    for reg, val in zip(_UC_REGS, init):
+        mu.reg_write(reg, val & MASK64)
+    mu.emu_start(code_va, 0)
+    assert exit_va, "unicorn did not leave the function"
+    ur = [mu.reg_read(reg) & MASK64 for reg in _UC_REGS]
+    ef = mu.reg_read(UC_X86_REG_EFLAGS)
+    uf = {f: (ef >> b) & 1 for f, b in FLAG_BIT.items()}
+    um = bytes(mu.mem_read(stack_base, len(stack)))
+    rsp_index = L.GPR_NAMES.index("rsp")
+    if exit_va[0] == sentinel:
+        assert ur[rsp_index] == entry_rsp + 8, "unbalanced outer RET"
+        ur[rsp_index] = entry_rsp
+        expected_tail = 0
+    else:
+        assert ur[rsp_index] == entry_rsp, "tail jump with an unbalanced frame"
+        expected_tail = exit_va[0]
+
+    blob = daedalus_asm.assemble(L.lift_function(code, base=code_rva))
+    ds = struct.unpack_from("<H", blob, 0)[0]
+    image = None
+    if slots:
+        # The VM reads pointer slots from its modeled memory: give it the
+        # stack plus one page holding the slots (all slots must share it).
+        pages = {(runtime_image_base + rva) & ~0xFFF for rva in slots}
+        assert len(pages) == 1, "oracle models pointer slots on one page"
+        image = pages.pop()
+    regions = []
+    if image is not None:
+        slot_page = bytearray(0x1000)
+        for slot_rva, target in slots.items():
+            struct.pack_into("<Q", slot_page, runtime_image_base + slot_rva - image,
+                             target & MASK64)
+        regions.append((image, bytes(slot_page)))
+    vm = RefVM(blob[2 + ds:], blob[2:2 + ds], args=[], mem=bytes(stack),
+               mem_base=stack_base, regions=regions)
+    for i in range(16):
+        vm.locals[i * 8:i * 8 + 8] = (init[i] & MASK64).to_bytes(8, "little")
+    vm.locals[L.IMAGE_BASE:L.IMAGE_BASE + 8] = (
+        runtime_image_base & MASK64).to_bytes(8, "little")
+    halt = vm.run()
+    assert halt == 0, f"lifted function HALTed with {halt}"
+    dr = [int.from_bytes(vm.locals[i * 8:i * 8 + 8], "little") for i in range(16)]
+    df = {f: int.from_bytes(vm.locals[off:off + 8], "little")
+          for f, off in _FLAG_LOCAL.items()}
+    tail = int.from_bytes(vm.locals[L.TAIL_TARGET:L.TAIL_TARGET + 8], "little")
+    assert tail == expected_tail, (
+        f"tail target mismatch: unicorn=0x{expected_tail:X} daedalus=0x{tail:X}")
+    for i in range(16):
+        assert ur[i] == dr[i], (
+            f"reg {L.GPR_NAMES[i]} mismatch: unicorn=0x{ur[i]:016X} "
+            f"daedalus=0x{dr[i]:016X}")
+    for flag in flags:
+        assert uf[flag] == df[flag], (
+            f"flag {flag} mismatch: unicorn={uf[flag]} daedalus={df[flag]}")
+    assert um == bytes(vm.mem), "stack mismatch"
+    return expected_tail
 
 
 # ---------------------------------------------------------------------------

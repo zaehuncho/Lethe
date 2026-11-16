@@ -358,6 +358,7 @@ static int dvm_x64_callout_service(DaedalusVM *vm, uint64_t target,
     frame.window_bytes = (uint64_t)window_qwords * 8u;
     for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
         frame.xmm[i] = vm->x64_xmm[i];
+    frame.vm_state = (uint64_t)(uintptr_t)vm;
 
     rc = daedalus_x64_callout(&frame);
 
@@ -1337,9 +1338,126 @@ static void dvm_x64_import(DaedalusVM *vm,
                         (flags & DVM_X64_RFLAGS_OF) ? 1u : 0u);
     dvm_x64_local_write(vm, DVM_X64_LOCAL_IMAGE_BASE,
                         (uint64_t)(uintptr_t)image_base);
+    dvm_x64_local_write(vm, DVM_X64_LOCAL_GUEST_RIP, 0);
+    /* Windows x64 user mode: the GS segment base is the thread's TEB. */
+    dvm_x64_local_write(vm, DVM_X64_LOCAL_GS_BASE,
+                        (uint64_t)(uintptr_t)NtCurrentTeb());
+    dvm_x64_local_write(vm, DVM_X64_LOCAL_TAIL_TARGET, 0);
     for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
         vm->x64_xmm[i] = context->xmm[i];
     vm->x64_callouts = 1;
+    vm->x64_context = (uint64_t)(uintptr_t)context;
+}
+
+/* ---- exception plumbing -------------------------------------------------- */
+
+static void dvm_x64_wipe_bytes(void *base, uint64_t size)
+{
+    volatile uint8_t *z = (volatile uint8_t *)base;
+    uint64_t n;
+    for (n = 0; n < size; n++)
+        z[n] = 0;
+}
+
+/* Abandon a VM whose frames are being unwound past (an exception or longjmp
+ * leaves the virtualized function): nothing can resume it, so its decrypted
+ * bytecode page, operand stack, guest register locals and the guest copy in
+ * the bridge context must not stay behind in dead stack memory. */
+static void dvm_x64_abandon(DaedalusVM *vm)
+{
+    DaedalusX64Context *context;
+    if (!vm)
+        return;
+    context = (DaedalusX64Context *)(uintptr_t)vm->x64_context;
+    if (context) {
+        dvm_x64_wipe_bytes(context->gpr, sizeof(context->gpr));
+        dvm_x64_wipe_bytes(context->xmm, sizeof(context->xmm));
+        context->rflags = 0;
+        context->vm_state = 0;
+    }
+    dvm_state_wipe(vm);
+}
+
+/* Language handler of daedalus_x64_run_guarded (the frame directly below the
+ * common bridge). Every exception that reaches it was raised inside the
+ * interpreter -- in practice a guest memory access -- because exceptions from
+ * native callees unwind through the call-out's machine frame instead.
+ *
+ * First pass: if guest code has run, publish the guest state into the
+ * bridge's unwind-visible block (nonvolatile slots + machine frame). The
+ * dispatcher unwinds the bridge frame right after this handler returns, so the
+ * next frame it sees is the original function at the faulting IP with the
+ * guest's RSP and nonvolatiles: its own unwind data and language handler
+ * (C++ destructors, GS check) apply exactly as for the native function. Before
+ * any guest instruction ran the block keeps its entry state (the caller).
+ * Unwind pass: wipe the abandoned VM. A first-pass filter that continues
+ * execution resumes the interpreter at the faulting access, i.e. retries the
+ * guest instruction, as the CPU would. */
+int dvm_x64_bridge_handler_impl(struct _EXCEPTION_RECORD *record,
+                                void *establisher_frame,
+                                struct _CONTEXT *context, void *dispatcher)
+{
+    static const uint32_t nonvolatile[8] = {
+        DVM_X64_RBX, DVM_X64_RBP, DVM_X64_RSI, DVM_X64_RDI,
+        DVM_X64_R12, DVM_X64_R13, DVM_X64_R14, DVM_X64_R15,
+    };
+    DaedalusX64Context *x64;
+    DaedalusVM *vm;
+    uint64_t *slots;
+    uint64_t rip_rva;
+    uint32_t i;
+
+    (void)context;
+    (void)dispatcher;
+    if (!record || !establisher_frame)
+        return ExceptionContinueSearch;
+    x64 = *(DaedalusX64Context **)((uint8_t *)establisher_frame +
+                                   DVM_X64_GUARD_CONTEXT_OFFSET);
+    if (!x64)
+        return ExceptionContinueSearch;
+    vm = (DaedalusVM *)(uintptr_t)x64->vm_state;
+    if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
+        dvm_x64_abandon(vm);
+        return ExceptionContinueSearch;
+    }
+    slots = (uint64_t *)(uintptr_t)x64->unwind_slots;
+    if (!vm || !slots)
+        return ExceptionContinueSearch;
+    rip_rva = dvm_x64_local_read(vm, DVM_X64_LOCAL_GUEST_RIP);
+    if (rip_rva == 0)
+        return ExceptionContinueSearch;
+    for (i = 0; i < 8u; i++)
+        slots[i] = dvm_x64_local_read(vm, nonvolatile[i] * 8u);
+    slots[8] = dvm_x64_local_read(vm, DVM_X64_LOCAL_IMAGE_BASE) + rip_rva;
+    slots[11] = dvm_x64_local_read(vm, DVM_X64_RSP * 8u);
+    return ExceptionContinueSearch;
+}
+
+/* Language handler of daedalus_x64_callout. Its machine frame sends the
+ * unwinder from a native callee straight to the original function frame, so
+ * the interpreter and bridge frames are never visited: on the unwind pass this
+ * handler wipes the copied argument area, the call-out request and the whole
+ * abandoned VM. */
+int dvm_x64_callout_handler_impl(struct _EXCEPTION_RECORD *record,
+                                 void *establisher_frame,
+                                 struct _CONTEXT *context, void *dispatcher)
+{
+    DaedalusX64Callout *frame;
+
+    (void)context;
+    (void)dispatcher;
+    if (!record || !establisher_frame ||
+            !(record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)))
+        return ExceptionContinueSearch;
+    dvm_x64_wipe_bytes(establisher_frame, DVM_X64_CALLOUT_COPY_BYTES);
+    frame = *(DaedalusX64Callout **)((uint8_t *)establisher_frame +
+                                     DVM_X64_CALLOUT_FRAME_PTR_OFFSET);
+    if (frame) {
+        DaedalusVM *vm = (DaedalusVM *)(uintptr_t)frame->vm_state;
+        dvm_x64_wipe_bytes(frame, sizeof(*frame));
+        dvm_x64_abandon(vm);
+    }
+    return ExceptionContinueSearch;
 }
 
 static void dvm_x64_export(const DaedalusVM *vm,
@@ -1363,6 +1481,7 @@ static void dvm_x64_export(const DaedalusVM *vm,
     context->rflags = flags;
     for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
         context->xmm[i] = vm->x64_xmm[i];
+    context->tail_target = dvm_x64_local_read(vm, DVM_X64_LOCAL_TAIL_TARGET);
 }
 
 int daedalus_vm_exec_x64(const uint8_t *program, uint32_t program_size,
@@ -1370,6 +1489,7 @@ int daedalus_vm_exec_x64(const uint8_t *program, uint32_t program_size,
                          const uint8_t *image_base)
 {
     DaedalusVM vm;
+    uint64_t saved_vm_state;
     int rc;
 
     if (!context || !image_base)
@@ -1380,7 +1500,12 @@ int daedalus_vm_exec_x64(const uint8_t *program, uint32_t program_size,
     }
 
     dvm_x64_import(&vm, context, image_base);
+    /* Published only while the VM runs (the bridge's exception handler reads
+       it); restored afterwards so a failed run leaves the context untouched. */
+    saved_vm_state = context->vm_state;
+    context->vm_state = (uint64_t)(uintptr_t)&vm;
     rc = dvm_run(&vm);
+    context->vm_state = saved_vm_state;
     if (rc == 0)
         dvm_x64_export(&vm, context);
     dvm_state_wipe(&vm);
@@ -1395,6 +1520,7 @@ int daedalus_vm_exec_x64_paged(const uint8_t *envelope,
                                const uint8_t *image_base)
 {
     DaedalusVM vm;
+    uint64_t saved_vm_state;
     int rc;
 
     if (!context || !image_base)
@@ -1405,7 +1531,12 @@ int daedalus_vm_exec_x64_paged(const uint8_t *envelope,
         return -1;
     }
     dvm_x64_import(&vm, context, image_base);
+    /* Published only while the VM runs (the bridge's exception handler reads
+       it); restored afterwards so a failed run leaves the context untouched. */
+    saved_vm_state = context->vm_state;
+    context->vm_state = (uint64_t)(uintptr_t)&vm;
     rc = dvm_run(&vm);
+    context->vm_state = saved_vm_state;
     if (rc == 0)
         dvm_x64_export(&vm, context);
     dvm_state_wipe(&vm);

@@ -30,6 +30,8 @@
 ; No relocations: the routine uses only RSP-/register-relative addressing.
 
 PUBLIC daedalus_x64_callout
+PUBLIC daedalus_x64_callout_handler
+EXTERN dvm_x64_callout_handler_impl:PROC
 
 CALLOUT_WINDOW_BYTES  EQU 2048
 
@@ -58,7 +60,15 @@ ENDIF
 
 .code
 
-daedalus_x64_callout PROC FRAME
+; Language-handler landing pad (called indirectly by the OS dispatcher). On
+; the unwind pass the C handler wipes the argument-area copies, the request
+; and the abandoned VM (stub/src/daedalus_vm.c).
+daedalus_x64_callout_handler PROC
+    endbr64
+    jmp     dvm_x64_callout_handler_impl
+daedalus_x64_callout_handler ENDP
+
+daedalus_x64_callout PROC FRAME:daedalus_x64_callout_handler
     ; Commit the pages this frame spans (ordered, read-only probes), then
     ; write the machine frame and the interpreter nonvolatiles below RSP and
     ; allocate. The unwind codes take effect only after the allocation, so a
@@ -204,5 +214,12 @@ co_scrub_done:
     add     rsp, CO_TOTAL
     ret
 daedalus_x64_callout ENDP
+
+IF CO_FRAME_PTR NE 4160
+    .ERR <CO_FRAME_PTR must match DVM_X64_CALLOUT_FRAME_PTR_OFFSET>
+ENDIF
+IF CO_SAVE NE 4096
+    .ERR <CO_OUT..CO_SAVE must match DVM_X64_CALLOUT_COPY_BYTES>
+ENDIF
 
 END

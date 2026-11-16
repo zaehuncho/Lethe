@@ -605,6 +605,87 @@ handler runs as-is. Recommended next round:
 
 ---
 
+## §11.4 Tier 1 landed (2026-11-16, r2/vm)
+
+All four §11.3 steps are done; the §3.1 shim/replay design is superseded. The
+original language handler runs unchanged against the real guest frame.
+
+**Frame presentation for faults inside the interpreter** (step 3, the
+prerequisite). The bridge thunk (`daedalus_x64_thunk.asm`) now has a presenter
+frame: its unwind codes are `UWOP_PUSH_MACHFRAME` plus `UWOP_SAVE_NONVOL` for
+all eight Win64 nonvolatiles, and the slots are initialized to the caller's
+state. The interpreter runs inside `daedalus_x64_run_guarded`, whose language
+handler (`dvm_x64_bridge_handler_impl`) runs first in `RtlDispatchException`
+(a lower frame's handler runs before the upper frame is unwound) and rewrites
+the slots with guest state: nonvolatiles from the VM locals, RIP =
+image base + `GUEST_RIP`, RSP = guest RSP. The lifter stores the RVA of every
+instruction that may fault into the `GUEST_RIP` local (512) before executing
+it (`_may_fault`: any memory operand that is not a proven in-frame stack slot,
+RIP-relative, or a fixed TEB offset). The unwinder therefore continues in the
+ORIGINAL function frame at the faulting instruction, exactly like native, and
+then into the real caller. With no published IP (a function that cannot
+fault) the slots keep the caller's state and the frame is skipped as before.
+
+**VM wipe on unwind** (work item 2). On the unwind pass the bridge handler and
+the call-out's handler (`dvm_x64_callout_handler_impl`) wipe the VM register
+locals, operand stack, the saved x64 context, and the call-out's argument copy.
+`tests/test_lifter_native_eh_runtime.py` scans dead stack for the VM's locals
+after the exception is caught (mutations removing either wipe are detected).
+
+**Acceptance** (`lifter/exception_policy.py`, used by discovery and by the
+packer's planner through `source_policy`): a handler-bearing function is
+accepted only when its handler can never resume inside the tombstoned body:
+
+| handler (identified by)                                   | accepted when                         |
+|-----------------------------------------------------------|---------------------------------------|
+| `__CxxFrameHandler4` (import thunk name)                  | FuncInfo4 has no try-block map, not a catch funclet |
+| `__GSHandlerCheck_EH4` (exact VS2022 code fingerprint, its FH4 call must reach the import) | same FuncInfo4 rule |
+| `__CxxFrameHandler3` (import)                             | zero try blocks                       |
+| `__GSHandlerCheck` (exact fingerprint incl. `__GSHandlerCheckCommon` and `__security_check_cookie`) | always (cookie check only) |
+| `__C_specific_handler` (import)                           | every scope has `JumpTarget == 0` (`__finally` only) |
+| anything else, UNWIND_INFO v3, CHAININFO                  | rejected                              |
+
+Further Tier-1 rules: no native call may target a frame-capturing import
+(`_setjmp*`, `_local_unwind`, `RtlUnwind*`, `RtlCaptureContext*`,
+`RtlRestoreContext`, `RtlVirtualUnwind`); in a handler-bearing function no
+native call may return straight into an epilogue (the unwinder's byte-pattern
+epilogue test would see INT3 tombstones instead and call a handler it skips
+natively); a handler-bearing function with an empty prolog may not fault at
+its entry (the tombstone's `E9` looks like a tail-jump epilogue); and in
+production the lift rejects any RIP-relative operand that points into the
+selected extent (a `_local_unwind`/`RtlUnwindEx` target or self-read would
+reach tombstones). The source RUNTIME_FUNCTION of every selected function that
+can call out, fault, or has a handler is retained.
+
+**Native proof**: `tests/test_native_virtualization_eh_corpus.py` builds a
+CRT-linked (/MD, /CETCOMPAT) C++/C program with destructor-only frames
+(/EHsc callee throw; /EHa in-VM access violation caught by `catch(...)`),
+`__GSHandlerCheck` and `__GSHandlerCheck_EH4` frames, and `__finally`-only
+frames (in-VM AV and callee SEH), packs it with the production packer, and
+requires byte-identical output to the original (destructor/finally order,
+`AbnormalTermination()`, catch results). A `try/catch` function is rejected.
+Disabling the bridge presentation makes the corpus fail. Both native
+harnesses run under user-mode CET shadow stacks (compatibility mode, enforced
+on the test machine).
+
+**Where the line is** (still rejected or not modeled):
+
+- Tier 2 (catch / `__except` continuation inside the virtualized function,
+  `_local_unwind`, setjmp/longjmp into it): rejected. On OrionNative only 6
+  handler-bearing functions are rejected by the handler rule itself.
+- CHAININFO fragments: rejected (work item 4).
+- A fault at an instruction the lifter proves cannot fault (in-frame stack
+  slot, RIP-relative image data, fixed TEB offset) presents the most recently
+  published IP; only a broken stack or a hostile page protection can cause it.
+- For a fault inside the interpreter, `ExceptionRecord->ExceptionAddress` and
+  the `ContextRecord` handed to vectored handlers, filters and handlers
+  describe the interpreter's faulting instruction, not the guest's; the
+  dispatcher's ControlPc/EstablisherFrame for every guest and caller frame are
+  native-equal. (Callee exceptions are unaffected: their records are native.)
+- #DE inside the VM is still a fail-fast HALT (DIV/IDIV are rejected).
+
+---
+
 ## §12 Cross-references
 
 - `lifter/x64_lifter.py` — current bail site

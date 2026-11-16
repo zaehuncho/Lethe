@@ -329,7 +329,9 @@ int main(int argc, char **argv)
         (DWORD64)(uintptr_t)&virtual_leaf, &image_base, NULL);
     if (!thunk_runtime)
         return 1;
-    if (thunk_runtime->EndAddress - thunk_runtime->BeginAddress != 40)
+    /* The record must stop before the shim's final tail `jmp [rsp+8]`. */
+    if (thunk_runtime->EndAddress - thunk_runtime->BeginAddress !=
+            {win64_thunk.THUNK_UNWIND_END_OFFSET})
         return 3;
     if (memcmp((const void *)(uintptr_t)(image_base + thunk_runtime->UnwindData),
                expected_unwind, sizeof(expected_unwind)) != 0)

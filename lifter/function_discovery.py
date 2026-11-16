@@ -19,9 +19,10 @@ from typing import Any, Sequence
 from iced_x86 import Decoder, FlowControl, Mnemonic, OpKind
 
 try:
-    from . import direct_control_flow, x64_lifter
+    from . import direct_control_flow, exception_policy, x64_lifter
 except ImportError:  # standalone tools/tests
     import direct_control_flow  # type: ignore
+    import exception_policy  # type: ignore
     import x64_lifter  # type: ignore
 
 try:
@@ -182,7 +183,6 @@ class FunctionDiscoveryReport:
             for item in self.candidates
             if (
                 item.exact_extent
-                and item.unwind_flags == 0
                 and item.liftable
                 and item.direct_control_proof_status == "passed"
             )
@@ -200,6 +200,7 @@ class _RuntimeRange:
     begin: int
     end: int
     unwind_flags: int
+    unwind_info_rva: int = 0
 
 
 @dataclass(frozen=True)
@@ -213,6 +214,7 @@ class _Extent:
     heuristic: bool
     unwind_flags: int
     unresolved_reason: str | None = None
+    unwind_info_rva: int = 0
 
 
 @dataclass(frozen=True)
@@ -291,7 +293,8 @@ def _runtime_ranges(parsed: Any, sections: Sequence[Any]) -> tuple[_RuntimeRange
         if begin < previous_end:
             raise FunctionDiscoveryError("runtime-function ranges overlap or are unsorted")
         _read_executable(sections, begin, end - begin, "runtime function")
-        result.append(_RuntimeRange(begin, end, flags))
+        result.append(_RuntimeRange(
+            begin, end, flags, int(getattr(record, "unwind_info_rva", 0) or 0)))
         previous_end = end
     return tuple(result)
 
@@ -561,6 +564,18 @@ def _strict_decode(
             None,
         )
     for instruction in instructions:
+        if instruction.mnemonic == Mnemonic.JMP:
+            # A top-level tail jump to another function (direct, or through
+            # an image pointer slot): the lift proves the frame is torn down
+            # and the direct-control proof requires an approved target.
+            try:
+                if x64_lifter._tail_exit_kind(instruction, rva, rva + len(code)):
+                    continue
+            except x64_lifter.LiftUnsupported as exc:
+                return (
+                    instructions, str(exc),
+                    UnsupportedInstruction(instruction.ip, str(instruction)),
+                )
         if instruction.mnemonic == Mnemonic.JMP or instruction.mnemonic in x64_lifter._CC:
             if instruction.op_kind(0) != OpKind.NEAR_BRANCH64:
                 return (
@@ -614,15 +629,24 @@ def _traceback_instruction(exc: BaseException) -> UnsupportedInstruction | None:
 
 
 def _lift_status(
-        extent: _Extent, sections: Sequence[Any]
+        extent: _Extent, sections: Sequence[Any], policy: Any = None,
 ) -> tuple[bool, str | None, UnsupportedInstruction | None]:
     if extent.unresolved_reason:
         return False, extent.unresolved_reason, None
     if extent.unwind_flags:
-        return False, (
-            "source runtime-function uses unsupported unwind flags "
-            + "|".join(_flag_names(extent.unwind_flags))
-        ), None
+        verdict = None
+        if policy is not None and extent.unwind_info_rva:
+            read, names, identifier = policy
+            verdict = exception_policy.classify_unwind(
+                read, extent.unwind_info_rva, names, identifier)
+        if verdict is None or not verdict.accepted:
+            # Early out before the (expensive) lift; tier1_rejection below
+            # re-applies the same verdict after the lift.
+            return False, (
+                "source runtime-function uses unsupported unwind flags "
+                + "|".join(_flag_names(extent.unwind_flags))
+                + (f": {verdict.reason}" if verdict is not None else "")
+            ), None
     if extent.size < 5:
         return False, "function is too small for a five-byte near-JMP entry patch", None
     try:
@@ -633,9 +657,16 @@ def _lift_status(
     if decode_error:
         return False, decode_error, decode_instruction
     try:
-        x64_lifter.analyze_internal_calls(code, base=extent.rva)
+        analysis = x64_lifter.analyze_internal_calls(code, base=extent.rva)
         assembly = x64_lifter.lift_function(code, base=extent.rva, strict_frame=True)
         daedalus_asm.assemble(assembly)
+        if policy is not None:
+            read, names, identifier = policy
+            reason = exception_policy.tier1_rejection(
+                read, names, identifier, extent.rva, extent.unwind_info_rva,
+                extent.unwind_flags, analysis, _instructions)
+            if reason:
+                raise x64_lifter.LiftUnsupported(reason)
     except (x64_lifter.LiftUnsupported, SyntaxError, ValueError) as exc:
         first = _traceback_instruction(exc)
         reason = f"whole-function lift rejected: {exc}"
@@ -774,6 +805,7 @@ def _build_extents(
         extents.append(_Extent(
             name, "+".join(source_parts), record.begin, record.end - record.begin,
             "runtime_function", True, False, record.unwind_flags,
+            unwind_info_rva=record.unwind_info_rva,
         ))
 
     for symbol in exports_by_rva.values():
@@ -848,9 +880,12 @@ def discover_functions(
     indexed_targets = sorted((t.target_rva, idx) for idx, t in enumerate(direct_transfers))
     target_keys = [target for target, _ in indexed_targets]
 
+    read = exception_policy.image_reader(sections)
+    names = exception_policy.import_names_of(parsed)
+    policy = (read, names, exception_policy.identifier_for(read, names))
     candidates = []
     for extent in extents:
-        liftable, rejection, first = _lift_status(extent, sections)
+        liftable, rejection, first = _lift_status(extent, sections, policy)
         internal_call_count = 0
         max_internal_call_depth = 0
         native_call_count = 0

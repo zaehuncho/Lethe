@@ -6,6 +6,11 @@
 ;   call daedalus_x64_enter_common
 ;   jmp  SHORT resume            ; exact two-byte instruction
 ;   dq   OFFSET descriptor       ; read through return_address + 2
+; resume: status 0 = return (add rsp,40; ret); 1 = fail fast; 2 = tail jump:
+;   the bridge left the target VA in the function's own home slot
+;   [entry RSP + 8]; the shim tears its frame down and, outside its unwind
+;   range, executes `jmp qword ptr [rsp + 8]` with every register and the
+;   stack exactly as the original `jmp` would leave them.
 ;
 ; At common entry the original target-function RSP is 48 bytes above RSP:
 ; return-to-shim (8) + shadow (32) + saved RFLAGS (8). The bridge captures all
@@ -22,13 +27,19 @@
 ; the bridge context, its saved nonvolatiles, or any interpreter frame. Native
 ; call-outs (daedalus_x64_callout.asm) run below the interpreter.
 ;
-; Two shim slots inside the guest area matter after entry and are handled here:
-;   * the return-to-shim address is copied at entry and rewritten before RET
-;     (the guest may have reused that stack slot);
-;   * this frame's unwind data is a UWOP_PUSH_MACHFRAME whose machine frame
-;     holds the caller's return address and the caller's RSP, so an exception
-;     raised inside the VM (for example a guest memory fault) unwinds straight
-;     to the caller without trusting any guest-owned slot.
+; Exceptions. This frame's unwind data is
+;   UWOP_SAVE_NONVOL x8 (slots U_RBX..U_R15) + UWOP_ALLOC + UWOP_PUSH_MACHFRAME
+; over an unwind-visible block that starts as the caller's state: the entry
+; nonvolatiles, the caller's return address and the caller's RSP. The VM runs in
+; daedalus_x64_run_guarded, a frame below this one whose language handler
+; (dvm_x64_bridge_handler_impl) rewrites the block with the guest state -- the
+; guest's nonvolatiles, the faulting guest instruction's VA and the guest RSP --
+; when an exception is raised inside the interpreter. The dispatcher unwinds
+; this frame right after that handler returns, so it continues in the ORIGINAL
+; function's frame at the faulting IP: that function's retained unwind data and
+; language handler (C++ destructors, GS checks) run exactly as natively. On the
+; unwind pass the same handler wipes the abandoned VM. The shim's return slot
+; is copied at entry and rewritten before RET (the guest may have reused it).
 ;
 ; XMM0-XMM5 are captured into the context and restored on exit: lifted code
 ; never touches vector state, so values passed to and returned from native
@@ -46,7 +57,10 @@ EXTERN daedalus_vm_exec_x64_paged:PROC
 IFDEF DVM_PLAIN_DESCRIPTOR_TEST_ONLY
 EXTERN daedalus_vm_exec_x64:PROC
 ENDIF
+EXTERN dvm_x64_bridge_handler_impl:PROC
 PUBLIC daedalus_x64_enter_common
+PUBLIC daedalus_x64_run_guarded
+PUBLIC daedalus_x64_bridge_handler
 
 DVM_DESCRIPTOR_VERSION_PLAIN EQU 3
 DVM_DESCRIPTOR_VERSION_PAGED EQU 4
@@ -74,8 +88,11 @@ CTX_R14             EQU CTX + 112
 CTX_R15             EQU CTX + 120
 CTX_RFLAGS          EQU CTX + 128
 CTX_XMM             EQU CTX + 136       ; XMM0..XMM5, 16 bytes each
+CTX_VM_STATE        EQU CTX + 232
+CTX_UNWIND_SLOTS    EQU CTX + 240
+CTX_TAIL_TARGET     EQU CTX + 248       ; DaedalusX64Context is 256 bytes
 
-SAVE_RBX            EQU CTX + 232
+SAVE_RBX            EQU CTX + 256
 SAVE_RBP            EQU SAVE_RBX + 8
 SAVE_RSI            EQU SAVE_RBX + 16
 SAVE_RDI            EQU SAVE_RBX + 24
@@ -84,8 +101,16 @@ SAVE_R13            EQU SAVE_RBX + 40
 SAVE_R14            EQU SAVE_RBX + 48
 SAVE_R15            EQU SAVE_RBX + 56
 RET_COPY            EQU SAVE_RBX + 64   ; private copy of the return-to-shim
-MACHFRAME           EQU RET_COPY + 8    ; RIP, CS, EFLAGS, RSP, SS
-PRIVATE_SIZE        EQU MACHFRAME + 40 + 8
+U_RBX               EQU RET_COPY + 8    ; unwind-visible nonvolatile slots
+U_RBP               EQU U_RBX + 8
+U_RSI               EQU U_RBX + 16
+U_RDI               EQU U_RBX + 24
+U_R12               EQU U_RBX + 32
+U_R13               EQU U_RBX + 40
+U_R14               EQU U_RBX + 48
+U_R15               EQU U_RBX + 56
+MACHFRAME           EQU U_RBX + 64      ; RIP, CS, EFLAGS, RSP, SS
+PRIVATE_SIZE        EQU MACHFRAME + 40 + 16
 FRAME_SIZE          EQU PRIVATE_SIZE + GUEST_RESERVE
 
 IF (FRAME_SIZE MOD 16) NE 8
@@ -94,11 +119,18 @@ ENDIF
 IF FRAME_SIZE GE 4096
     .ERR <daedalus_x64_enter_common frame needs more than one stack probe>
 ENDIF
+IF MACHFRAME NE U_RBX + 64
+    .ERR <unwind slots must precede the machine frame (DVM_X64_UNWIND_SLOT_COUNT)>
+ENDIF
 
 COMMON_RETURN       EQU FRAME_SIZE
 SHIM_STATUS         EQU FRAME_SIZE + 8
 SHIM_SAVED_RFLAGS   EQU FRAME_SIZE + 40
 ORIGINAL_ENTRY_RSP  EQU FRAME_SIZE + 48
+CALLER_HOME_SLOT    EQU FRAME_SIZE + 56 ; the function's own rcx home slot
+
+GUARD_FRAME         EQU 56              ; run_guarded: shadow, arg5, context
+GUARD_CONTEXT       EQU 40              ; == DVM_X64_GUARD_CONTEXT_OFFSET
 
 .code
 
@@ -110,10 +142,18 @@ ORIGINAL_ENTRY_RSP  EQU FRAME_SIZE + 48
 daedalus_x64_enter_common PROC FRAME
     endbr64
     ; Commit the frame's page (the frame is below one page), then build the
-    ; machine frame below RSP before allocating it: the unwind codes apply only
-    ; after the allocation and must always find a complete machine frame.
+    ; unwind-visible block below RSP before allocating it: the unwind codes
+    ; apply only after the allocation and must always find a complete block.
     ; Flags are free here; the shim already saved the caller's RFLAGS.
     test    QWORD PTR [rsp - FRAME_SIZE], rsp
+    mov     [rsp - FRAME_SIZE + U_RBX], rbx
+    mov     [rsp - FRAME_SIZE + U_RBP], rbp
+    mov     [rsp - FRAME_SIZE + U_RSI], rsi
+    mov     [rsp - FRAME_SIZE + U_RDI], rdi
+    mov     [rsp - FRAME_SIZE + U_R12], r12
+    mov     [rsp - FRAME_SIZE + U_R13], r13
+    mov     [rsp - FRAME_SIZE + U_R14], r14
+    mov     [rsp - FRAME_SIZE + U_R15], r15
     mov     [rsp - FRAME_SIZE + CTX_RAX], rax
     mov     rax, [rsp]
     mov     [rsp - FRAME_SIZE + RET_COPY], rax
@@ -131,6 +171,14 @@ daedalus_x64_enter_common PROC FRAME
     sub     rsp, FRAME_SIZE
     .pushframe
     .allocstack MACHFRAME
+    .savereg rbx, U_RBX
+    .savereg rbp, U_RBP
+    .savereg rsi, U_RSI
+    .savereg rdi, U_RDI
+    .savereg r12, U_R12
+    .savereg r13, U_R13
+    .savereg r14, U_R14
+    .savereg r15, U_R15
     .endprolog
 
     ; Capture the remaining GPRs (untouched so far) and XMM0-XMM5.
@@ -154,6 +202,9 @@ daedalus_x64_enter_common PROC FRAME
     movups  [rsp + CTX_XMM + 48], xmm3
     movups  [rsp + CTX_XMM + 64], xmm4
     movups  [rsp + CTX_XMM + 80], xmm5
+    mov     QWORD PTR [rsp + CTX_VM_STATE], 0
+    lea     rax, [rsp + U_RBX]
+    mov     [rsp + CTX_UNWIND_SLOTS], rax
 
     ; Private copies guarantee the bridge preserves Win64 nonvolatiles even if
     ; lifted bytecode writes their VM slots.
@@ -168,44 +219,26 @@ daedalus_x64_enter_common PROC FRAME
 
     ; The exact return address is the two-byte short jump. Its following qword
     ; is the generated function's descriptor pointer.
-    mov     r11, [rsp + RET_COPY]
-    mov     r11, [r11 + 2]
-    test    r11, r11
-    jz      dvm_enter_failed
-    cmp     DWORD PTR [r11], DVM_DESCRIPTOR_VERSION_PAGED
-    je      dvm_enter_paged
-IFDEF DVM_PLAIN_DESCRIPTOR_TEST_ONLY
-    cmp     DWORD PTR [r11], DVM_DESCRIPTOR_VERSION_PLAIN
-    jne     dvm_enter_failed
-
-    mov     edx, DWORD PTR [r11 + 4] ; program_size
-    mov     rcx, QWORD PTR [r11 + 8] ; program
-    lea     r8, [rsp + CTX]
-    mov     r9, QWORD PTR [r11 + 16] ; loader-relocated image base
-    test    r9, r9
-    jz      dvm_enter_failed
-    call    daedalus_vm_exec_x64
-    jmp     dvm_check_result
-ELSE
-    jmp     dvm_enter_failed
-ENDIF
-
-dvm_enter_paged:
-    mov     edx, DWORD PTR [r11 + 4] ; envelope_size (trusted outer section)
-    mov     rcx, QWORD PTR [r11 + 8] ; authenticated page envelope
-    lea     r8, [r11 + 16]           ; descriptor-bound expected program_id
-    lea     r9, [rsp + CTX]
-    mov     rax, QWORD PTR [r11 + 32] ; fifth arg: loader-relocated image base
-    test    rax, rax
-    jz      dvm_enter_failed
-    mov     QWORD PTR [rsp + 32], rax
-    call    daedalus_vm_exec_x64_paged
+    lea     rcx, [rsp + CTX]
+    mov     rdx, [rsp + RET_COPY]
+    mov     rdx, [rdx + 2]
+    call    daedalus_x64_run_guarded
 
 dvm_check_result:
     test    eax, eax
     jne     dvm_enter_failed
 
     mov     DWORD PTR [rsp + SHIM_STATUS], 0
+    ; A tail jump: the frame is torn down (guest RSP == entry RSP), so the
+    ; target goes into the function's own home slot -- caller-allocated space
+    ; the function and its tail callee own, whose contents are undefined at a
+    ; callee's entry -- and status 2 tells the shim to `jmp [rsp+8]` once its
+    ; frame is gone. Every register is restored exactly as for a return.
+    mov     rax, [rsp + CTX_TAIL_TARGET]
+    test    rax, rax
+    jz      dvm_restore_context
+    mov     [rsp + CALLER_HOME_SLOT], rax
+    mov     DWORD PTR [rsp + SHIM_STATUS], 2
     jmp     dvm_restore_context
 
 dvm_enter_failed:
@@ -248,5 +281,62 @@ dvm_restore_context:
     add     rsp, FRAME_SIZE
     ret
 daedalus_x64_enter_common ENDP
+
+; Language-handler landing pad (called indirectly by the OS dispatcher).
+daedalus_x64_bridge_handler PROC
+    endbr64
+    jmp     dvm_x64_bridge_handler_impl
+daedalus_x64_bridge_handler ENDP
+
+; int daedalus_x64_run_guarded(DaedalusX64Context *rcx, const descriptor *rdx)
+;
+; The frame that owns the language handler for faults raised inside the VM.
+; Returns the VM status (0 = success), or 1 for a missing/unknown descriptor.
+daedalus_x64_run_guarded PROC FRAME:daedalus_x64_bridge_handler
+    sub     rsp, GUARD_FRAME
+    .allocstack GUARD_FRAME
+    .endprolog
+    mov     [rsp + GUARD_CONTEXT], rcx
+    mov     r11, rdx
+    test    r11, r11
+    jz      dvm_guard_failed
+    cmp     DWORD PTR [r11], DVM_DESCRIPTOR_VERSION_PAGED
+    je      dvm_enter_paged
+IFDEF DVM_PLAIN_DESCRIPTOR_TEST_ONLY
+    cmp     DWORD PTR [r11], DVM_DESCRIPTOR_VERSION_PLAIN
+    jne     dvm_guard_failed
+
+    mov     r8, rcx                  ; context
+    mov     edx, DWORD PTR [r11 + 4] ; program_size
+    mov     rcx, QWORD PTR [r11 + 8] ; program
+    mov     r9, QWORD PTR [r11 + 16] ; loader-relocated image base
+    test    r9, r9
+    jz      dvm_guard_failed
+    call    daedalus_vm_exec_x64
+    jmp     dvm_guard_done
+ELSE
+    jmp     dvm_guard_failed
+ENDIF
+
+dvm_enter_paged:
+    mov     r9, rcx                  ; context
+    mov     edx, DWORD PTR [r11 + 4] ; envelope_size (trusted outer section)
+    mov     rcx, QWORD PTR [r11 + 8] ; authenticated page envelope
+    lea     r8, [r11 + 16]           ; descriptor-bound expected program_id
+    mov     rax, QWORD PTR [r11 + 32] ; fifth arg: loader-relocated image base
+    test    rax, rax
+    jz      dvm_guard_failed
+    mov     QWORD PTR [rsp + 32], rax
+    call    daedalus_vm_exec_x64_paged
+    jmp     dvm_guard_done
+
+dvm_guard_failed:
+    mov     eax, 1
+
+dvm_guard_done:
+    mov     QWORD PTR [rsp + GUARD_CONTEXT], 0
+    add     rsp, GUARD_FRAME
+    ret
+daedalus_x64_run_guarded ENDP
 
 END

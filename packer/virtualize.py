@@ -16,6 +16,7 @@ import struct
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
+from lifter import exception_policy
 from lifter import virtualization_plan as plan
 from lifter import win64_thunk
 
@@ -297,6 +298,24 @@ def _next_generated_rvas(parsed: pe_analyze.ParsedPE, function_count: int) -> tu
     return text_rva, data_rva
 
 
+def _source_policy(parsed: pe_analyze.ParsedPE):
+    """Tier-1 acceptance for the planner (lifter/exception_policy.py): a
+    language handler must be proven never to resume inside the tombstoned
+    function, no native call may target a frame-capturing import, and in a
+    handler-bearing function no native call may return straight into an
+    epilogue (the unwinder's epilogue detection reads the original bytes)."""
+    read = exception_policy.image_reader(parsed.sections)
+    names = exception_policy.import_names_of(parsed)
+    identifier = exception_policy.identifier_for(read, names)
+
+    def policy(spec, unwind_info_rva, unwind_flags, call_analysis, instructions):
+        return exception_policy.tier1_rejection(
+            read, names, identifier, spec.rva, unwind_info_rva, unwind_flags,
+            call_analysis, instructions)
+
+    return policy
+
+
 def _compile_manifest(
     parsed: pe_analyze.ParsedPE,
     specs: Sequence[plan.FunctionSpec],
@@ -372,6 +391,7 @@ def _compile_manifest(
         # ``thunk_rva - 8``. The reservation must agree with the text-region
         # sizing in ``_next_generated_rvas`` (both key off ``xfg_present``).
         reserve_xfg_hash_slots=xfg_present,
+        source_policy=_source_policy(parsed),
     )
     try:
         sizing = plan.compile_virtualization_manifest(
@@ -586,7 +606,11 @@ def _validate_function_artifacts(
             raise _fail(f"function {function.name!r} descriptor ABI is invalid")
     if function.unwind.unwind_info != win64_thunk.THUNK_UNWIND_INFO:
         raise _fail(f"function {function.name!r} unwind ABI is invalid")
-    if function.unwind.begin_rva != generated.rva or function.unwind.end_rva != generated.rva + generated.size:
+    if (
+        function.unwind.begin_rva != generated.rva
+        or function.unwind.end_rva
+        != generated.rva + win64_thunk.THUNK_UNWIND_END_OFFSET
+    ):
         raise _fail(f"function {function.name!r} unwind range is invalid")
 
     patch = function.target_entry_patch

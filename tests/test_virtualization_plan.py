@@ -152,11 +152,14 @@ def test_valid_local_branch_leaf_emits_complete_manifest() -> None:
     assert generated.size == win64_thunk.THUNK_CODE_SIZE
     assert function.cfg_target_rvas == (generated.rva,)
     assert function.unwind.unwind_info == win64_thunk.THUNK_UNWIND_INFO
+    # The record stops before the shim's final tail `jmp [rsp+8]`, which
+    # unwinds as a leaf (the frame is gone there).
     assert struct.unpack("<III", function.unwind.runtime_function) == (
         generated.rva,
-        generated.rva + generated.size,
+        generated.rva + win64_thunk.THUNK_UNWIND_END_OFFSET,
         function.unwind.unwind_info_rva,
     )
+    assert win64_thunk.THUNK_UNWIND_END_OFFSET < generated.size
     assert function.unwind.runtime_function_rva == (
         manifest.exception_table.generated[0].record_rva
     )
@@ -548,6 +551,90 @@ def test_selected_function_rejects_unsupported_source_unwind_flags(
             generated_data_rva=0x7000,
             source_exception_metadata=source,
         )
+
+
+def _handler_source(raw: bytes, flags: int) -> plan.SourceExceptionMetadata:
+    return plan.SourceExceptionMetadata(
+        0xA000,
+        (plan.SourceRuntimeFunction(0x1000, 0x1000 + len(raw), 0x6000, flags),),
+    )
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [plan.UNW_FLAG_UHANDLER, plan.UNW_FLAG_EHANDLER | plan.UNW_FLAG_UHANDLER],
+)
+def test_source_policy_admits_handlers_and_retains_the_source_record(flags) -> None:
+    raw = _leaf()
+    seen = []
+
+    def accept(spec, unwind_info_rva, unwind_flags, analysis, instructions):
+        seen.append((spec.name, unwind_info_rva, unwind_flags, len(instructions)))
+        return None
+
+    manifest = plan.compile_virtualization_manifest(
+        [plan.FunctionSpec("leaf", 0x1000, len(raw))],
+        _image(raw),
+        generated_text_rva=0x5000,
+        generated_data_rva=0x7000,
+        source_exception_metadata=_handler_source(raw, flags),
+        source_policy=accept,
+    )
+    assert seen == [("leaf", 0x6000, flags, 2)]
+    exception = manifest.exception_table
+    # The handler stays reachable: the original record (unwind info and
+    # language handler) is kept for the tombstoned range.
+    assert [record.begin_rva for record in exception.retained] == [0x1000]
+    assert exception.retained[0].unwind_info_rva == 0x6000
+    assert exception.removed == ()
+    assert manifest.functions[0].capabilities["exception_handlers_supported"] is True
+
+
+def test_source_policy_rejection_rejects_the_whole_function() -> None:
+    raw = _leaf()
+    with pytest.raises(plan.FunctionRejected, match="handler is not proven"):
+        plan.compile_virtualization_manifest(
+            [plan.FunctionSpec("leaf", 0x1000, len(raw))],
+            _image(raw),
+            generated_text_rva=0x5000,
+            generated_data_rva=0x7000,
+            source_exception_metadata=_handler_source(raw, plan.UNW_FLAG_UHANDLER),
+            source_policy=lambda *args: "handler is not proven resume-free",
+        )
+
+
+def test_source_policy_never_admits_chained_records() -> None:
+    raw = _leaf()
+    with pytest.raises(plan.FunctionRejected, match="CHAININFO"):
+        plan.compile_virtualization_manifest(
+            [plan.FunctionSpec("leaf", 0x1000, len(raw))],
+            _image(raw),
+            generated_text_rva=0x5000,
+            generated_data_rva=0x7000,
+            source_exception_metadata=_handler_source(raw, plan.UNW_FLAG_CHAININFO),
+            source_policy=lambda *args: None,
+        )
+
+
+def test_faultable_function_keeps_its_record_for_fault_presentation() -> None:
+    # A memory access through a pointer argument can fault inside the VM; the
+    # bridge then presents this frame at that instruction, which needs the
+    # function's own unwind data.
+    raw = _asm("sub rsp, 0x28; mov eax, dword ptr [rcx]; add rsp, 0x28; ret")
+    source = plan.SourceExceptionMetadata(
+        0xA000, (plan.SourceRuntimeFunction(0x1000, 0x1000 + len(raw), 0x6000),),
+    )
+    manifest = plan.compile_virtualization_manifest(
+        [plan.FunctionSpec("load", 0x1000, len(raw))],
+        _image(raw),
+        generated_text_rva=0x5000,
+        generated_data_rva=0x7000,
+        source_exception_metadata=source,
+        require_source_exception_metadata=True,
+    )
+    assert [record.begin_rva for record in manifest.exception_table.retained] == [0x1000]
+    assert manifest.exception_table.removed == ()
+    assert manifest.functions[0].capabilities["exception_handlers_supported"] is False
 
 
 def test_source_exception_ranges_reject_partial_unsorted_and_overlap() -> None:

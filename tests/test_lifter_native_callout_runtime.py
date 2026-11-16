@@ -63,25 +63,33 @@ def _slot_call(slot_index: int) -> str:
     return f"%%SLOT{slot_index}%%"
 
 
+def _slot_tail(slot_index: int) -> str:
+    """A top-level tail jump through pointer slot n (`jmp qword ptr [rip+d]`)."""
+    return f"%%TAIL{slot_index}%%"
+
+
 def _assemble_with_slots(source: str, slot_count: int) -> tuple[bytes, int]:
     """Assemble `source` at LIFT_BASE; each %%SLOTn%% becomes
     `call qword ptr [rip+disp]` aimed at pointer slot n placed (8-aligned)
     right after the code. Returns (code, slots_offset)."""
-    placeholder = ".byte 0xFF, 0x15, 0, 0, 0, 0"
     text = source
     for index in range(slot_count):
-        text = text.replace(_slot_call(index), placeholder)
+        text = text.replace(_slot_call(index), ".byte 0xFF, 0x15, 0, 0, 0, 0")
+        text = text.replace(_slot_tail(index), ".byte 0xFF, 0x25, 0, 0, 0, 0")
     draft, _ = _KS.asm(text, addr=LIFT_BASE)
     code = bytearray(draft)
     slots_offset = (len(code) + 7) & ~7
     calls = [
         ins for ins in Decoder(64, bytes(code), ip=LIFT_BASE)
-        if ins.mnemonic == Mnemonic.CALL and ins.op_kind(0) == OpKind.MEMORY
+        if ins.mnemonic in (Mnemonic.CALL, Mnemonic.JMP)
+        and ins.op_kind(0) == OpKind.MEMORY
     ]
     order = []
     remaining = source
-    while "%%SLOT" in remaining:
-        start = remaining.index("%%SLOT") + len("%%SLOT")
+    while "%%SLOT" in remaining or "%%TAIL" in remaining:
+        found = [remaining.find(tag) for tag in ("%%SLOT", "%%TAIL")]
+        begin = min(index for index in found if index >= 0)
+        start = begin + len("%%SLOT")
         end = remaining.index("%%", start)
         order.append(int(remaining[start:end]))
         remaining = remaining[end + 2:]
@@ -173,6 +181,36 @@ _FUNCTIONS = {
         f"{_slot_call(0)}; add rax, 5; add rsp, 0x28; ret",
         ["c_from_double"],
     ),
+    # Tail jumps: the frame is torn down, then control leaves for the callee,
+    # which returns straight to the original caller.
+    "fg": (
+        "push rbx; sub rsp, 0x20; mov rbx, rcx; lea rcx, [rbx+rdx*2]; "
+        "mov rdx, 0x77; add rsp, 0x20; pop rbx; "
+        f"{_slot_tail(0)}",
+        ["c_tail"],
+    ),
+    # Six arguments, two on the stack: swap pairs, including the caller-owned
+    # stack-argument slots, then tail-call c_sum6.
+    "fh": (
+        "sub rsp, 0x28; mov rax, rcx; mov rcx, rdx; mov rdx, rax; "
+        "mov rax, r8; mov r8, r9; mov r9, rax; add rsp, 0x28; "
+        "mov rax, [rsp+0x28]; mov r10, [rsp+0x30]; mov [rsp+0x28], r10; "
+        f"mov [rsp+0x30], rax; {_slot_tail(0)}",
+        ["c_sum6"],
+    ),
+    # The tail callee raises: the virtualized frame is already gone, so the
+    # exception unwinds from the callee straight to the caller.
+    "fi": (
+        "push rbx; sub rsp, 0x20; mov rbx, 0x999; add rsp, 0x20; pop rbx; "
+        f"{_slot_tail(0)}",
+        ["c_raise"],
+    ),
+    # Return on one path, tail jump on the other.
+    "fj": (
+        "sub rsp, 0x28; test rcx, rcx; jz skip; add rsp, 0x28; "
+        f"{_slot_tail(0)}; skip: mov eax, 0x55; add rsp, 0x28; ret",
+        ["c_tail"],
+    ),
 }
 
 
@@ -215,6 +253,7 @@ __declspec(noinline) uint64_t c_store(uint64_t *p) { *p = 0x1234; return 7; }
 __declspec(noinline) double c_half(uint64_t x) { return (double)x * 0.5; }
 __declspec(noinline) void c_raise(void) { RaiseException(0xE0001234u, 0, 0, NULL); }
 __declspec(noinline) uint64_t c_from_double(double x) { return (uint64_t)(x * 4.0); }
+__declspec(noinline) uint64_t c_tail(uint64_t a, uint64_t b) { return a * 3 + b; }
 
 %(PROGRAMS)s
 
@@ -230,6 +269,14 @@ uint64_t orig_fe(void);
 uint64_t virtual_fe(void);
 uint64_t orig_ff(double);
 uint64_t virtual_ff(double);
+uint64_t orig_fg(uint64_t, uint64_t);
+uint64_t virtual_fg(uint64_t, uint64_t);
+uint64_t orig_fh(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+uint64_t virtual_fh(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+uint64_t orig_fi(void);
+uint64_t virtual_fi(void);
+uint64_t orig_fj(uint64_t, uint64_t);
+uint64_t virtual_fj(uint64_t, uint64_t);
 int nv_probe(void *fn, uint64_t a, uint64_t b);
 void nv_probe_resume(void);
 
@@ -264,6 +311,7 @@ int main(void)
     uint64_t poison = 0;
 
     BIND(fa); BIND(fb); BIND(fc); BIND(fd); BIND(fe); BIND(ff);
+    BIND(fg); BIND(fh); BIND(fi); BIND(fj);
 
     for (i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
         if (virtual_fa(args[i][0], args[i][1], args[i][2], args[i][3])
@@ -276,6 +324,25 @@ int main(void)
     }
     if (virtual_fe() != orig_fe())
         return 40;
+    for (i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+        if (virtual_fg(args[i][0], args[i][1]) != orig_fg(args[i][0], args[i][1]))
+            return 90 + (int)i;
+        if (virtual_fh(args[i][0], args[i][1], args[i][2], args[i][3], 5, 6)
+                != orig_fh(args[i][0], args[i][1], args[i][2], args[i][3], 5, 6))
+            return 93 + (int)i;
+        if (virtual_fj(args[i][0] & 1, args[i][1]) != orig_fj(args[i][0] & 1, args[i][1]))
+            return 96 + (int)i;
+    }
+    /* Tail jumps keep every nonvolatile and the caller's frame exact. */
+    if (nv_probe((void *)(uintptr_t)&virtual_fg, 5, 6) != 0)
+        return 52;
+    if (nv_probe((void *)(uintptr_t)&virtual_fj, 0, 6) != 0
+            || nv_probe((void *)(uintptr_t)&virtual_fj, 1, 6) != 0)
+        return 53;
+    if (nv_probe((void *)(uintptr_t)&orig_fi, 0, 0) != 1)
+        return 62;
+    if (nv_probe((void *)(uintptr_t)&virtual_fi, 0, 0) != 1)
+        return 63;
     /* Normal return: every nonvolatile survives the virtualized call. */
     if (nv_probe((void *)(uintptr_t)&virtual_fa, 5, 6) != 0)
         return 50;
@@ -417,7 +484,7 @@ def test_native_callouts_match_original_functions(tmp_path: Path) -> None:
     for name, (source, slots) in _FUNCTIONS.items():
         code, slots_offset = _assemble_with_slots(source, len(slots))
         analysis = x64_lifter.analyze_internal_calls(code, base=LIFT_BASE)
-        assert len(analysis.external_calls) == len(slots)
+        assert len(analysis.external_calls) + len(analysis.tail_exits) == len(slots)
         program = daedalus_asm.assemble(
             x64_lifter.lift_function(code, base=LIFT_BASE, strict_frame=True))
         programs.append(
