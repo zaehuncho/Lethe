@@ -104,16 +104,18 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def pack(source: Path, stub: Path, out: Path, label: str) -> tuple[Path, float]:
+def pack(source: Path, stub: Path, out: Path, label: str,
+         tree: Path = bc.ROOT, extra: tuple[str, ...] = ()) -> tuple[Path, float]:
     packed_dir = out / "packed"
     packed_dir.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256((sha256(source) + sha256(stub)).encode()).hexdigest()[:12]
+    key = hashlib.sha256((sha256(source) + sha256(stub) + str(tree)
+                          + " ".join(extra)).encode()).hexdigest()[:12]
     target = packed_dir / f"{source.stem}.{label}.{key}.exe"
     if target.is_file():
         return target, 0.0
     started = time.perf_counter()
-    result = bc.run_measured([bc.python_exe(), bc.ROOT / "lethe.py",
-                              "--stub-path", stub, source, target], cwd=bc.ROOT)
+    result = bc.run_measured([bc.python_exe(), tree / "lethe.py",
+                              "--stub-path", stub, *extra, source, target], cwd=tree)
     elapsed = time.perf_counter() - started
     if result.exit_code != 0 or not target.is_file():
         raise bc.BenchError(
@@ -177,6 +179,11 @@ def main(argv: list[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stub", action="append", required=True,
                         help="LABEL=PATH; repeatable")
+    parser.add_argument("--tree", action="append", default=[],
+                        help="LABEL=DIR: pack that label with another repository tree")
+    parser.add_argument("--pack-args", action="append", default=[],
+                        help="LABEL=ARGS: extra lethe.py options for that label, "
+                             "space-separated (e.g. 'm-mg=--memory-guard')")
     parser.add_argument("--inputs", default="probe-small,probe-8m,probe-64m,gh,node")
     parser.add_argument("--runs", type=int, default=25)
     parser.add_argument("--runs-large", type=int, default=9,
@@ -208,8 +215,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise bc.BenchError(f"unknown input {name}")
             variants = [Variant("original", source, run_args)]
             pack_seconds = {}
+            trees = dict(item.split("=", 1) for item in args.tree)
+            extras = {label: tuple(value.split()) for label, value in
+                      (item.split("=", 1) for item in args.pack_args)}
             for label, stub in stubs:
-                packed, seconds = pack(source, stub, out, label)
+                packed, seconds = pack(source, stub, out, label,
+                                       Path(trees.get(label, bc.ROOT)).resolve(),
+                                       extras.get(label, ()))
                 pack_seconds[label] = seconds
                 variants.append(Variant(label, packed, run_args))
             reference = run_variant(variants[0], None)
