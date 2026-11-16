@@ -1,7 +1,7 @@
 """Pin the paged VM's instruction-length table to the assembler's ISA.
 
 stub/src/daedalus_vm.c (dvm_fetch_length) decides whether an instruction near
-the end of an authenticated 256-byte page really spans into the next page.  A
+the end of an authenticated bytecode page really spans into the next page.  A
 length that is too SHORT would make a handler read operand bytes that were
 never fetched, so every base-ISA entry must equal 1 + operand width from
 daedalus_asm.OPCODES and shuffle_opcodes.CANONICAL_OPCODES, and every opcode

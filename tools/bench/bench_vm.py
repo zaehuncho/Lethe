@@ -14,14 +14,21 @@ Measured per variant (median of ``--repeats`` samples):
 * ``gcm_decrypt_mbps``     AES-256-GCM authenticate+decrypt, 4 MiB, 100 B AAD
 * ``gcm_reject_256B_ns``   authenticate-and-reject one 256 B page (tag fails)
 * ``sha256_mbps`` / ``hkdf_44B_ns``
-* VM programs (sealed with 256 B pages, like packer/virtualize.py):
+* VM programs (sealed with 256 B pages, the round-1 packer page size, to
+  keep the page-crossing programs comparable across rounds):
   ``halt`` (fixed entry/exit cost), ``loop`` with 1k and 10k iterations of a
   9-instruction body placed inside one page, ``false_straddle`` (body inside
   page 0 but the 9-byte fetch window of its last two instructions crosses into
   page 1) and ``straddle`` (body crosses the page boundary).
 
-Derived: per-VM-instruction cost, and extra cost per loop iteration caused by
-page crossings.
+* Page-size sweep (``--page-sizes``, default 256,512,1024,2048):
+  ``entry_full`` (entry/exit plus one full page open), ``straight_3k``
+  (3,000+ bytes of straight-line code: every page opened once) and
+  ``loop_590`` (200 iterations of a ~590-byte loop body, the size of a lifted
+  5-instruction x64 loop).
+
+Derived: per-VM-instruction cost, extra cost per loop iteration caused by page
+crossings, and per page size the entry, straight-line and wide-loop costs.
 
     python tools/bench/bench_vm.py --variant base=HEAD --variant opt=WORKTREE
 """
@@ -159,6 +166,69 @@ def programs() -> dict[str, tuple[bytes, int]]:
     return result
 
 
+PAIR = "    push_imm8 1\n    pop\n"          # 3 bytes, 2 instructions
+
+
+def entry_full_program() -> bytes:
+    """HALT first, then padding to a 4096-byte plaintext, so page 0 is a full
+    page at every page size: per-call cost = entry/exit + one full page open."""
+    head = halt_program()
+    return head + bytes([0x01]) * (4096 - len(head))
+
+
+def straight_program(pairs: int) -> bytes:
+    """Straight-line code, ``pairs`` x (push_imm8; pop): every page of it is
+    opened exactly once per call."""
+    return assemble(".code\n" + PAIR * pairs + f"""
+    local_addr 0
+    push_imm64 {MARKER}
+    store64
+    push_imm8 0
+    halt
+""")
+
+
+def wide_loop_program(iterations: int, pairs: int) -> bytes:
+    """A loop whose body is about ``3 * pairs + 20`` bytes, like a lifted x64
+    loop of a few instructions (round 1: 586 B for a 5-instruction loop)."""
+    return assemble(f"""
+.code
+    local_addr 600
+    push_imm32 {iterations}
+    store64
+loop:
+""" + PAIR * pairs + f"""
+    local_addr 600
+    local_addr 600
+    load64
+    push_imm8 1
+    sub
+    store64
+    local_addr 600
+    load64
+    jnz loop
+    local_addr 0
+    push_imm64 {MARKER}
+    store64
+    push_imm8 0
+    halt
+""")
+
+
+SWEEP_STRAIGHT_PAIRS = 1000          # 3,000+ bytes
+SWEEP_LOOP_PAIRS = 190               # ~590-byte loop body
+SWEEP_LOOP_ITERATIONS = 200
+
+
+def sweep_programs() -> dict[str, tuple[bytes, int]]:
+    """Page-size sweep set (sealed at every --page-sizes value)."""
+    return {
+        "entry_full": (entry_full_program(), 1000),
+        "straight_3k": (straight_program(SWEEP_STRAIGHT_PAIRS), 200),
+        "loop_590": (wide_loop_program(SWEEP_LOOP_ITERATIONS, SWEEP_LOOP_PAIRS), 3),
+    }
+
+
 def crypto_vector(out: Path) -> Path:
     path = out / "gcm_vector.bin"
     if path.is_file():
@@ -192,6 +262,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--variant", action="append", required=True,
                         help="LABEL=REF with REF a git revision or WORKTREE")
     parser.add_argument("--repeats", type=int, default=15)
+    parser.add_argument("--page-sizes", default="256,512,1024,2048",
+                        help="page sizes for the sweep programs (entry_full, "
+                             "straight_3k, loop_590)")
     parser.add_argument("--out", type=Path, default=bc.DEFAULT_OUT)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--json", type=Path)
@@ -202,13 +275,18 @@ def main(argv: list[str] | None = None) -> int:
         out.mkdir(parents=True, exist_ok=True)
         vector = crypto_vector(out)
         progs = programs()
+        page_sizes = [int(item) for item in args.page_sizes.split(",") if item.strip()]
         prog_dir = out / "vm_programs"
         prog_dir.mkdir(exist_ok=True)
         files = {}
-        for index, (name, (plain, calls)) in enumerate(progs.items()):
+        sealed = [(name, plain, calls, 256) for name, (plain, calls) in progs.items()]
+        for page_size in page_sizes:
+            sealed += [(f"{name}@{page_size}", plain, calls, page_size)
+                       for name, (plain, calls) in sweep_programs().items()]
+        for index, (name, plain, calls, page_size) in enumerate(sealed):
             program_id = bytes([index + 1]) * 16
             envelope = bytecode_pages.seal_program(
-                plain, KEY, program_id=program_id, page_size=256,
+                plain, KEY, program_id=program_id, page_size=page_size,
                 salt=bytes([0x33]) * 16)
             (prog_dir / f"{name}.dvpg").write_bytes(envelope)
             (prog_dir / f"{name}.bin").write_bytes(plain)
@@ -250,6 +328,18 @@ def main(argv: list[str] | None = None) -> int:
                     "straddle_extra_ns_per_iter":
                         (med["straddle_200"][mode] - med["halt"][mode]) / 200
                         - base_iter,
+                }
+            for page_size in page_sizes:
+                entry = med[f"entry_full@{page_size}"]["paged"]
+                derived[f"page{page_size}"] = {
+                    "entry_with_full_page_ns": entry,
+                    "straight_3k_call_ns": med[f"straight_3k@{page_size}"]["paged"],
+                    "loop_590_ns_per_iter":
+                        (med[f"loop_590@{page_size}"]["paged"] - med["halt"]["paged"])
+                        / SWEEP_LOOP_ITERATIONS,
+                    "loop_590_unpaged_ns_per_iter":
+                        (med[f"loop_590@{page_size}"]["plain"] - med["halt"]["plain"])
+                        / SWEEP_LOOP_ITERATIONS,
                 }
             for mode, values in derived.items():
                 print(f"  derived[{mode}] " + "  ".join(
