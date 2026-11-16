@@ -36,8 +36,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--emit-selection-manifest", metavar="PATH",
-        help=("write a starter manifest of liftable exact non-handler ranges; "
-              "never invokes the packer"),
+        help=("write a starter manifest of every liftable exact range (Tier-1 "
+              "handler-bearing functions included); never invokes the packer. "
+              "tools/virtualization_select.py ranks, filters and validates a "
+              "ready selection"),
     )
     return parser
 

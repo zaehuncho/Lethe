@@ -22,6 +22,7 @@ inside the tombstoned function), and stays native.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -532,6 +533,124 @@ def test_exceptions_through_virtualized_frames_match_original(monkeypatch) -> No
             assert packed_run.returncode == original_run.returncode, packed_run.stderr
             assert packed_run.stdout == original_run.stdout
             assert packed_run.stderr == original_run.stderr
+    finally:
+        if (
+            work.parent == root
+            and work.name.startswith(".native_vm_eh_corpus_")
+            and work.exists()
+        ):
+            shutil.rmtree(work)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native loader is Windows-only")
+def test_selection_tool_output_packs_and_matches_original(monkeypatch, tmp_path) -> None:
+    """Work item 6 end to end: the selection tool, with its default filters,
+    picks every eligible function of the whole CRT-linked program (CRT startup
+    and helpers included), and packing exactly its emitted arguments yields a
+    program whose output is identical to the original."""
+    if os.environ.get(corpus._RUN_GATE) != "1":
+        pytest.skip(f"set {corpus._RUN_GATE}=1 to run the native virtualization corpus")
+    pytest.importorskip("lief")
+    if not shutil.which("cmake") or not corpus._visual_studio_available():
+        pytest.skip("CMake + the Visual Studio C/C++ x64 toolchain are required")
+    import lethe
+    from lifter import selection
+    from tools import virtualization_select
+
+    root = ROOT.resolve()
+    work = Path(tempfile.mkdtemp(prefix=".native_vm_eh_corpus_", dir=root)).resolve()
+    if work.parent != root or not work.name.startswith(".native_vm_eh_corpus_"):
+        pytest.fail(f"native corpus directory escaped repository root: {work}")
+    try:
+        source = _build_fixture(work)
+        original_run = corpus._run(source)
+        assert original_run.stdout == _EXPECTED_STDOUT
+
+        selection_json = tmp_path / "selection.json"
+        args_file = tmp_path / "args.txt"
+        assert virtualization_select.main([
+            str(source), "--output", str(selection_json),
+            "--emit-args", str(args_file),
+        ]) == 0
+        document = json.loads(selection_json.read_text(encoding="utf-8"))
+        selected = {item["name"]: item for item in document["ranking"]}
+        # The hand-picked exception corpus is part of the default selection,
+        # the catch function is not, and wrappers were filtered.
+        for name in (*_SELECTED, *_TAIL_CALLS):
+            assert name in selected, name
+        assert "?vm_try_catch@@YAHH@Z" not in selected
+        assert len(selected) > len(_SELECTED) + len(_TAIL_CALLS)   # CRT code too
+        assert document["cost"]["sealed_envelope_bytes"] > 0
+        assert any(item["reason"].startswith("one-call wrapper")
+                   for item in document["excluded"])
+
+        # Feed the emitted arguments through the packer CLI's own parsers.
+        lines = args_file.read_text(encoding="utf-8").splitlines()
+        functions, tails = [], []
+        for flag, value in zip(lines[0::2], lines[1::2]):
+            if flag == "--virtualize-function":
+                functions.append(lethe._virtualization_spec(value))
+            else:
+                assert flag == "--virtualization-tail-exit"
+                tails.append(lethe._virtualization_tail_exit(value))
+        assert len(functions) == len(selected)
+
+        parsed = pe_analyze.analyze_pe(str(source))
+        specs = tuple(virtualization_plan.FunctionSpec(*item) for item in functions)
+        proof = direct_control_flow.analyze_direct_control_flow(
+            parsed, specs, production=False,
+            tail_exit_policy=direct_control_flow.TailExitPolicy(tuple(
+                direct_control_flow.TailExitApproval(*item) for item in tails)),
+        )
+        assert {(gap.rva, gap.size) for gap in proof.coverage_gaps} == {
+            (gap["rva"], gap["size"])
+            for gap in document["coverage_gaps_requiring_acknowledgement"]}
+
+        stub = corpus._build_stub(work)
+        captured = {}
+        materialize = virtualize.materialize_selected_functions
+
+        def capture_materialization(*args, **kwargs):
+            result = materialize(*args, **kwargs)
+            captured["result"] = result
+            return result
+
+        monkeypatch.setattr(
+            virtualize, "materialize_selected_functions", capture_materialization)
+        monkeypatch.setenv(corpus._VIRTUALIZATION_GATE, "1")
+        packed = work / "vm_eh.selected.exe"
+        result = orchestrator.pack_file(
+            str(source),
+            orchestrator.PackOptions(
+                output_path=str(packed),
+                is_dll=False,
+                stub_path=str(stub),
+                virtualization_specs=tuple(
+                    orchestrator.VirtualizationSpec(*item) for item in functions),
+                virtualization_gap_acknowledgements=tuple(
+                    orchestrator.VirtualizationGapAcknowledgement(
+                        gap.rva, gap.size,
+                        "exact first-party native EH corpus executable gap")
+                    for gap in proof.coverage_gaps),
+                virtualization_tail_exit_approvals=tuple(
+                    orchestrator.VirtualizationTailExitApproval(*item) for item in tails),
+                acknowledge_unproven_indirect_targets=True,
+            ),
+            lambda _line: None,
+        )
+        assert result.ok, result.error
+        manifest = captured["result"].manifest
+        assert len(manifest.functions) == len(functions)
+        # The planner's exact generated sizes are what the tool reported.
+        assert manifest.generated_data_size == document["cost"]["generated_data_bytes"]
+        assert manifest.generated_text_size == document["cost"]["generated_text_bytes"]
+
+        for _ in range(3):
+            packed_run = corpus._run(packed)
+            assert packed_run.returncode == original_run.returncode, packed_run.stderr
+            assert packed_run.stdout == original_run.stdout
+            assert packed_run.stderr == original_run.stderr
+        assert isinstance(selection.SELECTION_VERSION, int)
     finally:
         if (
             work.parent == root

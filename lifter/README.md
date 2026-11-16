@@ -155,6 +155,27 @@ else + a **differential oracle** that proves every lift correct.
     `oracle.check_function_exits`; native: call-out harness cases fg-fj and the
     packed EH corpus (`vm_tail`, `vm_tail_import`).
 
+## Choosing what to virtualize
+
+`tools/virtualization_select.py IN.exe --output sel.json --emit-args args.txt`
+(`lifter/selection.py`) ranks every eligible function (exact runtime range,
+liftable, no direct edge into its interior) by the work it contains, skips
+functions under `--min-size` (16) bytes and one-call wrappers (frame and
+argument plumbing around a single call or tail jump) unless
+`--include-wrappers`, leaves `--hot-list` functions native, and honours
+`--include`/`--exclude` (name globs or `0x` RVAs; exclude wins, include forces
+past the default filters). `--limit` and `--max-bytecode` cap the selection.
+The final set is validated by the production planner (`packer/virtualize.py`
+configuration: DIR64, exception metadata, Tier-1 policy, lift) and the
+whole-selection direct-control proof; anything rejected is dropped with its
+reason. Output: the packer arguments (`--virtualize-function` and the exact
+`--virtualization-tail-exit` approvals), per-function bytecode and sealed
+envelope size, the planner's exact generated text/data size, the exclusions,
+and the coverage gaps the owner still has to acknowledge with
+`--virtualization-gap`. End-to-end proof:
+`test_selection_tool_output_packs_and_matches_original` (the whole CRT-linked
+corpus, CRT startup included, packed from the tool's arguments).
+
 Still **bails** (left native — correctness over coverage): indirect
 (`call reg`, `call [reg]`), recursive, over-depth, or context-ambiguous
 `call`/`ret` graphs; conditional jumps leaving the extent (chained

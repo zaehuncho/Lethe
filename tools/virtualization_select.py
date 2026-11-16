@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Rank a PE's liftable functions and emit a ready virtualization selection.
+
+Read-only: the input is never modified and the packer is never invoked. The
+selection is validated with the packer's own planner and direct-control proof
+(lifter/selection.py). Outputs:
+
+* ``--output PATH``: JSON with the functions, the tail-exit approvals, the
+  ranking with per-function bytecode cost, the exclusions with reasons, the
+  coverage gaps the owner must acknowledge, and ``cli_arguments``;
+* ``--emit-args PATH``: the packer arguments, one per line, e.g.
+  ``python lethe.py in.exe out.exe ... @(Get-Content PATH)`` in PowerShell.
+
+Filters: ``--include``/``--exclude`` take a function name glob (fnmatch, case
+sensitive) or an exact ``0x`` RVA and repeat; ``--exclude`` always wins and
+``--include`` forces a liftable function past the size, wrapper and hot
+filters. ``--hot-list FILE`` names performance-critical functions (one token
+per line, ``#`` comments) that stay native unless included.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from lifter import selection  # noqa: E402
+from packer import pe_analyze  # noqa: E402
+
+
+def _nonnegative(value: str) -> int:
+    parsed = int(value, 0)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return parsed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Rank liftable functions and emit a ready --virtualize-function selection")
+    parser.add_argument("input", help="unmanaged AMD64 PE to inspect")
+    parser.add_argument("--map", dest="map_path", help="optional MSVC linker MAP")
+    parser.add_argument("--output", help="write the JSON selection here")
+    parser.add_argument("--emit-args", metavar="PATH",
+                        help="write the packer arguments, one per line")
+    parser.add_argument("--include", action="append", default=[], metavar="TOKEN",
+                        help="name glob or 0x RVA to force in (repeatable)")
+    parser.add_argument("--exclude", action="append", default=[], metavar="TOKEN",
+                        help="name glob or 0x RVA to leave native (repeatable)")
+    parser.add_argument("--hot-list", metavar="FILE",
+                        help="performance-critical functions to leave native")
+    parser.add_argument("--min-size", type=_nonnegative,
+                        default=selection.DEFAULT_MIN_SIZE,
+                        help="skip functions smaller than this many bytes")
+    parser.add_argument("--max-size", type=_nonnegative, default=None,
+                        help="skip functions larger than this many bytes")
+    parser.add_argument("--include-wrappers", action="store_true",
+                        help="keep one-call wrappers (skipped by default)")
+    parser.add_argument("--limit", type=_nonnegative, default=None,
+                        help="select at most this many functions (best first)")
+    parser.add_argument("--max-bytecode", type=_nonnegative, default=None,
+                        metavar="BYTES",
+                        help="stop when the sealed bytecode would exceed BYTES")
+    parser.add_argument("--top", type=_nonnegative, default=20,
+                        help="rows of the ranking to print")
+    return parser
+
+
+def _read_tokens(path: str) -> tuple[str, ...]:
+    tokens = []
+    with open(path, "r", encoding="utf-8-sig") as stream:
+        for line in stream:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                tokens.append(line)
+    return tuple(tokens)
+
+
+def _same_path(left: str, right: str) -> bool:
+    return os.path.normcase(os.path.realpath(os.path.abspath(left))) == \
+        os.path.normcase(os.path.realpath(os.path.abspath(right)))
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        for path in (args.output, args.emit_args):
+            if path and _same_path(args.input, path):
+                raise ValueError("selection output must not overwrite the inspected PE")
+        parsed = pe_analyze.analyze_pe(args.input)
+        map_text = None
+        if args.map_path:
+            with open(args.map_path, "r", encoding="utf-8-sig") as stream:
+                map_text = stream.read()
+        options = selection.SelectionOptions(
+            min_size=args.min_size,
+            max_size=args.max_size,
+            include=tuple(args.include),
+            exclude=tuple(args.exclude),
+            hot=_read_tokens(args.hot_list) if args.hot_list else (),
+            include_wrappers=args.include_wrappers,
+            limit=args.limit,
+            max_envelope_bytes=args.max_bytecode,
+        )
+        result = selection.select_functions(
+            parsed, options=options, map_text=map_text, image_path=args.input)
+        document = result.to_dict()
+        if args.output:
+            with open(args.output, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+        if args.emit_args:
+            with open(args.emit_args, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write("\n".join(result.cli_arguments()) + "\n")
+        cost = document["cost"]
+        stats = document["statistics"]
+        print(f"candidates {stats['candidates']}  liftable {stats['liftable']}  "
+              f"selected {stats['selected']}  excluded {stats['excluded']}")
+        print(f"bytecode {cost['program_bytes']} B  sealed {cost['sealed_envelope_bytes']} B "
+              f"(page {cost['page_size']})  generated text {cost['generated_text_bytes']} B  "
+              f"data {cost['generated_data_bytes']} B  total +{cost['total_added_bytes']} B")
+        print(f"tail-exit approvals {len(document['tail_exit_approvals'])}  "
+              f"coverage gaps to acknowledge "
+              f"{len(document['coverage_gaps_requiring_acknowledgement'])}")
+        for row in document["ranking"][:args.top]:
+            print(f"  {row['score']:6d}  0x{row['rva']:08X} {row['size']:6d} B  "
+                  f"{row['envelope_bytes']:6d} B  {row['handler']:<22} {row['name']}")
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

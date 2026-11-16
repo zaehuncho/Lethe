@@ -1,0 +1,135 @@
+"""Selection tool contracts (lifter/selection.py, tools/virtualization_select.py).
+
+The end-to-end proof -- select from a real MSVC binary with the default
+filters, pack exactly the emitted selection with the production packer, and
+compare the packed program's output with the original -- is
+tests/test_native_virtualization_eh_corpus.py::
+test_selection_tool_output_packs_and_matches_original.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+pytest.importorskip("iced_x86")
+pytest.importorskip("keystone")
+
+from iced_x86 import Decoder  # noqa: E402
+from keystone import KS_ARCH_X86, KS_MODE_64, Ks  # noqa: E402
+
+import lethe  # noqa: E402
+from lifter import selection  # noqa: E402
+from tools import virtualization_select  # noqa: E402
+
+_KS = Ks(KS_ARCH_X86, KS_MODE_64)
+
+
+def _decode(source: str):
+    encoded, _ = _KS.asm(source, addr=0x1000)
+    return list(Decoder(64, bytes(encoded), ip=0x1000))
+
+
+@pytest.mark.parametrize(
+    ("token", "name", "rva", "expected"),
+    [
+        ("0x1200", "anything", 0x1200, True),
+        ("0X1200", "anything", 0x1201, False),
+        ("Init*", "InitWorld", 0x10, True),
+        ("init*", "InitWorld", 0x10, False),          # case sensitive
+        ("?vm_*@@*", "?vm_tail@@YAHH@Z", 0x10, True),
+        ("sub_0000????", "sub_00001000", 0x1000, True),
+    ],
+)
+def test_filter_tokens_are_exact_rvas_or_case_sensitive_globs(token, name, rva, expected):
+    assert selection.matches(token, name, rva) is expected
+
+
+def test_plumbing_is_frame_and_argument_shuffling_only():
+    plumbing = _decode(
+        "push rbx; sub rsp, 0x20; mov rbx, rcx; mov rcx, rdx; mov edx, 5; "
+        "lea r8, [rsp+0x30]; mov [rsp+0x28], rax; mov rax, [rsp+0x28]; "
+        "xor r9d, r9d; movzx eax, cl; call 0x9000; add rsp, 0x20; pop rbx; ret")
+    assert all(selection.is_plumbing(ins) for ins in plumbing)
+    work = _decode("add rax, rcx; imul rax, rdx; cmp rax, 5; mov [rcx], rax; "
+                   "mov rax, [rcx+8]; xor eax, ecx; shl rax, 3")
+    assert not any(selection.is_plumbing(ins) for ins in work)
+
+
+def test_cli_names_are_unique_and_parse_with_the_packer_cli():
+    used: set[str] = set()
+    names = [
+        selection._cli_name("Init", 0x1000, used),
+        selection._cli_name("Init", 0x2000, used),
+        selection._cli_name("ns::Type::method", 0x3000, used),
+        selection._cli_name("x" * 200, 0x4000, used),
+    ]
+    assert len(set(names)) == 4
+    for name, rva in zip(names, (0x1000, 0x2000, 0x3000, 0x4000)):
+        parsed = lethe._virtualization_spec(f"{name}:0x{rva:X}:0x20")
+        assert parsed == (name, rva, 0x20)
+
+
+def test_tool_writes_json_and_argument_file(monkeypatch, tmp_path):
+    input_path = tmp_path / "input.exe"
+    input_path.write_bytes(b"input remains unchanged")
+    hot = tmp_path / "hot.txt"
+    hot.write_text("# perf-critical\nFrameTick\n0x4000  # by RVA\n", encoding="utf-8")
+    seen = {}
+
+    def fake_select(parsed, *, options, map_text, image_path):
+        seen["options"] = options
+        result = selection.SelectionResult(image_path=image_path, page_size=256)
+        result.selected.append(selection.SelectedFunction(
+            "Work", "Work", 0x1000, 0x80, 40, 10, 2, 0, 1, "__CxxFrameHandler4",
+            300, 420))
+        result.tail_approvals.append(selection.TailApproval(
+            0x1000, 0x107B, 0x2000, "selection tool: proven top-level tail call"))
+        result.excluded.append(selection.Exclusion("Tiny", 0x3000, 8, "smaller than 16 bytes"))
+        result.generated_text_bytes = 64
+        result.generated_data_bytes = 512
+        return result
+
+    monkeypatch.setattr(virtualization_select.pe_analyze, "analyze_pe",
+                        lambda path: SimpleNamespace(path=path))
+    monkeypatch.setattr(virtualization_select.selection, "select_functions", fake_select)
+    output = tmp_path / "selection.json"
+    args_file = tmp_path / "args.txt"
+    rc = virtualization_select.main([
+        str(input_path), "--output", str(output), "--emit-args", str(args_file),
+        "--hot-list", str(hot), "--exclude", "Debug*", "--include", "0x5000",
+        "--min-size", "32", "--limit", "10", "--max-bytecode", "0x10000",
+    ])
+    assert rc == 0
+    assert input_path.read_bytes() == b"input remains unchanged"
+    options = seen["options"]
+    assert options.hot == ("FrameTick", "0x4000")
+    assert options.exclude == ("Debug*",) and options.include == ("0x5000",)
+    assert (options.min_size, options.limit, options.max_envelope_bytes) == (32, 10, 0x10000)
+    document = json.loads(output.read_text(encoding="utf-8"))
+    assert document["schema"] == selection.SELECTION_SCHEMA
+    assert document["functions"] == [{"name": "Work", "rva": 0x1000, "size": 0x80}]
+    assert document["cost"]["total_added_bytes"] == 576
+    assert document["cost"]["sealed_envelope_bytes"] == 420
+    lines = args_file.read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        "--virtualize-function", "Work:0x1000:0x80",
+        "--virtualization-tail-exit",
+        "0x1000:0x107B:0x2000:selection tool: proven top-level tail call",
+    ]
+    # Every emitted argument parses with the packer CLI's own parsers.
+    assert lethe._virtualization_spec(lines[1]) == ("Work", 0x1000, 0x80)
+    assert lethe._virtualization_tail_exit(lines[3])[:3] == (0x1000, 0x107B, 0x2000)
+
+
+def test_tool_refuses_to_overwrite_its_input(tmp_path):
+    input_path = tmp_path / "input.exe"
+    input_path.write_bytes(b"x")
+    assert virtualization_select.main([str(input_path), "--output", str(input_path)]) == 1
+    assert input_path.read_bytes() == b"x"

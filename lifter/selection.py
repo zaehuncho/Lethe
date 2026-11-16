@@ -1,0 +1,501 @@
+"""Rank liftable functions and build a ready selected-function virtualization
+selection for one PE (work item 6; CLI: tools/virtualization_select.py).
+
+The selection is only ever a subset of what the production packer accepts:
+
+1. discovery (lifter/function_discovery.py) must report the candidate as an
+   exact runtime-function extent, liftable, with a passing direct-control gate
+   (no direct edge from outside into its interior);
+2. owner filters apply: ``exclude`` always wins; ``include`` forces a liftable
+   candidate past the default filters; ``hot`` functions (a performance list)
+   stay native unless explicitly included; tiny functions and one-call
+   wrappers are skipped by default;
+3. candidates are ranked by the amount of real work they contain;
+4. the final set is validated by the production planner itself -- the same
+   relocation, exception-metadata, Tier-1 handler and lift checks as
+   ``packer/virtualize.py`` -- plus the whole-selection direct-control proof
+   with the exact tail-exit approvals the packer requires; a function either
+   rejects is dropped with the reason.
+
+Cost: per function, the lifted program and its sealed page envelope at the
+packer's page size; for the selection, the planner's exact generated text and
+data sizes (thunks, descriptors, envelopes, unwind data, exception table).
+"""
+from __future__ import annotations
+
+import fnmatch
+import re
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+from iced_x86 import Decoder, Mnemonic, OpKind, Register
+
+from . import (
+    direct_control_flow, exception_policy, function_discovery,
+    virtualization_plan as plan, x64_lifter,
+)
+
+try:
+    from daedalus import daedalus_asm
+except ImportError:  # standalone
+    import daedalus_asm  # type: ignore
+
+SELECTION_SCHEMA = "lethe.virtualization-selection"
+SELECTION_VERSION = 2
+DEFAULT_MIN_SIZE = 16
+_CLI_NAME = re.compile(r"^[^:\0]{1,128}$")
+
+# Instructions that only move values into place around a call or build and
+# tear down a frame. A function made only of these plus at most one call (or
+# tail jump) is a wrapper: virtualizing it costs a VM entry per call and
+# hides no logic.
+_PLUMBING = frozenset({
+    Mnemonic.PUSH, Mnemonic.POP, Mnemonic.RET, Mnemonic.NOP, Mnemonic.INT3,
+    Mnemonic.CALL, Mnemonic.JMP, Mnemonic.LEA, Mnemonic.MOVZX, Mnemonic.MOVSXD,
+    Mnemonic.MOVSX,
+})
+
+
+@dataclass(frozen=True)
+class SelectionOptions:
+    min_size: int = DEFAULT_MIN_SIZE
+    max_size: int | None = None
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    hot: tuple[str, ...] = ()
+    include_wrappers: bool = False
+    limit: int | None = None
+    max_envelope_bytes: int | None = None
+
+
+@dataclass(frozen=True)
+class SelectedFunction:
+    name: str
+    source_name: str
+    rva: int
+    size: int
+    score: int
+    work_instructions: int
+    native_calls: int
+    internal_calls: int
+    tail_exits: int
+    handler: str
+    program_bytes: int
+    envelope_bytes: int
+    forced: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "envelope_bytes": self.envelope_bytes,
+            "forced_by_include": self.forced,
+            "handler": self.handler,
+            "internal_calls": self.internal_calls,
+            "name": self.name,
+            "native_calls": self.native_calls,
+            "program_bytes": self.program_bytes,
+            "rva": self.rva,
+            "score": self.score,
+            "size": self.size,
+            "source_name": self.source_name,
+            "tail_exits": self.tail_exits,
+            "work_instructions": self.work_instructions,
+        }
+
+
+@dataclass(frozen=True)
+class Exclusion:
+    name: str
+    rva: int
+    size: int
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "reason": self.reason, "rva": self.rva,
+                "size": self.size}
+
+
+@dataclass(frozen=True)
+class TailApproval:
+    function_rva: int
+    instruction_rva: int
+    target_rva: int
+    rationale: str
+
+    def cli(self) -> str:
+        return (f"0x{self.function_rva:X}:0x{self.instruction_rva:X}:"
+                f"0x{self.target_rva:X}:{self.rationale}")
+
+
+@dataclass
+class SelectionResult:
+    image_path: str
+    selected: list[SelectedFunction] = field(default_factory=list)
+    excluded: list[Exclusion] = field(default_factory=list)
+    tail_approvals: list[TailApproval] = field(default_factory=list)
+    coverage_gaps: tuple[Any, ...] = ()
+    generated_text_bytes: int = 0
+    generated_data_bytes: int = 0
+    candidate_count: int = 0
+    liftable_count: int = 0
+    page_size: int = 0
+
+    def cli_arguments(self) -> list[str]:
+        args: list[str] = []
+        for item in self.selected:
+            args += ["--virtualize-function",
+                     f"{item.name}:0x{item.rva:X}:0x{item.size:X}"]
+        for approval in self.tail_approvals:
+            args += ["--virtualization-tail-exit", approval.cli()]
+        return args
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cli_arguments": self.cli_arguments(),
+            "cost": {
+                "generated_data_bytes": self.generated_data_bytes,
+                "generated_text_bytes": self.generated_text_bytes,
+                "page_size": self.page_size,
+                "program_bytes": sum(item.program_bytes for item in self.selected),
+                "sealed_envelope_bytes": sum(
+                    item.envelope_bytes for item in self.selected),
+                "total_added_bytes": (
+                    self.generated_text_bytes + self.generated_data_bytes),
+            },
+            # Production packing also needs --virtualization-gap for each of
+            # these (owner acknowledgement; never generated automatically).
+            "coverage_gaps_requiring_acknowledgement": [
+                {"rva": gap.rva, "size": gap.size} for gap in self.coverage_gaps
+            ],
+            "excluded": [item.to_dict() for item in self.excluded],
+            "functions": [
+                {"name": item.name, "rva": item.rva, "size": item.size}
+                for item in self.selected
+            ],
+            "ranking": [item.to_dict() for item in self.selected],
+            "schema": SELECTION_SCHEMA,
+            "source_image": self.image_path,
+            "statistics": {
+                "candidates": self.candidate_count,
+                "excluded": len(self.excluded),
+                "liftable": self.liftable_count,
+                "selected": len(self.selected),
+            },
+            "tail_exit_approvals": [
+                {"function_rva": item.function_rva,
+                 "instruction_rva": item.instruction_rva,
+                 "rationale": item.rationale, "target_rva": item.target_rva}
+                for item in self.tail_approvals
+            ],
+            "version": SELECTION_VERSION,
+        }
+
+
+def matches(token: str, name: str, rva: int) -> bool:
+    """A filter token is an exact `0x` RVA or a case-sensitive glob on the name."""
+    token = token.strip()
+    if re.fullmatch(r"0[xX][0-9A-Fa-f]+", token):
+        return int(token, 16) == rva
+    return fnmatch.fnmatchcase(name, token)
+
+
+def _any_match(tokens: Sequence[str], name: str, rva: int) -> bool:
+    return any(matches(token, name, rva) for token in tokens)
+
+
+def is_plumbing(instruction) -> bool:
+    mnemonic = instruction.mnemonic
+    if mnemonic in _PLUMBING:
+        return True
+    if (mnemonic in (Mnemonic.SUB, Mnemonic.ADD) and instruction.op_count == 2
+            and instruction.op_kind(0) == OpKind.REGISTER
+            and instruction.op_register(0) == Register.RSP):
+        return True
+    if mnemonic == Mnemonic.MOV:
+        kinds = [instruction.op_kind(index) for index in range(instruction.op_count)]
+        if OpKind.MEMORY not in kinds:
+            return True                     # register / immediate shuffle
+        return (instruction.memory_base in (Register.RSP, Register.RBP)
+                and instruction.memory_index == Register.NONE)   # frame spill
+    if (mnemonic == Mnemonic.XOR and instruction.op_count == 2
+            and instruction.op_kind(0) == OpKind.REGISTER
+            and instruction.op_kind(1) == OpKind.REGISTER
+            and instruction.op_register(0) == instruction.op_register(1)):
+        return True                         # register zeroing
+    return False
+
+
+def _cli_name(name: str, rva: int, used: set[str]) -> str:
+    candidate = name if _CLI_NAME.fullmatch(name) else f"sub_{rva:08X}"
+    if candidate in used:
+        candidate = f"{candidate[:110]}_{rva:08X}"
+    used.add(candidate)
+    return candidate
+
+
+def _envelope_size(program: bytes, page_size: int) -> int:
+    from packer import bytecode_pages
+    return len(bytecode_pages.seal_program(
+        program, b"\x00" * bytecode_pages.MASTER_KEY_SIZE,
+        program_id=b"\x00" * bytecode_pages.PROGRAM_ID_SIZE,
+        page_size=page_size, salt=b"\x00" * bytecode_pages.SALT_SIZE,
+    ))
+
+
+@dataclass(frozen=True)
+class _Profile:
+    candidate: Any
+    analysis: Any
+    work: int
+    score: int
+    wrapper: bool
+    handler: str
+    program: bytes
+
+
+def _profile(candidate, sections, read, names, identifier, records) -> _Profile:
+    code = function_discovery._read_executable(
+        sections, candidate.rva, candidate.size, candidate.name)
+    instructions = tuple(Decoder(64, code, ip=candidate.rva))
+    analysis = x64_lifter.analyze_internal_calls(code, base=candidate.rva)
+    dead = set(analysis.dead_rvas)
+    live = [ins for ins in instructions if ins.ip not in dead]
+    work = sum(1 for ins in live if not is_plumbing(ins))
+    transfers = (len(analysis.external_calls) + len(analysis.internal_call_rvas)
+                 + len(analysis.tail_exits))
+    wrapper = work == 0 and transfers <= 1
+    program = daedalus_asm.assemble(
+        x64_lifter.lift_function(code, base=candidate.rva, strict_frame=True))
+    handler = "none"
+    record = records.get(candidate.rva)
+    if candidate.unwind_flags and record is not None:
+        handler = exception_policy.classify_unwind(
+            read, record.unwind_info_rva, names, identifier).handler
+    score = (4 * work + 2 * len(analysis.internal_call_rvas)
+             + len(analysis.external_calls) + len(analysis.tail_exits))
+    return _Profile(candidate, analysis, work, score, wrapper, handler, program)
+
+
+class _Planner:
+    """The production planner configured exactly as packer/virtualize.py
+    configures it (minus the stub graft, which only moves RVAs)."""
+
+    def __init__(self, parsed, page_size: int) -> None:
+        from packer import bytecode_pages, virtualize
+
+        self.parsed = parsed
+        self.virtualize = virtualize
+        relocations, runtime_functions = virtualize._validate_source_image(parsed)
+        self.relocations = virtualize._planner_relocations(relocations)
+        self.exceptions = virtualize._planner_exceptions(parsed, runtime_functions)
+        self.reader = plan.SectionImage.from_parsed_sections(parsed.sections)
+        self.xfg = bool(parsed.load_config is not None
+                        and parsed.load_config.xfg_present)
+        self.policy = virtualize._source_policy(parsed)
+
+        def seal(spec, program):
+            program_id = bytes(bytecode_pages.PROGRAM_ID_SIZE)
+            return bytecode_pages.seal_program(
+                program, bytes(bytecode_pages.MASTER_KEY_SIZE),
+                program_id=program_id, page_size=page_size,
+                salt=bytes(bytecode_pages.SALT_SIZE),
+            ), program_id
+
+        self.seal = seal
+
+    def compile(self, specs):
+        text_rva, data_rva = self.virtualize._next_generated_rvas(
+            self.parsed, len(specs))
+        return plan.compile_virtualization_manifest(
+            specs, self.reader,
+            generated_text_rva=text_rva,
+            generated_data_rva=data_rva,
+            runtime_common_rva=text_rva,
+            source_dir64_relocations=self.relocations,
+            require_source_relocation_metadata=True,
+            source_exception_metadata=self.exceptions,
+            require_source_exception_metadata=True,
+            program_sealer=self.seal,
+            reserve_xfg_hash_slots=self.xfg,
+            source_policy=self.policy,
+        )
+
+
+def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOptions(),
+                     map_text: str | None = None, image_path: str = "",
+                     report: Any = None) -> SelectionResult:
+    """Rank and validate a selection; never modifies or packs the image."""
+    from packer import virtualize
+
+    page_size = virtualize._PAGED_PROGRAM_SIZE
+    if report is None:
+        report = function_discovery.discover_functions(parsed, map_text=map_text)
+    sections = function_discovery._validate_image(parsed)
+    read = exception_policy.image_reader(sections)
+    names = exception_policy.import_names_of(parsed)
+    identifier = exception_policy.identifier_for(read, names)
+    records = {item.begin_rva: item for item in parsed.runtime_functions}
+    planner = _Planner(parsed, page_size)
+    result = SelectionResult(
+        image_path=image_path, candidate_count=len(report.candidates),
+        coverage_gaps=tuple(report.executable_coverage_gaps), page_size=page_size)
+
+    ranked: list[tuple[int, int, _Profile, bool]] = []
+    for candidate in report.candidates:
+        name, rva, size = candidate.name, candidate.rva, candidate.size
+        eligible = (candidate.exact_extent and candidate.liftable
+                    and candidate.direct_control_proof_status == "passed")
+        if eligible:
+            result.liftable_count += 1
+        forced = _any_match(options.include, name, rva)
+        if _any_match(options.exclude, name, rva):
+            if eligible or forced:
+                result.excluded.append(Exclusion(name, rva, size, "excluded by owner"))
+            continue
+        if not eligible:
+            if forced:
+                result.excluded.append(Exclusion(
+                    name, rva, size, "included but not eligible: "
+                    + (candidate.rejection_reason
+                       or candidate.direct_control_rejection_reason
+                       or "not an exact runtime-function extent")))
+            continue
+        if not forced:
+            if _any_match(options.hot, name, rva):
+                result.excluded.append(Exclusion(
+                    name, rva, size, "hot function (left native; --include to force)"))
+                continue
+            if size < options.min_size:
+                result.excluded.append(Exclusion(
+                    name, rva, size, f"smaller than {options.min_size} bytes"))
+                continue
+            if options.max_size is not None and size > options.max_size:
+                result.excluded.append(Exclusion(
+                    name, rva, size, f"larger than {options.max_size} bytes"))
+                continue
+        try:
+            profile = _profile(candidate, sections, read, names, identifier, records)
+        except (x64_lifter.LiftUnsupported, ValueError, SyntaxError) as exc:
+            result.excluded.append(Exclusion(name, rva, size, f"lift failed: {exc}"))
+            continue
+        if profile.wrapper and not forced and not options.include_wrappers:
+            result.excluded.append(Exclusion(
+                name, rva, size, "one-call wrapper (no work besides the call)"))
+            continue
+        ranked.append((-profile.score if not forced else -(1 << 30), rva, profile, forced))
+
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    chosen: list[tuple[_Profile, bool, int]] = []
+    budget = 0
+    for _key, _rva, profile, forced in ranked:
+        candidate = profile.candidate
+        envelope = _envelope_size(profile.program, page_size)
+        # Exactly the packer's per-function checks (DIR64 relocations inside
+        # the extent, exception metadata, Tier-1 handler policy, lift).
+        try:
+            planner.compile([plan.FunctionSpec(
+                _cli_name(candidate.name, candidate.rva, set()),
+                candidate.rva, candidate.size)])
+        except plan.VirtualizationPlanError as exc:
+            reason = exc.reason if isinstance(exc, plan.FunctionRejected) else str(exc)
+            result.excluded.append(Exclusion(
+                candidate.name, candidate.rva, candidate.size, f"planner: {reason}"))
+            continue
+        if not forced:
+            if options.limit is not None and len(chosen) >= options.limit:
+                result.excluded.append(Exclusion(
+                    candidate.name, candidate.rva, candidate.size, "beyond --limit"))
+                continue
+            if (options.max_envelope_bytes is not None
+                    and budget + envelope > options.max_envelope_bytes):
+                result.excluded.append(Exclusion(
+                    candidate.name, candidate.rva, candidate.size,
+                    "beyond the bytecode budget"))
+                continue
+        chosen.append((profile, forced, envelope))
+        budget += envelope
+
+    # Validate the whole selection with the packer's planner and proof; drop
+    # every function either rejects (bounded: each round removes one).
+    while chosen:
+        used: set[str] = set()
+        specs = []
+        by_rva = {}
+        for profile, _forced, _envelope in sorted(chosen, key=lambda item: item[0].candidate.rva):
+            candidate = profile.candidate
+            spec = plan.FunctionSpec(
+                _cli_name(candidate.name, candidate.rva, used),
+                candidate.rva, candidate.size)
+            specs.append(spec)
+            by_rva[candidate.rva] = profile
+        approvals = []
+        for spec in specs:
+            for ip, kind, target in by_rva[spec.rva].analysis.tail_exits:
+                if kind == "direct":
+                    approvals.append(TailApproval(
+                        spec.rva, ip, target,
+                        f"selection tool: proven top-level tail call to RVA 0x{target:X}"))
+        try:
+            direct_control_flow.analyze_direct_control_flow(
+                parsed, specs, production=False,
+                tail_exit_policy=direct_control_flow.TailExitPolicy(tuple(
+                    direct_control_flow.TailExitApproval(
+                        item.function_rva, item.instruction_rva, item.target_rva,
+                        item.rationale)
+                    for item in approvals)),
+            )
+        except direct_control_flow.DirectControlFlowError as exc:
+            message = str(exc)
+            culprit_spec = next(
+                (spec for spec in specs if repr(spec.name) in message), None)
+            if culprit_spec is None:
+                raise
+            culprit = by_rva[culprit_spec.rva]
+            chosen = [item for item in chosen if item[0] is not culprit]
+            result.excluded.append(Exclusion(
+                culprit.candidate.name, culprit.candidate.rva, culprit.candidate.size,
+                f"direct-control proof: {message}"))
+            continue
+        try:
+            manifest = planner.compile(specs)
+        except plan.FunctionRejected as exc:
+            chosen = [item for item in chosen if item[0].candidate.rva != exc.spec.rva]
+            result.excluded.append(Exclusion(
+                exc.spec.name, exc.spec.rva, exc.spec.size, f"planner: {exc.reason}"))
+            continue
+        result.generated_text_bytes = manifest.generated_text_size
+        result.generated_data_bytes = manifest.generated_data_size
+        result.tail_approvals = approvals
+        for spec in specs:
+            profile = by_rva[spec.rva]
+            forced = next(item[1] for item in chosen if item[0] is profile)
+            envelope = next(item[2] for item in chosen if item[0] is profile)
+            analysis = profile.analysis
+            result.selected.append(SelectedFunction(
+                name=spec.name, source_name=profile.candidate.name,
+                rva=spec.rva, size=spec.size, score=profile.score,
+                work_instructions=profile.work,
+                native_calls=len(analysis.external_calls),
+                internal_calls=len(analysis.internal_call_rvas),
+                tail_exits=len(analysis.tail_exits), handler=profile.handler,
+                program_bytes=len(profile.program), envelope_bytes=envelope,
+                forced=forced,
+            ))
+        break
+    result.selected.sort(key=lambda item: (-item.score, item.rva))
+    result.excluded.sort(key=lambda item: item.rva)
+    return result
+
+
+__all__ = [
+    "DEFAULT_MIN_SIZE",
+    "Exclusion",
+    "SELECTION_SCHEMA",
+    "SELECTION_VERSION",
+    "SelectedFunction",
+    "SelectionOptions",
+    "SelectionResult",
+    "TailApproval",
+    "is_plumbing",
+    "matches",
+    "select_functions",
+]
