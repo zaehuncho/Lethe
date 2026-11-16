@@ -59,3 +59,26 @@ now says so); does not end in RET 43; indirect jmp 38; SIMD 4; other 4.
    into CHAININFO fragments of the same function, which needs multi-range
    selection.
 3. **Scalar SSE moves (60).** Mostly `movups`/`xorps` struct copies/zeroing.
+
+## Round 2 (r2/vm, 2026-11-16): same binary
+
+| | lane/virt-coverage | r2/vm |
+|---|---|---|
+| liftable (all with a passing direct-control gate) | 1,008 | 3,307 |
+| of which carry a language handler (Tier 1) | 0 | 2,191 (GS_EH4 1,098, FH4 840, GS 253) |
+| default selection (`tools/virtualization_select.py`) | n/a | 3,255 functions, 11.6 MB bytecode, 13.2 MB sealed (256-byte pages) |
+
+Rejections after r2, ranked (1,643):
+
+| Rank | Bucket | Functions |
+|---|---|---|
+| 1 | CHAININFO fragment records (lifted only with their primary: not done) | 597 |
+| 2 | `lock xadd` (atomic refcounts; needs an atomic VM opcode) | 208 |
+| 3 | SSE scalar/vector moves (`movsd` 162, `xorps` 80, `movd` 66, `movaps` 61, `movups` 55, `movdqa` 11) | 435 |
+| 4 | Jcc into a chained fragment of the same function | 158 |
+| 5 | guest frame 0x848..0xF98 bytes (> 2 KB bridge reservation) | 107 |
+| 6 | native call returns into an epilogue of a handler-bearing function | 37 |
+| 7 | LOCK inc/dec, `xchg` with memory | 23 |
+| 8 | extent falls into a chained fragment | 19 |
+| 9 | recursion 7, untracked RSP 6, invalid decode 6, 64-bit DIV 5, `lzcnt` 4, other | ~40 |
+| 10 | handler can resume in the function (try/catch 3, `__except` 3), `RtlCaptureContext` call 2 | 8 |
