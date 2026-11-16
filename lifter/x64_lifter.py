@@ -35,7 +35,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from iced_x86 import Decoder, FlowControl, MemorySizeExt, Mnemonic, OpKind, Register
+from iced_x86 import (
+    Decoder, FlowControl, InstructionInfoFactory, MemorySize, MemorySizeExt,
+    Mnemonic, OpAccess, OpKind, Register, RegisterExt,
+)
 
 # --- VM local layout (byte offsets into RefVM.locals) ----------------------
 # 16 GPRs at 0..127, flags at 128.., scratch at 160..
@@ -108,6 +111,39 @@ class LiftUnsupported(Exception):
     then leaves the whole function native."""
 
 
+#: Guest stack bytes below the selected function's entry RSP that the native
+#: bridge keeps free of its own state (stub/src/daedalus_x64_thunk.asm
+#: DVM_X64_GUEST_STACK_BYTES, stub/src/daedalus_vm.h). The first 48 bytes are
+#: the generated shim's own slots (saved RFLAGS, shadow space, return address);
+#: the common bridge reserves the rest and keeps its frame, its unwind machine
+#: frame and the interpreter strictly below. A function whose proven stack use
+#: exceeds this bound is rejected whole.
+GUEST_STACK_BYTES = 0x800
+#: Upper bound for one native call-out's copied argument window (qwords).
+CALLOUT_WINDOW_MAX_QWORDS = GUEST_STACK_BYTES // 8
+#: Minimum call-out window: the callee's 32-byte Win64 home space.
+CALLOUT_WINDOW_MIN_QWORDS = 4
+
+
+@dataclass(frozen=True)
+class ExternalCallSite:
+    """One CALL whose target is native code outside the selected extent.
+
+    ``kind`` is ``"direct"`` (``target_rva`` is the callee) or ``"rip_memory"``
+    (``target_rva`` is the RVA of the 64-bit pointer slot the CALL reads at
+    execution time, e.g. an IAT entry or a CFG dispatch pointer).
+    ``window_qwords`` is the statically proven guest frame size at the call
+    site (at least the 32-byte home space); the runtime copies exactly that many
+    qwords from the guest RSP into the callee's argument area.
+    """
+
+    rva: int
+    return_rva: int
+    kind: str
+    target_rva: int
+    window_qwords: int
+
+
 @dataclass(frozen=True)
 class InternalCallAnalysis:
     """Context-sensitive return classification for one selected extent.
@@ -116,12 +152,21 @@ class InternalCallAnalysis:
     must still reproduce CALL's physical stack write and RET's RSP movement.
     A RET therefore needs one static role: either an internal return or the
     selected function's outer return (which the native entry thunk performs).
+
+    ``external_calls`` lists native call-outs. ``max_stack_bytes`` is the
+    deepest proven guest stack use below the entry RSP (``None`` when the stack
+    pointer was not tracked, which only the non-strict snippet mode allows).
+    ``fault_padding_rvas`` are INT3 bytes that directly follow a CALL (the MSVC
+    no-return padding); they lift to a fail-fast HALT.
     """
 
     internal_call_rvas: tuple[int, ...]
     internal_return_rvas: tuple[int, ...]
     top_level_return_rvas: tuple[int, ...]
     max_call_depth: int
+    external_calls: tuple[ExternalCallSite, ...] = ()
+    max_stack_bytes: int | None = 0
+    fault_padding_rvas: tuple[int, ...] = ()
 
 
 class _Asm:
@@ -143,11 +188,13 @@ def _lbl(addr: int) -> str:
 
 
 class _Lifter:
-    def __init__(self, code: bytes, base: int, optimize_flags: bool = True) -> None:
+    def __init__(self, code: bytes, base: int, optimize_flags: bool = True,
+                 strict_frame: bool = False) -> None:
         self.code = code
         self.base = base
         self.end = base + len(code)
         self.optimize_flags = optimize_flags
+        self.strict_frame = strict_frame
         self.a = _Asm()
         self._lblctr = 0
         self.live_flags_by_ip: dict[int, set[str]] = {}
@@ -1580,6 +1627,28 @@ class _Lifter:
         self.wr_reg(Register.RSP)
         self.a("ret")
 
+    def _external_call(self, site: ExternalCallSite) -> None:
+        """Emit a native Win64 call-out (Daedalus `call_import`).
+
+        Operand stack before the opcode: [target VA, return VA]. The return VA
+        is the original next-instruction VA; the runtime publishes it (with the
+        call-time guest RSP) as the unwinder's machine frame, so an exception
+        raised by the callee unwinds through the original function's retained
+        unwind data exactly as it would natively. The opcode copies
+        `window_qwords` qwords from the guest RSP as the callee's home space and
+        stack arguments, loads every guest GPR except RSP plus the arithmetic
+        flags, calls, then commits every GPR except RSP, the callee's flags,
+        and any byte the callee changed in its argument area. The architectural
+        return-address push lands below the guest RSP and is not reproduced;
+        that slot is dead once the callee returns."""
+        self.rd_local(IMAGE_BASE); self.push_imm(site.target_rva); self.a("add")
+        if site.kind == "rip_memory":
+            self.a("load64")
+        elif site.kind != "direct":
+            raise LiftUnsupported(f"unknown native call kind {site.kind!r}")
+        self.rd_local(IMAGE_BASE); self.push_imm(site.return_rva); self.a("add")
+        self.a(f"call_import {site.window_qwords}")
+
     def _top_level_ret(self) -> None:
         """Leave the physical caller return for the generated native thunk."""
         depth_ok = self._new_label()
@@ -1594,9 +1663,13 @@ class _Lifter:
         instructions = _decode_exact(self.code, self.base)
         if self.optimize_flags:
             self.live_flags_by_ip = _compute_flag_liveness(instructions, self.base, self.end)
-        call_analysis = _analyze_internal_calls(instructions, self.base, self.end)
+        call_analysis = _analyze_internal_calls(
+            instructions, self.base, self.end, strict_frame=self.strict_frame
+        )
         internal_returns = frozenset(call_analysis.internal_return_rvas)
         top_level_returns = frozenset(call_analysis.top_level_return_rvas)
+        external_by_ip = {site.rva: site for site in call_analysis.external_calls}
+        fault_padding = frozenset(call_analysis.fault_padding_rvas)
         for instr in instructions:
             self.a.label(_lbl(instr.ip))
             m = instr.mnemonic
@@ -1689,7 +1762,15 @@ class _Lifter:
             elif m in _CMOVCC:
                 self._cmovcc(instr, m)
             elif m == Mnemonic.CALL:
-                self._call(instr)
+                site = external_by_ip.get(instr.ip)
+                if site is not None:
+                    self._external_call(site)
+                else:
+                    self._call(instr)
+            elif m == Mnemonic.INT3:
+                if instr.ip not in fault_padding:
+                    raise LiftUnsupported(f"int3 at 0x{instr.ip:X} is not call padding")
+                self._emit_fault()
             elif m == Mnemonic.JMP:
                 self.a(f"jmp {_lbl(self._branch_target(instr))}")
             elif m in _CC:
@@ -1830,7 +1911,7 @@ def _compute_flag_liveness(instructions, base: int, end: int) -> dict[int, set[s
             if next_ip in starts:
                 s_list.append(next_ip)
             succs[ip] = s_list
-        elif m == Mnemonic.RET:
+        elif m in (Mnemonic.RET, Mnemonic.INT3):
             succs[ip] = []
         else:
             succs[ip] = [next_ip] if next_ip in starts else []
@@ -1878,17 +1959,33 @@ def _decode_exact(code: bytes, base: int):
     return instructions
 
 
-def is_closed_terminator(instruction) -> bool:
+def _is_fault_padding(instruction, previous) -> bool:
+    """INT3 placed directly after a CALL: MSVC's padding behind a no-return
+    callee. It is reachable only if that callee returns, which a no-return
+    callee never does; the lift turns it into a fail-fast HALT."""
+    return (
+        instruction.mnemonic == Mnemonic.INT3
+        and previous is not None
+        and previous.mnemonic == Mnemonic.CALL
+        and previous.ip + previous.len == instruction.ip
+    )
+
+
+def is_closed_terminator(instruction, previous=None) -> bool:
     """True when `instruction`, as the LAST instruction of an extent, cannot
     fall through past the extent's end.
 
-    Accepted: a plain `ret`, or an unconditional direct near `jmp`. The caller
-    must separately prove the jump target is an instruction boundary inside the
-    same extent (both extent validators do). Everything else -- `ret imm16`,
-    conditional/indirect/far branches, calls, traps, ordinary instructions --
-    is rejected, so no accepted extent can execute bytes beyond itself."""
+    Accepted: a plain `ret`, an unconditional direct near `jmp`, or an `int3`
+    directly after a CALL (`previous`), which the lift turns into a fail-fast
+    HALT. The caller must separately prove the jump target is an instruction
+    boundary inside the same extent (both extent validators do). Everything
+    else -- `ret imm16`, conditional/indirect/far branches, calls, other traps,
+    ordinary instructions -- is rejected, so no accepted extent can execute
+    bytes beyond itself."""
     if instruction.mnemonic == Mnemonic.RET:
         return instruction.op_count == 0
+    if _is_fault_padding(instruction, previous):
+        return True
     return (
         instruction.mnemonic == Mnemonic.JMP
         and instruction.flow_control == FlowControl.UNCONDITIONAL_BRANCH
@@ -1897,11 +1994,195 @@ def is_closed_terminator(instruction) -> bool:
     )
 
 
-def _analyze_internal_calls(instructions, base: int, end: int) -> InternalCallAnalysis:
-    """Prove finite in-extent CALL/RET contexts and classify every RET."""
+_INFO_FACTORY = InstructionInfoFactory()
+_WRITE_ACCESS = frozenset({
+    OpAccess.WRITE, OpAccess.COND_WRITE, OpAccess.READ_WRITE,
+    OpAccess.READ_COND_WRITE,
+})
+_IMMEDIATE_KINDS = frozenset({
+    OpKind.IMMEDIATE8, OpKind.IMMEDIATE16, OpKind.IMMEDIATE32,
+    OpKind.IMMEDIATE64, OpKind.IMMEDIATE8TO16, OpKind.IMMEDIATE8TO32,
+    OpKind.IMMEDIATE8TO64, OpKind.IMMEDIATE32TO64,
+})
+
+
+def _signed64(value: int) -> int:
+    value &= MASK64
+    return value - (1 << 64) if value >> 63 else value
+
+
+def _written_full_registers(instruction) -> frozenset:
+    info = _INFO_FACTORY.info(instruction)
+    return frozenset(
+        RegisterExt.full_register(used.register)
+        for used in info.used_registers()
+        if used.access in _WRITE_ACCESS
+    )
+
+
+def _plain_stack_memory(instruction, base_register) -> bool:
+    return (
+        instruction.memory_base == base_register
+        and instruction.memory_index == Register.NONE
+        and instruction.segment_prefix == Register.NONE
+    )
+
+
+def _stack_transfer(instruction, rsp, rbp, *, strict: bool, limit: int):
+    """Abstract RSP/RBP offsets (relative to the entry RSP) across one
+    non-control-flow instruction. ``None`` means "not tracked"; strict mode
+    rejects every stack-pointer write it cannot prove instead."""
+    mnemonic = instruction.mnemonic
+    writes = _written_full_registers(instruction)
+    new_rsp, new_rbp = rsp, rbp
+
+    def untracked(reason: str):
+        if strict:
+            raise LiftUnsupported(
+                f"{reason} at 0x{instruction.ip:X} breaks the proven native "
+                "stack frame"
+            )
+        return None
+
+    if Register.RSP in writes:
+        if mnemonic == Mnemonic.PUSH and instruction.op_count == 1:
+            new_rsp = None if rsp is None else rsp - 8
+        elif mnemonic == Mnemonic.POP and instruction.op_count == 1:
+            if (instruction.op_kind(0) == OpKind.REGISTER
+                    and instruction.op_register(0) == Register.RSP):
+                new_rsp = untracked("pop rsp")
+            else:
+                new_rsp = None if rsp is None else rsp + 8
+        elif (mnemonic in (Mnemonic.SUB, Mnemonic.ADD)
+              and instruction.op_count == 2
+              and instruction.op_kind(0) == OpKind.REGISTER
+              and instruction.op_register(0) == Register.RSP
+              and instruction.op_kind(1) in _IMMEDIATE_KINDS):
+            delta = _signed64(instruction.immediate(1))
+            if mnemonic == Mnemonic.SUB:
+                delta = -delta
+            new_rsp = None if rsp is None else rsp + delta
+        elif (mnemonic == Mnemonic.LEA
+              and instruction.op_register(0) == Register.RSP
+              and _plain_stack_memory(instruction, Register.RSP)):
+            disp = _signed64(instruction.memory_displacement)
+            new_rsp = None if rsp is None else rsp + disp
+        elif (mnemonic == Mnemonic.LEA
+              and instruction.op_register(0) == Register.RSP
+              and _plain_stack_memory(instruction, Register.RBP)):
+            disp = _signed64(instruction.memory_displacement)
+            new_rsp = (None if rbp is None else rbp + disp)
+            if new_rsp is None:
+                new_rsp = untracked("lea rsp from an untracked frame pointer")
+        elif (mnemonic == Mnemonic.MOV
+              and instruction.op_kind(0) == OpKind.REGISTER
+              and instruction.op_register(0) == Register.RSP
+              and instruction.op_kind(1) == OpKind.REGISTER
+              and instruction.op_register(1) == Register.RBP):
+            new_rsp = rbp
+            if new_rsp is None:
+                new_rsp = untracked("mov rsp from an untracked frame pointer")
+        elif mnemonic == Mnemonic.LEAVE:
+            new_rsp = None if rbp is None else rbp + 8
+            if new_rsp is None:
+                new_rsp = untracked("leave with an untracked frame pointer")
+        else:
+            new_rsp = untracked("untracked stack-pointer write")
+
+    if Register.RBP in writes:
+        if (mnemonic == Mnemonic.MOV
+                and instruction.op_kind(0) == OpKind.REGISTER
+                and instruction.op_register(0) == Register.RBP
+                and instruction.op_kind(1) == OpKind.REGISTER
+                and instruction.op_register(1) == Register.RSP):
+            new_rbp = rsp
+        elif (mnemonic == Mnemonic.LEA
+              and instruction.op_register(0) == Register.RBP
+              and _plain_stack_memory(instruction, Register.RSP)):
+            disp = _signed64(instruction.memory_displacement)
+            new_rbp = None if rsp is None else rsp + disp
+        else:
+            new_rbp = None   # an ordinary general-purpose use of RBP
+
+    # Win64 has no red zone; an explicit access below the tracked stack
+    # pointer must still stay inside the guest stack reservation.
+    deepest = new_rsp
+    for index in range(instruction.op_count):
+        if instruction.op_kind(index) != OpKind.MEMORY:
+            continue
+        if instruction.mnemonic == Mnemonic.LEA:
+            break
+        frame = None
+        if _plain_stack_memory(instruction, Register.RSP) and rsp is not None:
+            frame = rsp
+        elif _plain_stack_memory(instruction, Register.RBP) and rbp is not None:
+            frame = rbp
+        if frame is not None:
+            address = frame + _signed64(instruction.memory_displacement)
+            if deepest is None or address < deepest:
+                deepest = address
+        break
+    if strict and new_rsp is not None and new_rsp > 0:
+        raise LiftUnsupported(
+            f"stack pointer rises above the entry RSP at 0x{instruction.ip:X}"
+        )
+    if strict and deepest is not None and -deepest > limit:
+        raise LiftUnsupported(
+            f"guest stack use of 0x{-deepest:X} bytes at 0x{instruction.ip:X} "
+            f"exceeds the 0x{limit:X}-byte native bridge reservation"
+        )
+    return new_rsp, new_rbp, deepest
+
+
+def _external_call_kind(instruction, base: int, end: int):
+    """Classify a CALL leaving the extent as (kind, target_rva) or None when it
+    stays inside. Raises for call forms the native call-out cannot reproduce."""
+    kind0 = instruction.op_kind(0)
+    if kind0 == OpKind.NEAR_BRANCH64:
+        target = instruction.near_branch_target
+        if base <= target < end:
+            return None
+        if not 0 < target < (1 << 32):
+            raise LiftUnsupported(
+                f"call target 0x{target:X} at 0x{instruction.ip:X} is not an image RVA"
+            )
+        return "direct", target
+    if (kind0 == OpKind.MEMORY
+            and instruction.memory_base == Register.RIP
+            and instruction.memory_index == Register.NONE
+            and instruction.segment_prefix == Register.NONE
+            and int(MemorySizeExt.size(instruction.memory_size)) == 8):
+        slot = instruction.memory_displacement & MASK64
+        if not 0 < slot < (1 << 32):
+            raise LiftUnsupported(
+                f"call pointer slot 0x{slot:X} at 0x{instruction.ip:X} is not an image RVA"
+            )
+        return "rip_memory", slot
+    raise LiftUnsupported(f"indirect / non-near call at 0x{instruction.ip:X}")
+
+
+def _analyze_internal_calls(
+    instructions, base: int, end: int, *, strict_frame: bool = False,
+    stack_limit: int = GUEST_STACK_BYTES,
+) -> InternalCallAnalysis:
+    """Prove finite CALL/RET contexts, classify every RET, and locate native
+    call-outs.
+
+    Every state carries the guest RSP/RBP offsets relative to the entry RSP so
+    each native call-out gets an exact argument window. ``strict_frame`` is the
+    production contract of the native bridge: every stack-pointer write must
+    be proven, the deepest use must fit ``stack_limit``, the stack may never
+    rise above the entry RSP, the outer RET must see a balanced frame, and
+    every native call-out must keep the Win64 16-byte call alignment.
+    """
     instruction_by_ip = {instruction.ip: instruction for instruction in instructions}
     starts = frozenset(instruction_by_ip)
+    previous_by_ip = {
+        current.ip: previous
+        for previous, current in zip(instructions, instructions[1:])
+    }
     calls = []
+    external_kinds: dict[int, tuple[str, int]] = {}
 
     def direct_target(instruction, kind: str) -> int:
         if instruction.op_kind(0) != OpKind.NEAR_BRANCH64:
@@ -1918,23 +2199,39 @@ def _analyze_internal_calls(instructions, base: int, end: int) -> InternalCallAn
     # Reject unsupported call shapes even when their bytes are unreachable.
     for instruction in instructions:
         if instruction.mnemonic == Mnemonic.CALL:
-            direct_target(instruction, "call")
-            calls.append(instruction.ip)
+            external = _external_call_kind(instruction, base, end)
+            if external is None:
+                direct_target(instruction, "call")
+                calls.append(instruction.ip)
+            else:
+                external_kinds[instruction.ip] = external
+        elif instruction.mnemonic == Mnemonic.INT3:
+            if not _is_fault_padding(instruction, previous_by_ip.get(instruction.ip)):
+                raise LiftUnsupported(
+                    f"int3 at 0x{instruction.ip:X} is not no-return call padding"
+                )
 
-    # State includes the exact architectural/VM return context. Loops fold on
-    # repeated states; recursion is rejected before it can make this unbounded.
-    pending = [(base, (), (base,))]
+    # State includes the exact architectural/VM return context and the guest
+    # stack offsets. Loops fold on repeated states; recursion and unbounded
+    # stack growth are rejected before they can make this unbounded.
+    pending = [(base, (), (base,), 0, None)]
     visited = set()
     return_modes: dict[int, set[str]] = {}
+    windows: dict[int, int] = {}
+    fault_padding = set()
     max_depth = 0
+    deepest_seen = 0
     while pending:
-        ip, return_stack, call_entries = pending.pop()
-        state = (ip, return_stack, call_entries)
+        ip, return_stack, call_entries, rsp, rbp = state = pending.pop()
         if state in visited:
             continue
         visited.add(state)
         if len(visited) > 100_000:
             raise LiftUnsupported("internal call analysis exceeded its state bound")
+        if rsp is None:
+            deepest_seen = None
+        elif deepest_seen is not None:
+            deepest_seen = max(deepest_seen, -rsp)
         if ip == end:
             if return_stack:
                 raise LiftUnsupported("internal call can fall through without RET")
@@ -1946,6 +2243,29 @@ def _analyze_internal_calls(instructions, base: int, end: int) -> InternalCallAn
         mnemonic = instruction.mnemonic
 
         if mnemonic == Mnemonic.CALL:
+            external = external_kinds.get(ip)
+            if external is not None:
+                if rsp is None:
+                    raise LiftUnsupported(
+                        f"native call at 0x{ip:X} has an untracked stack frame"
+                    )
+                if rsp > 0:
+                    raise LiftUnsupported(
+                        f"native call at 0x{ip:X} runs above the entry RSP"
+                    )
+                if strict_frame and rsp % 16 != 8:
+                    raise LiftUnsupported(
+                        f"native call at 0x{ip:X} violates Win64 16-byte alignment"
+                    )
+                window = max(CALLOUT_WINDOW_MIN_QWORDS, (-rsp + 7) // 8)
+                if window > CALLOUT_WINDOW_MAX_QWORDS:
+                    raise LiftUnsupported(
+                        f"native call at 0x{ip:X} needs a {window * 8}-byte "
+                        "argument window"
+                    )
+                windows[ip] = max(windows.get(ip, 0), window)
+                pending.append((next_ip, return_stack, call_entries, rsp, rbp))
+                continue
             target = direct_target(instruction, "call")
             if target in call_entries:
                 raise LiftUnsupported(
@@ -1957,21 +2277,46 @@ def _analyze_internal_calls(instructions, base: int, end: int) -> InternalCallAn
                 )
             nested_returns = return_stack + (next_ip,)
             max_depth = max(max_depth, len(nested_returns))
-            pending.append((target, nested_returns, call_entries + (target,)))
+            callee_rsp = None if rsp is None else rsp - 8
+            if strict_frame and callee_rsp is not None and -callee_rsp > stack_limit:
+                raise LiftUnsupported(
+                    f"internal call at 0x{ip:X} exceeds the native bridge reservation"
+                )
+            pending.append(
+                (target, nested_returns, call_entries + (target,), callee_rsp, rbp)
+            )
         elif mnemonic == Mnemonic.RET:
             if instruction.op_count:
                 raise LiftUnsupported("ret imm16 stack cleanup is not modeled")
             mode = "internal" if return_stack else "top-level"
             return_modes.setdefault(ip, set()).add(mode)
             if return_stack:
-                pending.append((return_stack[-1], return_stack[:-1], call_entries[:-1]))
+                pending.append((
+                    return_stack[-1], return_stack[:-1], call_entries[:-1],
+                    None if rsp is None else rsp + 8, rbp,
+                ))
+            elif strict_frame and rsp != 0:
+                raise LiftUnsupported(
+                    f"outer RET at 0x{ip:X} sees an unbalanced stack frame"
+                )
+        elif mnemonic == Mnemonic.INT3:
+            fault_padding.add(ip)      # proven above to follow a CALL
         elif mnemonic == Mnemonic.JMP:
-            pending.append((direct_target(instruction, "branch"), return_stack, call_entries))
+            pending.append(
+                (direct_target(instruction, "branch"), return_stack, call_entries, rsp, rbp)
+            )
         elif mnemonic in _CC:
-            pending.append((direct_target(instruction, "branch"), return_stack, call_entries))
-            pending.append((next_ip, return_stack, call_entries))
+            pending.append(
+                (direct_target(instruction, "branch"), return_stack, call_entries, rsp, rbp)
+            )
+            pending.append((next_ip, return_stack, call_entries, rsp, rbp))
         elif instruction.flow_control == FlowControl.NEXT:
-            pending.append((next_ip, return_stack, call_entries))
+            new_rsp, new_rbp, deepest = _stack_transfer(
+                instruction, rsp, rbp, strict=strict_frame, limit=stack_limit
+            )
+            if deepest is not None and deepest_seen is not None:
+                deepest_seen = max(deepest_seen, -deepest)
+            pending.append((next_ip, return_stack, call_entries, new_rsp, new_rbp))
         else:
             raise LiftUnsupported(
                 f"unsupported control flow at 0x{instruction.ip:X}"
@@ -1986,6 +2331,21 @@ def _analyze_internal_calls(instructions, base: int, end: int) -> InternalCallAn
         raise LiftUnsupported(
             f"RET at 0x{ambiguous[0]:X} is both internal and top-level"
         )
+    unreachable_calls = sorted(set(external_kinds) - set(windows))
+    if unreachable_calls:
+        raise LiftUnsupported(
+            f"unreachable native call at 0x{unreachable_calls[0]:X} has no proven frame"
+        )
+    external_calls = tuple(
+        ExternalCallSite(
+            rva=ip,
+            return_rva=ip + instruction_by_ip[ip].len,
+            kind=external_kinds[ip][0],
+            target_rva=external_kinds[ip][1],
+            window_qwords=windows[ip],
+        )
+        for ip in sorted(external_kinds)
+    )
     return InternalCallAnalysis(
         internal_call_rvas=tuple(calls),
         internal_return_rvas=tuple(
@@ -1995,17 +2355,30 @@ def _analyze_internal_calls(instructions, base: int, end: int) -> InternalCallAn
             sorted(ip for ip, modes in return_modes.items() if "top-level" in modes)
         ),
         max_call_depth=max_depth,
+        external_calls=external_calls,
+        max_stack_bytes=deepest_seen,
+        fault_padding_rvas=tuple(sorted(fault_padding)),
     )
 
 
 def analyze_internal_calls(code: bytes, base: int = 0x1000) -> InternalCallAnalysis:
-    """Return the proven direct internal-call topology or raise LiftUnsupported."""
+    """Return the proven CALL/RET topology under the production native-frame
+    contract (see `_analyze_internal_calls`), or raise LiftUnsupported."""
     instructions = _decode_exact(code, base)
-    return _analyze_internal_calls(instructions, base, base + len(code))
+    return _analyze_internal_calls(
+        instructions, base, base + len(code), strict_frame=True
+    )
 
 
-def lift_function(code: bytes, base: int = 0x1000, optimize_flags: bool = True) -> str:
+def lift_function(code: bytes, base: int = 0x1000, optimize_flags: bool = True,
+                  *, strict_frame: bool = False) -> str:
     """Lift x64 machine code into Daedalus VM assembly, or raise LiftUnsupported.
 
-    `base` is the virtual address the code is decoded at (for branch targets)."""
-    return _Lifter(code, base, optimize_flags=optimize_flags).lift()
+    `base` is the virtual address the code is decoded at (for branch targets).
+    Production callers pass ``strict_frame=True`` so the bytecode is only
+    produced for functions that honor the native bridge's stack contract; the
+    lenient default keeps instruction-level oracle snippets (for example a
+    lone ``pop rsp``) liftable."""
+    return _Lifter(
+        code, base, optimize_flags=optimize_flags, strict_frame=strict_frame
+    ).lift()

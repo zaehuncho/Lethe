@@ -23,6 +23,7 @@ add_library(lethe_stub_x64 SHARED
     src/daedalus_vm.c
     src/daedalus_trampoline.asm
     src/daedalus_x64_thunk.asm
+    src/daedalus_x64_callout.asm
     src/entry_thunks.asm
     src/cet_wrappers.asm
     src/miniz.c

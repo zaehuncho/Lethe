@@ -19,8 +19,9 @@ from typing import Any, Sequence
 from iced_x86 import Decoder, FlowControl, Mnemonic, OpKind
 
 try:
-    from . import x64_lifter
+    from . import direct_control_flow, x64_lifter
 except ImportError:  # standalone tools/tests
+    import direct_control_flow  # type: ignore
     import x64_lifter  # type: ignore
 
 try:
@@ -109,9 +110,11 @@ class FunctionCandidate:
     indirect_target_closure_proven: bool
     internal_direct_call_count: int = 0
     max_internal_call_depth: int = 0
+    native_call_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "native_call_count": self.native_call_count,
             "direct_control_proof_status": self.direct_control_proof_status,
             "direct_control_rejection_reason": self.direct_control_rejection_reason,
             "direct_reference_gate_passed": self.direct_reference_gate_passed,
@@ -565,22 +568,36 @@ def _strict_decode(
                     f"indirect or non-near branch at RVA 0x{instruction.ip:X}",
                     UnsupportedInstruction(instruction.ip, str(instruction)),
                 )
-            if instruction.near_branch_target not in starts:
+            target = instruction.near_branch_target
+            if not rva <= target < rva + len(code):
+                # A tail jump to another function or a jump into a separate
+                # (chained) fragment of this one: the extent is not closed.
+                kind = "jump" if instruction.mnemonic == Mnemonic.JMP else "conditional jump"
                 return (
                     instructions,
-                    f"branch target RVA 0x{instruction.near_branch_target:X} is "
+                    f"branch target RVA 0x{target:X} is not an instruction "
+                    f"boundary of the declared extent: the {kind} leaves it",
+                    UnsupportedInstruction(instruction.ip, str(instruction)),
+                )
+            if target not in starts:
+                return (
+                    instructions,
+                    f"branch target RVA 0x{target:X} is "
                     "not an instruction boundary",
                     UnsupportedInstruction(instruction.ip, str(instruction)),
                 )
     final = instructions[-1]
+    previous = instructions[-2] if len(instructions) > 1 else None
     # The extent must not fall off its end. A plain RET guarantees that, and so
     # does a terminal unconditional near JMP: the loop above already proved its
     # target is an instruction boundary inside this extent (the usual shape of a
-    # function whose epilogue is laid out before a loop or cold tail).
-    if not x64_lifter.is_closed_terminator(final):
+    # function whose epilogue is laid out before a loop or cold tail). An INT3
+    # right after a CALL is MSVC's no-return padding and lifts to a fail-fast.
+    if not x64_lifter.is_closed_terminator(final, previous):
         return (
             instructions,
-            "declared extent must end in a plain RET or an in-extent near JMP",
+            "declared extent must end in a plain RET, an in-extent near JMP, "
+            "or INT3 padding after a CALL",
             UnsupportedInstruction(final.ip, str(final)),
         )
     return instructions, None, None
@@ -616,7 +633,8 @@ def _lift_status(
     if decode_error:
         return False, decode_error, decode_instruction
     try:
-        assembly = x64_lifter.lift_function(code, base=extent.rva)
+        x64_lifter.analyze_internal_calls(code, base=extent.rva)
+        assembly = x64_lifter.lift_function(code, base=extent.rva, strict_frame=True)
         daedalus_asm.assemble(assembly)
     except (x64_lifter.LiftUnsupported, SyntaxError, ValueError) as exc:
         first = _traceback_instruction(exc)
@@ -663,19 +681,17 @@ def _scan_direct_control(
         code = _read_executable(
             sections, record.begin, record.end - record.begin, "runtime function"
         )
-        instructions = tuple(Decoder(64, code, ip=record.begin))
-        cursor = record.begin
-        for instruction in instructions:
-            if instruction.ip != cursor or instruction.code == 0 or instruction.len <= 0:
-                raise FunctionDiscoveryError(
-                    f"undecodable runtime function at RVA 0x{cursor:X}"
-                )
-            instruction_starts.add(instruction.ip)
-            cursor += instruction.len
-        if cursor != record.end:
-            raise FunctionDiscoveryError(
-                f"runtime function 0x{record.begin:X} decode did not consume its extent"
+        # MSVC can place a dense switch's jump table inside the function's own
+        # range; its bytes either fail a linear decode or decode as bogus
+        # instructions. Share the production decoder: recursive descent with
+        # proven table bounds where needed, every byte explained.
+        try:
+            instructions = direct_control_flow.decode_runtime_instructions(
+                code, record.begin
             )
+        except direct_control_flow.DirectControlFlowError as exc:
+            raise FunctionDiscoveryError(str(exc)) from exc
+        instruction_starts.update(instruction.ip for instruction in instructions)
         decoded.extend(instructions)
 
     edges = []
@@ -837,11 +853,13 @@ def discover_functions(
         liftable, rejection, first = _lift_status(extent, sections)
         internal_call_count = 0
         max_internal_call_depth = 0
+        native_call_count = 0
         if liftable:
             code = _read_executable(sections, extent.rva, extent.size, "candidate")
             call_analysis = x64_lifter.analyze_internal_calls(code, base=extent.rva)
             internal_call_count = len(call_analysis.internal_call_rvas)
             max_internal_call_depth = call_analysis.max_call_depth
+            native_call_count = len(call_analysis.external_calls)
         candidate_gaps = global_gaps
         if extent.heuristic:
             candidate_gaps = _coverage_gaps(
@@ -889,6 +907,7 @@ def discover_functions(
             indirect_target_closure_proven=False,
             internal_direct_call_count=internal_call_count,
             max_internal_call_depth=max_internal_call_depth,
+            native_call_count=native_call_count,
         ))
 
     return FunctionDiscoveryReport(

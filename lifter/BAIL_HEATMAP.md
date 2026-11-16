@@ -1,56 +1,61 @@
 # Bail Heatmap — `OrionNative.exe`
 
-Source: `tools/virtualization_report.py --format json` over
-a private production target (`OrionNative.exe`).
-4,874 candidate functions total; 5 liftable, 4,869 rejected.
+Source: `tools/virtualization_report.py <exe> --format json` over a private
+production target (`OrionNative.exe`, 3,634,176 bytes, SHA-256
+`93C7915E807A2C48EC9823FEA7FB0257BB353D41507004537C4511FF31783F69`, the
+newest local build on 2026-11-16). The earlier version of this file was taken
+on a different build (4,874 candidates) and is superseded.
 
-## Bail reasons ranked by function count
+4,950 candidates (4,949 `.pdata` runtime functions + 1 export without a range).
 
-| Rank | Bucket | Functions blocked | % of rejections |
-|---|---|---|---|
-| 1 | exception_bearing (EHANDLER\|UHANDLER, UHANDLER, CHAININFO, EHANDLER) | 3,576 | 73.4% |
-| 2 | cross_extent_target (call target outside lifted function) | 527 | 10.8% |
-| 3 | indirect_call (indirect/non-near call) | 507 | 10.4% |
-| 4 | other (branch target not an instruction boundary) | 170 | 3.5% |
-| 5 | other (declared extent must end in plain RET) | 45 | 0.9% |
-| 6 | indirect_jmp (indirect/non-near branch + 1 export-leaf jmp-qword) | 37 | 0.8% |
-| 7 | simd_fp (movsd/movups/vmovd) | 4 | 0.1% |
-| 8 | other (cpuid, gs-segment override, too-small-for-patch) | 3 | 0.1% |
-
-x87, locked, wide_div, oversize_shld_shrd, recursive: 0 observed — none of the
-surveyed functions reach those lifter-internal checks; they're dominated out
-by the exception_bearing / cross_extent_target gates upstream.
-
-## Top 10 individual bailing functions (by size)
-
-| Function | Size (bytes) | Bail reason |
+| | before (`hardening/native` d81c888) | after (lane/virt-coverage) |
 |---|---|---|
-| sub_0006A4F0 | 54,137 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_001B6550 | 31,656 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_00022040 | 23,338 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_0007C7F0 | 18,071 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_00049720 | 13,793 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_00035BE0 | 10,105 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_00032550 | 9,267 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_0002E200 | 8,071 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_00020070 | 6,848 | exception_bearing (EHANDLER\|UHANDLER) |
-| sub_000CFA60 | 6,613 | exception_bearing (EHANDLER\|UHANDLER) |
+| liftable | 4 | 1,008 |
+| liftable with a passing direct-control proof (starter manifest) | 0 | 1,008 |
+| global direct-control analysis | rejected: undecodable runtime function at RVA 0x1CD7C | passed |
+| liftable functions using native call-outs | n/a | 1,004 |
 
-The largest bailing functions are uniformly C++ exception-frame bearers, not
-SIMD/FP users — the biggest instruction-level bail (SIMD) only appears in
-tiny leaf functions (movsd/movups/vmovd single instructions).
+## Rejections after this lane, ranked
 
-## What would unlock the most functions
+| Rank | Bucket | Functions | % of 3,942 |
+|---|---|---|---|
+| 1 | exception_bearing EHANDLER\|UHANDLER | 2,054 | 52.1% |
+| 2 | exception_bearing UHANDLER | 974 | 24.7% |
+| 3 | exception_bearing CHAININFO | 597 | 15.1% |
+| 4 | JMP/Jcc leaves the declared extent (tail jump, or jump into a chained fragment) | 170 | 4.3% |
+| 5 | indirect `jmp` in the extent (switch dispatch / `jmp [rip+disp]` tail call) | 38 | 1.0% |
+| 6 | SIMD/FP (`movups` 26, `xorps` 14, `movsd` 8, `movaps` 6, `movdqa` 2, `movd` 2, `subsd` 1, `vmovd` 1) | 60 | 1.5% |
+| 7 | extent does not end in RET / in-extent JMP / INT3-after-CALL (falls into a chained fragment) | 18 | 0.5% |
+| 8 | 64-bit DIV/IDIV | 4 | 0.1% |
+| 9 | untracked stack-pointer write (dynamic alignment / alloca) | 4 | 0.1% |
+| 10 | LOCK / atomic memory forms (`lock inc`, `lock xadd`, memory `xchg`) | 6 | 0.2% |
+| 11 | guest frame deeper than the 0x800-byte reservation (0xCB8) | 4 | 0.1% |
+| 12 | other (unsupported control flow 3, EHANDLER-only 3, gs: segment 2, recursion 1, `bsr` 1, `cpuid` 1, export without range 1, too small 1) | 13 | 0.3% |
 
-1. **Exception/SEH-frame support** (model EHANDLER/UHANDLER/CHAININFO unwind
-   data or accept functions whose handler is a no-op path) — unlocks ~3,576
-   functions (73%), including all 10 largest bailing functions.
-2. **Cross-extent/indirect-call resolution** (whole-program call graph instead
-   of per-function extent, or a safe native-call escape) — unlocks 527 + 507
-   = 1,034 functions (21%) combined.
-3. **Instruction-boundary/extent-shape fixes** (branch target validation,
-   RET-terminated extents) — 215 functions (4.4%), likely decoder/PDATA
-   extent-accuracy bugs rather than ISA gaps.
-4. **Indirect jmp resolution** — 37 functions (0.8%).
-5. **SIMD/FP scalar support** — only 4 functions (0.1%) observed bailing on
-   this binary; low yield here despite being the headline ISA gap.
+Rejections before this lane (same binary): exception_bearing 3,628;
+cross-extent CALL 537; indirect CALL 522; branch target "not an instruction
+boundary" 170 (all of them were really jumps *leaving* the extent; the message
+now says so); does not end in RET 43; indirect jmp 38; SIMD 4; other 4.
+
+## What unlocked the 1,004
+
+* Direct `call rel32` out of the extent and `call qword ptr [rip+disp]` (every
+  indirect call in the non-EH set of this binary has that form, all through
+  `.rdata` slots) lift to native call-outs (`lifter/README.md` Cut 12).
+* INT3 padding after a no-return CALL now closes an extent (33 functions).
+* The global direct-control proof decodes the six runtime functions with
+  MSVC switch tables embedded in their range (recursive descent, table sizes
+  proven by the bounds check, every byte explained) instead of rejecting the
+  whole binary.
+
+## What would unlock the most next
+
+1. **Exception-bearing functions (3,628, 92% of what is left).** The call-out
+   machine frame + retained source RUNTIME_FUNCTION already present the
+   original function to the unwinder; UHANDLER-only C++ frames (974) are the
+   next step (`lifter/EXCEPTION_FRAME_DESIGN.md` §11.3).
+2. **Tail jumps and chained fragments (170 + 18).** 81 are `jmp` to another
+   function (64 of them to one no-`.pdata` thunk at RVA 0x1C9230); the rest jump
+   into CHAININFO fragments of the same function, which needs multi-range
+   selection.
+3. **Scalar SSE moves (60).** Mostly `movups`/`xorps` struct copies/zeroing.

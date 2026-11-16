@@ -2,6 +2,15 @@
 
 One row per `LiftUnsupported` call site (line numbers as of `hardening/native`).
 
+> **Stale since Cut 12 (lifter/README.md):** direct CALLs out of the extent and
+> `call qword ptr [rip+disp]` no longer bail (native call-outs); `call reg`,
+> `call [reg+disp]` and every JMP leaving the extent still do. New bails live in
+> `_stack_transfer` / `_analyze_internal_calls` (untracked stack-pointer write,
+> frame deeper than `GUEST_STACK_BYTES`, RSP above the entry RSP, unbalanced
+> outer RET, misaligned native call, INT3 that is not call padding) and are only
+> enforced under `strict_frame=True` (production). Line numbers below predate
+> these changes.
+
 | Line | Mnemonic/pattern | Bucket |
 |---|---|---|
 | 182 | unsupported register | other |

@@ -95,10 +95,42 @@ extern "C" {
 #error "x64 lifter frame no longer fits in Daedalus locals"
 #endif
 
+/* Native call-outs (lifter `call_import`, stub/src/daedalus_x64_callout.asm).
+ *
+ * DVM_X64_GUEST_STACK_BYTES is the stack below a virtualized function's entry
+ * RSP that the common bridge keeps free of its own state; the lifter proves
+ * every selected function stays inside it (lifter/x64_lifter.py
+ * GUEST_STACK_BYTES). A call-out copies at most that much of the guest frame
+ * as the callee's home space + stack arguments. XMM0-XMM5 (the Win64 volatile
+ * vector argument/return registers, never touched by lifted code) are carried
+ * in the context so values pass through the VM to and from native callees. */
+#define DVM_X64_GUEST_STACK_BYTES 2048u
+#define DVM_X64_CALLOUT_WINDOW_QWORDS 256u
+#define DVM_X64_XMM_QWORDS 12u
+
 typedef struct DaedalusX64Context {
     uint64_t gpr[DVM_X64_GPR_COUNT];
     uint64_t rflags;
+    uint64_t xmm[DVM_X64_XMM_QWORDS];   /* XMM0..XMM5, low qword first */
 } DaedalusX64Context;
+
+/* One native call-out request/result. Layout is fixed for the MASM routine. */
+typedef struct DaedalusX64Callout {
+    uint64_t gpr[DVM_X64_GPR_COUNT];   /* +0   in/out; gpr[RSP] is never written */
+    uint64_t rflags;                   /* +128 in: arithmetic flags; out: RFLAGS */
+    uint64_t target;                   /* +136 callee VA                        */
+    uint64_t return_va;                /* +144 original return-site VA (unwind) */
+    uint64_t unwind_rsp;               /* +152 guest RSP at the CALL (unwind)   */
+    uint64_t window_bytes;             /* +160 guest argument window, 32..2048  */
+    uint64_t xmm[DVM_X64_XMM_QWORDS];  /* +168 in/out XMM0..XMM5               */
+} DaedalusX64Callout;
+
+#define DVM_X64_CALLOUT_SIZE 264u
+
+/* Runs one call-out on the current (interpreter) stack. Returns 0. A harness
+ * that links daedalus_vm.c without the MASM routine resolves this name to a
+ * fail-closed fallback (daedalus_x64_callout_unavailable, returns -1). */
+int daedalus_x64_callout(DaedalusX64Callout *frame);
 
 /* Versions 3/4 include a separately relocated image base. Older descriptors
  * are rejected by the common bridge instead of running with stale CALL VAs. */
@@ -106,7 +138,7 @@ typedef struct DaedalusX64Context {
 #define DVM_X64_DESCRIPTOR_SIZE    24u
 #define DVM_X64_PAGED_DESCRIPTOR_VERSION 4u
 #define DVM_X64_PAGED_DESCRIPTOR_SIZE    40u
-#define DVM_X64_CONTEXT_SIZE       136u
+#define DVM_X64_CONTEXT_SIZE       232u
 
 typedef struct DaedalusX64Descriptor {
     uint32_t version;
@@ -129,6 +161,8 @@ typedef char DaedalusX64DescriptorSizeGuard[
     sizeof(DaedalusX64Descriptor) == DVM_X64_DESCRIPTOR_SIZE ? 1 : -1];
 typedef char DaedalusX64PagedDescriptorSizeGuard[
     sizeof(DaedalusX64PagedDescriptor) == DVM_X64_PAGED_DESCRIPTOR_SIZE ? 1 : -1];
+typedef char DaedalusX64CalloutSizeGuard[
+    sizeof(DaedalusX64Callout) == DVM_X64_CALLOUT_SIZE ? 1 : -1];
 
 /* ---- opcodes ------------------------------------------------------------ */
 
@@ -263,7 +297,10 @@ typedef enum VvmOpcode {
      * to pre-scaffolding behavior. The Python-side dispatch-table stub that
      * raises NotImplementedError lives in lifter/import_dispatch.py.
      */
-    DVM_CALL_IMPORT            = 0xB0, /* SS3.2 call via IAT slot: import_index: u16 */
+    /* DVM_CALL_IMPORT is now dispatched (native x64 call-out; the u16 operand
+     * is the guest argument window in qwords, see dvm_x64_callout_service);
+     * DVM_JMP_IMPORT is still reserved and faults like any unknown opcode. */
+    DVM_CALL_IMPORT            = 0xB0, /* native call-out: window_qwords: u16      */
     DVM_JMP_IMPORT             = 0xB1  /* SS3.2 tail-call via IAT slot:   import_index: u16 */
 } VvmOpcode;
 
@@ -355,6 +392,11 @@ typedef struct DaedalusVM {
     int            rolling;    /* 1 => code is a rolling ('VR') container    */
     VvmRolling     roll;       /* history-keyed decode state (per-run)       */
 #endif
+    /* x64 call-out state (DVM_CALL_IMPORT). Only daedalus_vm_exec_x64* enable
+     * call-outs; the vector registers are imported from / committed to the
+     * DaedalusX64Context like the GPR locals. */
+    uint64_t       x64_xmm[DVM_X64_XMM_QWORDS];
+    int            x64_callouts;
 } DaedalusVM;
 
 /* ---- public API --------------------------------------------------------- */

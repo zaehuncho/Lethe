@@ -149,8 +149,11 @@ def test_early_top_level_returns_remain_distinct_from_internal_ret() -> None:
 @pytest.mark.parametrize(
     ("source", "reason"),
     (
-        ("call 0x9000; ret", "outside lifted function"),
+        # A direct CALL out of the extent is now a native call-out (proven in
+        # tests/test_lifter_native_calls.py); a direct JMP out still is not.
+        ("jmp 0x9000", "outside lifted function"),
         ("call rax; ret", "indirect / non-near call"),
+        ("call qword ptr [rax+8]; ret", "indirect / non-near call"),
         ("call 0x2200; ret", "recursive internal call"),
         (
             "test rcx, rcx; jz shared; call shared; ret; shared: ret",
