@@ -94,6 +94,7 @@ try:  # package import (normal case)
         FLAG_HAS_TLS, FLAG_HAS_EXCEPTIONS, FLAG_ANTIDEBUG, FLAG_MEMGUARD,
         FLAG_PAGED_DVM, FLAG_LOAD_CONFIG, FLAG_DLL_PRELOAD_IAT,
         FLAG_PROCESS_HARDENING, FLAG_TAMPER_MONITOR,
+        FLAG_MEMGUARD_EVICT, FLAG_MEMGUARD_BIND,
     )
     from .pe_analyze import ParsedPE
 except ImportError:  # pragma: no cover - allows standalone / importlib file loading
@@ -103,6 +104,7 @@ except ImportError:  # pragma: no cover - allows standalone / importlib file loa
         FLAG_HAS_TLS, FLAG_HAS_EXCEPTIONS, FLAG_ANTIDEBUG, FLAG_MEMGUARD,
         FLAG_PAGED_DVM, FLAG_LOAD_CONFIG, FLAG_DLL_PRELOAD_IAT,
         FLAG_PROCESS_HARDENING, FLAG_TAMPER_MONITOR,
+        FLAG_MEMGUARD_EVICT, FLAG_MEMGUARD_BIND,
     )
     from pe_analyze import ParsedPE  # type: ignore
 
@@ -152,6 +154,8 @@ class PayloadOptions:
     memory_guard: bool = False
     process_hardening: bool = False
     tamper_monitor: bool = False
+    memory_guard_evict: bool = False
+    memory_guard_bind: bool = False
     compression_level: int = 9
 
 
@@ -423,6 +427,8 @@ def build_payload(
     memory_guard = bool(getattr(options, "memory_guard", False))
     process_hardening = bool(getattr(options, "process_hardening", False))
     tamper_monitor = bool(getattr(options, "tamper_monitor", False))
+    memory_guard_evict = bool(getattr(options, "memory_guard_evict", False))
+    memory_guard_bind = bool(getattr(options, "memory_guard_bind", False))
     level = int(getattr(options, "compression_level", 9))
     if not isinstance(paged_vm, bool):
         raise TypeError("paged_vm must be a boolean")
@@ -438,6 +444,10 @@ def build_payload(
         raise ValueError(
             "the runtime tamper monitor is EXE-only; a DLL cannot safely own its "
             "background worker thread under the loader lock")
+    if (memory_guard_evict or memory_guard_bind) and not memory_guard:
+        raise ValueError(
+            "memory-guard eviction and integrity binding refine the memory "
+            "guard; they require memory_guard")
     if paged_vm != requires_paged_vm:
         raise ValueError(
             "paged_vm must match the materialized selected-function paging contract"
@@ -509,6 +519,10 @@ def build_payload(
         flags |= FLAG_PROCESS_HARDENING
     if tamper_monitor:
         flags |= FLAG_TAMPER_MONITOR
+    if memory_guard_evict:
+        flags |= FLAG_MEMGUARD_EVICT
+    if memory_guard_bind:
+        flags |= FLAG_MEMGUARD_BIND
     if paged_vm:
         flags |= FLAG_PAGED_DVM
     if parsed.load_config is not None:

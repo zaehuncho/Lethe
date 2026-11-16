@@ -306,6 +306,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="EXPERIMENTAL opt-in page guard (not release-approved)",
     )
     parser.add_argument(
+        "--memory-guard-evict",
+        action="store_true",
+        help=("EXPERIMENTAL (requires --memory-guard): a background worker "
+              "re-encrypts guarded pages that have been idle for ~3 s, so the "
+              "resident plaintext is bounded by recent use without host "
+              "cooperation (not release-approved)"),
+    )
+    parser.add_argument(
+        "--memory-guard-bind",
+        action="store_true",
+        help=("EXPERIMENTAL (requires --memory-guard): fold the stub's own code "
+              "integrity (and, with --anti-debug on, debugger-attach state) into "
+              "the memory guard's page keys, so tampering surfaces as a failed "
+              "page decrypt instead of a patchable branch (not release-approved)"),
+    )
+    parser.add_argument(
         "--process-hardening",
         action="store_true",
         help=("opt in to irreversible EXE process mitigations and restricted "
@@ -613,6 +629,8 @@ def main(argv: "list[str] | None" = None) -> int:
     options = PackOptions(
         anti_debug=(args.anti_debug == "on"),
         memory_guard=args.memory_guard,
+        memory_guard_evict=args.memory_guard_evict,
+        memory_guard_bind=args.memory_guard_bind,
         process_hardening=args.process_hardening,
         tamper_monitor=args.tamper_monitor,
         keep_overlay=args.keep_overlay,

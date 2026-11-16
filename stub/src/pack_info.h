@@ -29,6 +29,8 @@
 #define LETHE_FLAG_PROCESS_HARDENING 0x80u
 #define LETHE_FLAG_TAMPER_MONITOR 0x100u  /* opt-in periodic runtime tamper monitor */
 #define LETHE_FLAG_SERVER_SHARD_PIPE 0x200u /* require one broker VSG3 stdin frame */
+#define LETHE_FLAG_MEMGUARD_EVICT 0x400u  /* opt-in: memguard background eviction of idle pages (requires MEMGUARD) */
+#define LETHE_FLAG_MEMGUARD_BIND  0x800u  /* opt-in: fold stub-code integrity (+debugger state with ANTIDEBUG) into memguard page keys */
 
 /* Import func entry: hint_or_ordinal == LETHE_IMPORT_BY_HASH means the function
  * is resolved by FNV-1a hash of its name (walking the export table); any other

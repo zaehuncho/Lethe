@@ -179,6 +179,19 @@ void memguard_shutdown(void);
 void *memguard_filter_import(void *resolved);
 
 /*
+ * Thread-start gate, called by the stub's TLS anchor on DLL_THREAD_ATTACH
+ * before any protected TLS callback runs. A no-op unless memguard is
+ * installed; while a cooperative sweep has every other thread frozen, a newly
+ * created thread waits here (briefly) instead of running protected code.
+ */
+void memguard_thread_gate(void);
+
+/* Nonzero when the calling thread is memguard's own sweep worker. The TLS
+ * anchor skips the protected program's thread attach/detach callbacks for it,
+ * exactly as for the tamper monitor's worker. */
+int  memguard_owns_current_thread(void);
+
+/*
  * Continuous self-integrity check for the runtime tamper monitor.
  *
  * Under the existing memguard lock, recompute the CRC32 of every currently

@@ -54,6 +54,9 @@ FLAG_DLL_PRELOAD_IAT = 1 << 6
 FLAG_PROCESS_HARDENING = 1 << 7
 FLAG_TAMPER_MONITOR = 1 << 8   # opt-in periodic runtime tamper monitor (0x100)
 FLAG_SERVER_SHARD_PIPE = 1 << 9  # require one VSG3 stdin frame from the broker
+# Experimental memguard refinements (both require FLAG_MEMGUARD, EXE-only):
+FLAG_MEMGUARD_EVICT = 1 << 10  # background eviction of idle guarded pages (0x400)
+FLAG_MEMGUARD_BIND  = 1 << 11  # fold stub-code integrity into page keys   (0x800)
 
 LOAD_CONFIG_INDEX_MAGIC = b"LCFGIDX1"
 _LOAD_CONFIG_INDEX = struct.Struct("<8sII")

@@ -959,6 +959,88 @@ int crypto_aes256gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12],
                                 (const uint8_t *)aad, aad_len);
 }
 
+/* The stream state stores the portable key schedule in place. */
+typedef char crypto_gcm_stream_rk_fits[
+    (sizeof(aes256_ctx) <= sizeof(((crypto_gcm_stream *)0)->rk)) ? 1 : -1];
+
+/* GHASH(H, aad, ct) || lengths, then compare E(J0) ^ S with the tag. The
+ * authentication pass uses the carry-less-multiply path when the CPU has it;
+ * the keystream always comes from the portable AES so the state stays a plain
+ * key schedule that stream_end can wipe. */
+int crypto_aes256gcm_stream_begin(crypto_gcm_stream *st, const uint8_t key[32],
+                                  const uint8_t nonce[12],
+                                  const uint8_t *ct, size_t ct_len,
+                                  const uint8_t tag[16],
+                                  const void *aad, size_t aad_len)
+{
+    aes256_ctx *aes = (aes256_ctx *)(void *)st->rk;
+    uint8_t H[16], S[16], lb[16], ekj0[16];
+    const uint8_t *ap = (const uint8_t *)aad;
+    uint8_t diff = 0;
+
+    aes256_key_expand(aes, key);
+    xzero(H, 16);
+    aes256_encrypt_block(aes, H, H);
+    xcopy(st->ctr, nonce, 12);
+    st->ctr[12] = 0; st->ctr[13] = 0; st->ctr[14] = 0; st->ctr[15] = 1;
+    gcm_length_block(lb, aad_len, ct_len);
+
+    if (crypto_hw_available()) {
+        __m128i hp[4];
+        __m128i acc = _mm_setzero_si128();
+        hp[0] = gcm_bswap(_mm_loadu_si128((const __m128i *)H));
+        hp[1] = ghash_clmul(hp[0], hp[0]);
+        hp[2] = ghash_clmul(hp[1], hp[0]);
+        hp[3] = ghash_clmul(hp[2], hp[0]);
+        acc = ghash_hw_update(acc, hp, ap, aad_len);
+        acc = ghash_hw_update(acc, hp, ct, ct_len);
+        acc = ghash_hw_update(acc, hp, lb, 16);
+        _mm_storeu_si128((__m128i *)S, gcm_bswap(acc));
+        xzero(hp, sizeof(hp));
+    } else {
+        ghash_table table;
+        ghash_table_init(&table, H);
+        xzero(S, 16);
+        ghash_update(S, &table, ap, aad_len);
+        ghash_update(S, &table, ct, ct_len);
+        ghash_update(S, &table, lb, 16);
+        xzero(&table, sizeof(table));
+    }
+    aes256_encrypt_block(aes, st->ctr, ekj0);
+    for (int k = 0; k < 16; k++) diff |= (uint8_t)((S[k] ^ ekj0[k]) ^ tag[k]);
+
+    xzero(H, sizeof(H));
+    xzero(S, sizeof(S));
+    xzero(ekj0, sizeof(ekj0));
+    st->used = 16;   /* no keystream buffered; first xor advances to J0+1 */
+    if (diff != 0) {
+        crypto_aes256gcm_stream_end(st);
+        return 1;
+    }
+    return 0;
+}
+
+void crypto_aes256gcm_stream_xor(crypto_gcm_stream *st, const uint8_t *in,
+                                 uint8_t *out, size_t len)
+{
+    const aes256_ctx *aes = (const aes256_ctx *)(const void *)st->rk;
+    size_t i;
+    for (i = 0; i < len; ++i) {
+        if (st->used >= 16) {
+            for (int b = 15; b >= 12; b--) { if (++st->ctr[b]) break; }
+            aes256_encrypt_block(aes, st->ctr, st->ks);
+            st->used = 0;
+        }
+        out[i] = (uint8_t)(in[i] ^ st->ks[st->used++]);
+    }
+}
+
+void crypto_aes256gcm_stream_end(crypto_gcm_stream *st)
+{
+    if (st)
+        xzero(st, sizeof(*st));
+}
+
 int crypto_csprng(void *buf, size_t len)
 {
     NTSTATUS st;

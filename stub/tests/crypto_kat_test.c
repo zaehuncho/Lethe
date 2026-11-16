@@ -52,7 +52,7 @@ int main(int argc, char **argv)
     uint8_t *blob;
     long size;
     size_t pos = 0;
-    unsigned gcm = 0, gcm_reject = 0, sha = 0, kdf = 0;
+    unsigned gcm = 0, gcm_reject = 0, gcm_stream = 0, sha = 0, kdf = 0;
 
     if (argc != 2 || (file = fopen(argv[1], "rb")) == NULL)
         return 2;
@@ -103,6 +103,44 @@ int main(int argc, char **argv)
                 }
                 ++gcm_reject;
             }
+            /* The two-pass stream must agree with the one-shot decrypt on
+             * every vector: same accept/reject verdict, same plaintext when
+             * fed in uneven chunks, nothing written on reject, state wiped. */
+            {
+                static const size_t chunks[] = { 1, 7, 16, 33, 4096, 5 };
+                crypto_gcm_stream st;
+                const uint8_t *sp = (const uint8_t *)&st;
+                size_t off = 0, c = 0, z;
+                memset(out, 0xA5, ct_len + 1u);
+                rc = crypto_aes256gcm_stream_begin(&st, key, nonce,
+                                                   ct_len ? ct : NULL, ct_len, tag,
+                                                   aad_len ? aad : NULL, aad_len);
+                if ((rc == 0) != (expect_ok != 0)) {
+                    fprintf(stderr, "GCM stream verdict differs (aad=%u ct=%u)\n",
+                            aad_len, ct_len);
+                    return 13;
+                }
+                if (rc == 0) {
+                    while (off < ct_len) {
+                        size_t n = chunks[c++ % (sizeof(chunks) / sizeof(chunks[0]))];
+                        if (n > ct_len - off) n = ct_len - off;
+                        crypto_aes256gcm_stream_xor(&st, ct + off, out + off, n);
+                        off += n;
+                    }
+                    if (memcmp(out, pt, ct_len) != 0 || out[ct_len] != 0xA5) {
+                        fprintf(stderr, "GCM stream plaintext differs (ct=%u)\n", ct_len);
+                        return 14;
+                    }
+                    crypto_aes256gcm_stream_end(&st);
+                    ++gcm_stream;
+                }
+                for (z = 0; z < sizeof(st); ++z) {
+                    if (sp[z] != 0) {
+                        fprintf(stderr, "GCM stream state not wiped\n");
+                        return 15;
+                    }
+                }
+            }
             free(out);
         } else if (kind == 'S') {
             uint32_t len = rd32(blob + pos);
@@ -134,6 +172,10 @@ int main(int argc, char **argv)
         } else {
             return 4;
         }
+    }
+    if (gcm_stream != gcm) {
+        fprintf(stderr, "GCM stream accepted %u of %u vectors\n", gcm_stream, gcm);
+        return 16;
     }
     printf("crypto KAT: PASS engine=%s sha_engine=%s gcm=%u gcm_reject=%u "
            "sha256=%u hkdf=%u\n",

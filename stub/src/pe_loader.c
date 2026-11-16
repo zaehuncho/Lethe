@@ -1913,7 +1913,13 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
                        LETHE_FLAG_DLL_PRELOAD_IAT |
                        LETHE_FLAG_PROCESS_HARDENING |
                        LETHE_FLAG_TAMPER_MONITOR |
-                       LETHE_FLAG_SERVER_SHARD_PIPE))
+                       LETHE_FLAG_SERVER_SHARD_PIPE |
+                       LETHE_FLAG_MEMGUARD_EVICT |
+                       LETHE_FLAG_MEMGUARD_BIND))
+        return 1;
+    /* Eviction and integrity binding refine memguard; alone they are malformed. */
+    if ((cpi->flags & (LETHE_FLAG_MEMGUARD_EVICT | LETHE_FLAG_MEMGUARD_BIND)) &&
+        !(cpi->flags & LETHE_FLAG_MEMGUARD))
         return 1;
     if (!!(cpi->flags & LETHE_FLAG_DLL_PRELOAD_IAT) != !!cpi->is_dll)
         return 1;

@@ -242,6 +242,7 @@ def _candidate_is_live(info: container.PackInfo, offset: int,
         | container.FLAG_PAGED_DVM | container.FLAG_LOAD_CONFIG
         | container.FLAG_DLL_PRELOAD_IAT | container.FLAG_PROCESS_HARDENING
         | container.FLAG_TAMPER_MONITOR | container.FLAG_SERVER_SHARD_PIPE
+        | container.FLAG_MEMGUARD_EVICT | container.FLAG_MEMGUARD_BIND
     )
     if info.flags & ~allowed_flags:
         return False

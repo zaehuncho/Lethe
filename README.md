@@ -97,6 +97,8 @@ python lethe.py INPUT [OUTPUT] [--anti-debug {on,off}]
 | `--dll` | off | force DLL mode; requires `--enable-experimental-dll` and is not release-approved |
 | `--anti-debug` | `off` | experimental debugger checks; enable only for targeted validation |
 | `--memory-guard` | off | experimental on-demand page decryption; not release-approved |
+| `--memory-guard-evict` | off | experimental, requires `--memory-guard`: background re-encryption of idle guarded pages |
+| `--memory-guard-bind` | off | experimental, requires `--memory-guard`: fold stub-code integrity (and, with `--anti-debug on`, debugger-attach state) into page keys |
 | `--process-hardening` | off | opt in to irreversible EXE process mitigations and restricted default DLL search directories; unavailable for DLL mode |
 | `--keep-overlay` | off | append the input's overlay (data after its last section: appended archives, launcher scripts, installer payloads) unchanged to the output. Without it, an input with an overlay is refused instead of silently broken. Overlay bytes are not encrypted, and only programs that find them relative to end-of-file keep working |
 | `--virtualize-function NAME:RVA:SIZE` | none | select one exact first-party function extent; repeatable |
@@ -177,29 +179,38 @@ Concrete, honest limitations of the offline layer:
   loader-facing PE/section geometry required by resources, exports, and host APIs,
   while clearing nonessential import/debug/bound-import/IAT metadata. A determined analyst
   can still reconstruct executable pages after they activate.
-- **Native memory-guard activation is monotonic by default.** First touch briefly
-  inflates an executable section, immediately re-wraps untouched pages, and leaves
-  activated pages immutable RX. This avoids corrupting concurrent execution;
-  a long-running process can eventually expose every native page via memory
-  snapshot. Hosts that need to bound the resident plaintext window have two
-  live tools: `memguard_get_activation_stats()` reports a point-in-time
-  snapshot of page/section counters, and `memguard_evict_idle_cooperative()`
-  runs the opt-in cooperative sweep — SuspendThread every other thread, read
-  each Rip, re-arm each candidate page no thread currently sits inside, slew-
-  capped at `max(1, min(64, total_pages/10))` per sweep. Default mode runs one
-  synchronous pass (~1-5 ms stop-the-world); soak mode starts a background
-  worker on a jittered interval (default 60 s, overridable via the
-  `LETHE_MEMGUARD_IDLE_MS` env var). Design, test plan, and rollout phases
-  live in `docs/MEMGUARD_CYCLING_DESIGN.md`. Selected VM bytecode continues
-  to use the stronger authenticated one-page cache because the interpreter
-  owns every fetch.
+- **Native memory-guard activation is monotonic by default.** First touch streams
+  an executable section (GCM tag verified first, then decrypt + inflate in small
+  chunks, each page re-encrypted under its own derived key as soon as it is
+  complete), so the whole section is never plaintext at once; activated pages
+  then stay immutable RX, and a long-running process can eventually expose every
+  page it has executed via memory snapshot. Page keys are derived on demand from
+  the scattered master key and wiped; no page-key table is resident. The
+  experimental `--memory-guard-evict` option bounds the resident plaintext
+  without host cooperation: idle pages first go NOACCESS with their plaintext
+  untouched (a touch restores them for the cost of one fault), and pages still
+  idle a sweep later are re-encrypted with every other thread frozen (start gate
+  closed, threads suspended, Rips checked). Default cadence is ~1 s, idle
+  threshold ~3 s (`LETHE_MEMGUARD_IDLE_MS` overrides the cadence, clamped to
+  100 ms..60 s). Pages a program keeps executing remain plaintext while hot; a
+  patient analyst taking repeated snapshots still collects every page the
+  program uses. `memguard_get_activation_stats()` and
+  `memguard_evict_idle_cooperative()` are stub-internal and are not reachable
+  from a protected program. Design and measurements live in
+  `docs/MEMGUARD_CYCLING_DESIGN.md`. Selected VM bytecode continues to use the
+  stronger authenticated one-page cache because the interpreter owns every
+  fetch.
 - **Memory guard must stay first in the vectored exception chain.** Programs
   that register their own first-in-line vectored exception or continue handler
   (Node, the Go runtime) are supported when they import
-  `AddVectoredExceptionHandler` / `AddVectoredContinueHandler` normally: the
-  loader routes those imports through a wrapper that re-registers the guard
-  ahead of them. A handler registered through a pointer obtained at run time
-  with `GetProcAddress` is not intercepted and can break a guarded program.
+  `AddVectoredExceptionHandler` / `AddVectoredContinueHandler` normally, or
+  obtain them through their imported `GetProcAddress`: the loader routes those
+  imports, and `GetProcAddress` results, through a wrapper that re-registers the
+  guard ahead of them. A pointer obtained any other way (`LdrGetProcedureAddress`,
+  a manual export-table walk) or a first-in-line handler registered by another
+  module is not intercepted and can break a guarded program.
+- **Memory guard refuses GuardCF-enforced inputs** at pack time (exact call-target
+  registration needs readable code), with or without eviction.
 - **Supported GuardCF load-configs are preserved, not downgraded.** The output
   publishes a loader-visible load config, relocations, GFIDs, restored support
   slots, volatile metadata, CastGuard/GuardMemcpy slots, and runtime target

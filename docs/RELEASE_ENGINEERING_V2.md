@@ -176,9 +176,14 @@ Five blocker rows. Each row has a specific closure recipe below.
 **Closure recipe:**
 1. ✓ Cooperative sweep in `stub/src/memguard.c`
 2. ✓ Structural tests in `tests/test_memguard_cycling.py`
-3. **TODO: native C soak fixtures** (3 fixtures from `docs/MEMGUARD_CYCLING_DESIGN.md`)
-4. **TODO: run `tests/test_memguard_fault_hardening.py` + cycling tests on W10-22H2, W11-23H2, W11-24H2**
-5. **TODO: CET-SS fixture-validation on a CET-compat process**
+3. ✓ (one machine) native soak fixtures: `tests/test_memguard_soak_native.py`
+   (gate `LETHE_RUN_NATIVE_MEMGUARD_SOAK=1`; long soak also needs
+   `LETHE_RUN_NATIVE_MEMGUARD_LONG_SOAK=1`) and the dump probe
+   `tests/test_dump_resistance.py` (`LETHE_RUN_NATIVE_DUMP_PROBE=1`)
+4. **TODO: run the native soak + dump-probe suites + `tests/test_memguard_fault_hardening.py` + cycling tests on W10-22H2, W11-23H2, W11-24H2 clean VMs**
+5. ✓ (one machine, Zen 3 / W11 26200) CET-SS: fixture forced to user shadow
+   stacks `ALWAYS_ON` at creation runs the eviction stress exactly; still TODO on
+   Intel CET hardware and the VM matrix
 6. Flip row to `proven` once all three Windows versions show green
 
 ### 3.4 Row: `provenance.fresh_native_stub`
