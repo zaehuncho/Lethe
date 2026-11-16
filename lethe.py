@@ -204,22 +204,23 @@ def _llvm_obf_seed_type(value: str) -> str:
     return seed
 
 
-def _find_llvm_obf_plugin(script_dir: str) -> "str | None":
-    """Locate the compiled Lethe LLVM obfuscation pass plugin.
-
-    Checked locations, in order: the tracked prebuilt directory and the local
-    CMake build output (``obfuscation/BUILD.md``), including the per-config
-    subdirectory a Visual Studio generator produces. Returns the first plugin
-    file found, or ``None`` if the plugin has not been built yet.
-    """
-    names = ("LetheObfuscation.dll", "LetheObfuscation.so", "LetheObfuscation.dylib")
-    search_dirs = (
+def _llvm_obf_search_dirs(script_dir: str) -> "tuple[str, ...]":
+    return (
         os.path.join(script_dir, "stub", "prebuilt"),
         os.path.join(script_dir, "obfuscation", "build"),
         os.path.join(script_dir, "obfuscation", "build", "Release"),
         os.path.join(script_dir, "obfuscation", "build", "Debug"),
     )
-    for base in search_dirs:
+
+
+def _find_llvm_obf_driver(script_dir: str) -> "str | None":
+    """Locate the standalone ``lethe-obf`` driver (obfuscation/BUILD.md).
+
+    This is the supported flow on Windows: the prebuilt LLVM release's
+    clang-cl cannot host the pass plugin.
+    """
+    names = ("lethe-obf.exe", "lethe-obf") if os.name == "nt" else ("lethe-obf",)
+    for base in _llvm_obf_search_dirs(script_dir):
         for name in names:
             candidate = os.path.join(base, name)
             if os.path.isfile(candidate):
@@ -227,7 +228,78 @@ def _find_llvm_obf_plugin(script_dir: str) -> "str | None":
     return None
 
 
-def _record_llvm_obf_hint(script_dir: str, level: int, seed: "str | None") -> str:
+def _find_llvm_obf_plugin(script_dir: str) -> "str | None":
+    """Locate the compiled Lethe LLVM obfuscation pass plugin.
+
+    Checked locations, in order: the tracked prebuilt directory and the local
+    CMake build output (``obfuscation/BUILD.md``), including the per-config
+    subdirectory a Visual Studio generator produces. Returns the first plugin
+    file found, or ``None`` if the plugin has not been built yet. Only usable
+    with a plugin-capable clang/opt (not the prebuilt Windows release).
+    """
+    names = ("LetheObfuscation.dll", "LetheObfuscation.so", "LetheObfuscation.dylib")
+    for base in _llvm_obf_search_dirs(script_dir):
+        for name in names:
+            candidate = os.path.join(base, name)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _find_llvm_obf_tool(script_dir: str) -> "tuple[str, str] | None":
+    """Return ``("driver", path)`` or ``("plugin", path)`` for the compile-time
+    obfuscator, or ``None``. The driver is preferred everywhere; the plugin is
+    accepted only off Windows, where a plugin-capable clang can load it."""
+    driver = _find_llvm_obf_driver(script_dir)
+    if driver is not None:
+        return ("driver", driver)
+    if os.name != "nt":
+        plugin = _find_llvm_obf_plugin(script_dir)
+        if plugin is not None:
+            return ("plugin", plugin)
+    return None
+
+
+def _llvm_obf_matching_clang(tool: str) -> str:
+    """The clang-cl the driver was built against (CMake records it in
+    lethe-obf-toolchain.json next to the binary), else plain ``clang-cl``."""
+    for d in (os.path.dirname(tool), os.path.dirname(os.path.dirname(tool))):
+        rec = os.path.join(d, "lethe-obf-toolchain.json")
+        try:
+            with open(rec, "r", encoding="utf-8") as fh:
+                bin_dir = json.load(fh).get("llvm_bin", "")
+        except (OSError, ValueError):
+            continue
+        cand = os.path.join(bin_dir, "clang-cl.exe" if os.name == "nt" else "clang-cl")
+        if bin_dir and os.path.isfile(cand):
+            return cand
+    return "clang-cl"
+
+
+def _llvm_obf_usage(kind: str, tool: str, level: int, seed: "str | None") -> str:
+    """The exact commands that apply the recorded level/seed at compile time."""
+    import shlex
+    import subprocess
+
+    def q(s: str) -> str:
+        return subprocess.list2cmdline([s]) if os.name == "nt" else shlex.quote(s)
+
+    seed_opt = f" -lethe-seed={q(seed)}" if seed else ""
+    if kind == "driver":
+        cc = q(_llvm_obf_matching_clang(tool))
+        return (
+            f"  1) {cc} /O2 /c foo.c -Xclang -emit-llvm-bc /Fofoo.bc\n"
+            f"  2) {q(tool)} foo.bc -o foo.obf.bc -lethe-obf-level={level}{seed_opt}\n"
+            f"  3) {cc} /O2 /c foo.obf.bc /Fofoo.obj -Xclang -disable-llvm-passes\n"
+            "  (step 3 must keep -disable-llvm-passes and must not get /TP or /TC; "
+            "or use obfuscation/tools/lethe_cl.py as a compiler launcher -- see "
+            "obfuscation/BUILD.md)")
+    env = f"LETHE_OBF_LEVEL={level}" + (f" LETHE_OBF_SEED={q(seed)}" if seed else "")
+    return f"  {env} clang -O2 -fpass-plugin={q(tool)} -c foo.c"
+
+
+def _record_llvm_obf_hint(script_dir: str, level: int, seed: "str | None",
+                          tool: "tuple[str, str] | None" = None) -> str:
     """Write a one-line compile-time LLVM obfuscation hint.
 
     Lethe packs an already-compiled binary; it never invokes clang/clang-cl
@@ -243,6 +315,9 @@ def _record_llvm_obf_hint(script_dir: str, level: int, seed: "str | None") -> st
         "seed": seed,
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if tool is not None:
+        record["flow"] = tool[0]
+        record["tool"] = tool[1]
     out_path = os.path.join(build_dir, "last_obf.json")
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(record, sort_keys=True))
@@ -464,10 +539,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "record a compile-time LLVM obfuscation intensity (0-3) for the "
-            "obfuscation/src/LetheObfuscation.cpp pass plugin; Lethe packs an "
+            "obfuscation/ pass (lethe-obf driver); Lethe packs an "
             "already-compiled binary and does not apply this itself -- see "
-            "obfuscation/BUILD.md. Requires the plugin to already be built "
-            "in stub/prebuilt/ or obfuscation/build/"
+            "obfuscation/BUILD.md. Requires lethe-obf (or, off Windows, the "
+            "pass plugin) to already be built in stub/prebuilt/ or "
+            "obfuscation/build/"
         ),
     )
     parser.add_argument(
@@ -547,24 +623,28 @@ def main(argv: "list[str] | None" = None) -> int:
         print(f"error: input file not found: {args.input}", file=sys.stderr)
         return EXIT_USAGE
     if args.llvm_obf_level is not None or args.llvm_obf_seed is not None:
-        plugin_path = _find_llvm_obf_plugin(_SCRIPT_DIR)
-        if plugin_path is None:
+        tool = _find_llvm_obf_tool(_SCRIPT_DIR)
+        if tool is None:
+            extra = ""
+            if os.name == "nt" and _find_llvm_obf_plugin(_SCRIPT_DIR) is not None:
+                extra = (" (a LetheObfuscation.dll plugin was found, but the "
+                         "prebuilt Windows clang-cl cannot load it)")
             print(
                 "error: --llvm-obf-level/--llvm-obf-seed requires the compiled "
-                "LetheObfuscation pass plugin in stub/prebuilt/ or "
-                "obfuscation/build/ -- build it first, see "
-                "obfuscation/BUILD.md", file=sys.stderr)
+                "lethe-obf driver in stub/prebuilt/ or obfuscation/build/"
+                f"{extra} -- build it first, see obfuscation/BUILD.md",
+                file=sys.stderr)
             return EXIT_USAGE
         obf_level = args.llvm_obf_level if args.llvm_obf_level is not None else 1
-        record_path = _record_llvm_obf_hint(_SCRIPT_DIR, obf_level, args.llvm_obf_seed)
+        record_path = _record_llvm_obf_hint(
+            _SCRIPT_DIR, obf_level, args.llvm_obf_seed, tool)
         seed_note = f", seed={args.llvm_obf_seed}" if args.llvm_obf_seed else ""
         print(
             f"note: recorded compile-time LLVM obfuscation hint "
             f"(level={obf_level}{seed_note}) to {record_path}. Lethe packs an "
-            f"already-compiled binary -- apply this at your NEXT clang/clang-cl "
-            f"build, e.g. clang-cl /O2 -fpass-plugin={plugin_path} "
-            f"-mllvm -lethe-obf-level={obf_level}"
-            + (f" -mllvm -lethe-seed={args.llvm_obf_seed}" if args.llvm_obf_seed else "")
+            f"already-compiled binary -- apply this when you NEXT compile the "
+            f"source, before packing:\n"
+            + _llvm_obf_usage(tool[0], tool[1], obf_level, args.llvm_obf_seed)
         )
     if args.dll and not args.enable_experimental_dll:
         print("error: --dll requires --enable-experimental-dll; DLL packing is "
