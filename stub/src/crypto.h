@@ -36,6 +36,29 @@ int crypto_aes256gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12],
                              const uint8_t tag[16], uint8_t *out_pt,
                              const void *aad, size_t aad_len);
 
+/* Two-pass AES-256-GCM for callers that must not materialize a whole plaintext
+ * unit at once (memguard's first-touch section split). stream_begin verifies
+ * the tag over the complete ciphertext FIRST and returns nonzero (state wiped,
+ * nothing decrypted) on mismatch; only after a successful begin does
+ * stream_xor yield CTR plaintext, in order, chunk by chunk. stream_end wipes
+ * the expanded key and keystream. Same construction and AAD as
+ * crypto_aes256gcm_decrypt, so the two are interchangeable per unit. */
+typedef struct crypto_gcm_stream {
+    uint32_t rk[60];     /* expanded AES-256 key schedule                     */
+    uint8_t  ctr[16];    /* current counter block                             */
+    uint8_t  ks[16];     /* keystream for ctr                                 */
+    uint32_t used;       /* bytes of ks consumed (16 => refill)               */
+} crypto_gcm_stream;
+
+int  crypto_aes256gcm_stream_begin(crypto_gcm_stream *st, const uint8_t key[32],
+                                   const uint8_t nonce[12],
+                                   const uint8_t *ct, size_t ct_len,
+                                   const uint8_t tag[16],
+                                   const void *aad, size_t aad_len);
+void crypto_aes256gcm_stream_xor(crypto_gcm_stream *st, const uint8_t *in,
+                                 uint8_t *out, size_t len);
+void crypto_aes256gcm_stream_end(crypto_gcm_stream *st);
+
 /* Derive the runtime AES key, binding it to the stub's own .text bytes:
  *   mask    = HKDF-SHA256(ikm = SHA256(stub .text region), salt = pi->kdf_salt,
  *                         info = "Lethe-v1")

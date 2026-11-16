@@ -125,35 +125,48 @@ def test_memguard_ctx_carries_sweep_worker_state() -> None:
 
 
 def test_sweep_runs_under_g_lock() -> None:
+    """Every sweep transition runs under g_lock. The soft phase takes it while
+    threads run (it never changes page contents); the hard phase only
+    TRY-acquires it once every other thread is frozen, so a frozen owner makes
+    the sweep back off instead of deadlocking, and nothing can exit the process
+    while the sweep holds it. Callers therefore must NOT hold g_lock."""
     source = _memguard()
     body = _function_body(source, "memguard_evict_idle_cooperative(")
-    # Default-mode path must bracket mg_sweep_inner with EnterCriticalSection /
-    # LeaveCriticalSection on g_lock. The soak worker uses the same lock
-    # internally.
-    assert "EnterCriticalSection(&g_lock)" in body
     assert "mg_sweep_inner(ctx, ms_threshold)" in body
-    assert "LeaveCriticalSection(&g_lock)" in body
+    assert "EnterCriticalSection(&g_lock)" not in body
+    inner = _function_body(source, "mg_sweep_inner(")
+    soft_enter = inner.index("EnterCriticalSection(&g_lock)")
+    soft_leave = inner.index("LeaveCriticalSection(&g_lock)")
+    freeze = inner.index("mg_freeze(&fz)")
+    try_enter = inner.index("TryEnterCriticalSection(&g_lock)")
+    park = inner.index("mg_park_plain_page(ctx, gp,")
+    hard_leave = inner.rindex("LeaveCriticalSection(&g_lock)")
+    thaw = inner.index("mg_thaw(&fz)")
+    assert soft_enter < soft_leave < freeze < try_enter < park < hard_leave < thaw
 
 
 def test_sweep_inner_suspends_before_protection_flipping() -> None:
+    # The freeze primitive orders: gate -> enumerate -> SuspendThread ->
+    # GetThreadContext; the sweep re-arms only between mg_freeze and mg_thaw,
+    # and mg_thaw is where every suspended thread is resumed.
     source = _memguard()
+    freeze = _function_body(source, "static int mg_freeze(")
+    gate = freeze.index("AcquireSRWLockExclusive(&g_thread_gate)")
+    enum = freeze.index("mg_enumerate_other_threads(")
+    suspend = freeze.index("SuspendThread")
+    getcontext = freeze.index("GetThreadContext")
+    assert gate < enum < suspend < getcontext
     body = _function_body(source, "mg_sweep_inner(")
-    # Order: enumerate -> first SuspendThread -> first GetThreadContext ->
-    # last mg_park_plain_page call -> final ResumeThread (the end-of-sweep
-    # cleanup after all parking is done). The OOM-cleanup ResumeThread near
-    # the top of the function is explicitly allowed to appear before the
-    # park-loop; what matters is that the FINAL resume happens after park.
-    enum = body.index("mg_enumerate_other_threads(")
-    suspend = body.index("SuspendThread")
-    getcontext = body.index("GetThreadContext")
-    # The actual re-arm call site, not the comment reference.
-    park = body.index("mg_park_plain_page(ctx, gp)")
-    resume = body.rfind("ResumeThread")
-    assert enum < suspend < getcontext < park < resume, (
-        f"sweep phase ordering is invalid: "
-        f"enum={enum}, suspend={suspend}, getcontext={getcontext}, "
-        f"park={park}, final_resume={resume}"
-    )
+    frozen = body.index("mg_freeze(&fz)")
+    park = body.index("mg_park_plain_page(ctx, gp,")
+    resume = body.index("mg_thaw(&fz)")
+    assert frozen < park < resume, (
+        f"sweep phase ordering is invalid: freeze={frozen}, park={park}, "
+        f"thaw={resume}")
+    thaw = _function_body(source, "static void mg_thaw(")
+    assert "ResumeThread" in thaw
+    assert thaw.index("ResumeThread") < thaw.index(
+        "ReleaseSRWLockExclusive(&g_thread_gate)")
 
 
 def test_sweep_inner_uses_slew_limiter() -> None:
@@ -191,7 +204,7 @@ def test_sweep_inner_reuses_mg_park_plain_page_for_rearm() -> None:
     audited path and prevents the sweep from inventing a divergent re-arm."""
     source = _memguard()
     body = _function_body(source, "mg_sweep_inner(")
-    assert "mg_park_plain_page(ctx, gp)" in body
+    assert "mg_park_plain_page(ctx, gp, ctx->sweep_keys[k])" in body
 
 
 def test_sweep_inner_resets_last_touch_after_rearm() -> None:
@@ -205,13 +218,17 @@ def test_sweep_inner_resets_last_touch_after_rearm() -> None:
 
 def test_sweep_resumes_and_closes_every_handle() -> None:
     source = _memguard()
-    body = _function_body(source, "mg_sweep_inner(")
-    # Every suspended thread must be resumed; every opened handle must be
-    # closed. We require both calls in the final loop.
-    resume_count = body.count("ResumeThread(handles[i])")
-    close_count = body.count("CloseHandle(handles[i])")
-    assert resume_count >= 1
-    assert close_count >= 1
+    body = _function_body(source, "static void mg_thaw(")
+    # Every thread THIS freeze suspended is resumed (and only those: a failed
+    # suspend must never decrement another owner's suspend count); every
+    # opened handle is closed.
+    assert "if (fz->suspended && fz->suspended[i])" in body
+    assert "ResumeThread(fz->handles[i])" in body
+    assert "CloseHandle(fz->handles[i])" in body
+    freeze = _function_body(source, "static int mg_freeze(")
+    assert "fz->suspended[i] = 1;" in freeze
+    # A live thread that cannot be suspended aborts the freeze.
+    assert "WaitForSingleObject(fz->handles[i], 0) == WAIT_OBJECT_0" in freeze
 
 
 # ---- Soak worker ------------------------------------------------------------
@@ -237,15 +254,19 @@ def test_jittered_interval_falls_back_on_csprng_failure() -> None:
 def test_soak_startup_is_idempotent() -> None:
     source = _memguard()
     body = _function_body(source, "memguard_evict_idle_cooperative(")
+    assert "mg_start_sweeper(" in body
     # CAS on sweep_worker_running returns 0 (no-op) if a worker already runs.
-    assert "InterlockedCompareExchange(&ctx->sweep_worker_running, 1, 0)" in body
+    start = _function_body(source, "static int mg_start_sweeper(")
+    assert "InterlockedCompareExchange(&ctx->sweep_worker_running, 1, 0)" in start
 
 
 def test_soak_env_var_parses_without_crt() -> None:
     source = _memguard()
     body = _function_body(source, "memguard_evict_idle_cooperative(")
-    assert 'GetEnvironmentVariableA("LETHE_MEMGUARD_IDLE_MS"' in body
-    # The parser rejects non-digits and short intervals (< 100 ms).
+    parser = _function_body(source, "static uint32_t mg_env_interval_ms(")
+    assert 'GetEnvironmentVariableA("LETHE_MEMGUARD_IDLE_MS"' in parser
+    assert "c < '0' || c > '9'" in parser
+    # The soak API rejects short intervals (< 100 ms).
     assert "v >= 100u" in body
 
 

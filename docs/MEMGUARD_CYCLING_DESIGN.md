@@ -1,6 +1,8 @@
 # Memguard cycling — design (2026-11-03)
 
-**Status:** design + telemetry shipped; cooperative-sweep implementation pending.
+**Status (2026-11-16):** implemented behind the experimental
+`--memory-guard-evict` option (PackInfo flag `0x400`), with native soak and
+concurrency fixtures; see §7. Not release-approved.
 **Owner:** Isaiah. Author: Claude.
 
 The current memguard architecture activates native code pages *monotonically*: once a
@@ -170,6 +172,85 @@ honest-limit paragraph no longer applies to this binary.
    does not change the stub binary layout (ctx is heap-allocated), but confirm.
 
 ---
+
+## 7. As implemented (2026-11-16)
+
+Findings that changed the design while building it:
+
+* The cooperative API was never reachable: `memguard_evict_idle_cooperative`
+  is stub-internal (the stub exports only its entry points), so no protected
+  program could call it. Eviction is therefore an authenticated pack option
+  that starts the worker at install.
+* The original sweep could re-arm a page while a thread ran: a failed
+  `SuspendThread` was ignored (and the thread was later `ResumeThread`-ed,
+  decrementing someone else's suspend count), an unopenable live thread was
+  skipped, and threads created after the Toolhelp snapshot ran unsuspended.
+* **Pre-existing race, independent of eviction:** activation decrypts a page in
+  place under `PAGE_READWRITE`, and the first-touch split inflated the whole
+  section under `PAGE_READWRITE`. A thread reading a guarded page *as data*
+  (MSVC jump tables, pointer tables in executable sections) during that window
+  read half-decrypted bytes. Measured: 1 of 15 runs of the baseline stub crashed
+  on a fixture whose threads read a relocated pointer table in an executable
+  section (`stub/build` race script; see the report).
+
+What the code does now (`stub/src/memguard.c`):
+
+1. **Clock / second chance.** Each sweep first makes pages that have been
+   resident for `>= threshold` NOACCESS *without touching their bytes*
+   (`PG_SOFT`). A touch restores RX for the cost of one fault; no reader can
+   observe a partial page. A read fault marks the page as data (sticky).
+2. **Hard eviction** re-encrypts pages that stayed `PG_SOFT` for a whole sweep.
+   Keys are derived first (the key scatter takes an SRW lock), then
+   `mg_freeze`: close the thread-start gate (a new thread waits in the stub TLS
+   anchor before any protected code), enumerate + open every thread (failure
+   aborts), suspend each (a failed suspend aborts unless the thread exited),
+   read every context; then `TryEnterCriticalSection(&g_lock)` — if a frozen
+   thread owns it the sweep backs off — re-arm pages no Rip sits inside, and
+   `mg_thaw` resumes exactly the threads it suspended. No program thread runs
+   while the sweep holds `g_lock`, so a concurrent `ExitProcess` cannot orphan it.
+3. **Frozen transitions.** The first-touch split and every activation of a data
+   page (read fault, or a page carrying DIR64 fixups) run under `mg_freeze`.
+   Residual: an exec-fault activation of a page never seen as data, racing a
+   cross-page data read of that same page, can still observe the ~µs in-place
+   decrypt window.
+4. **Derived page keys.** No per-page key table: `HKDF(master, per-run salt,
+   label || page)` from the scattered master key, wiped after use.
+5. **Streamed split.** GCM tag verified over the stored unit first, then CTR +
+   `tinfl` in 4 KiB / 32 KiB steps; each page is relocated, CRC'd, encrypted and
+   written under its own one-page RW window. The stored AES blob is wiped after
+   the split.
+6. **Defaults:** interval 1 s (±10 % jitter, `LETHE_MEMGUARD_IDLE_MS` clamped to
+   100 ms–60 s), soft threshold 3 × interval, hard eviction one sweep later,
+   per-sweep cap `clamp(total_pages/4, 16, 512)`.
+7. **Integrity binding (`--memory-guard-bind`, flag `0x800`).** The per-run page
+   salt is stored XOR a keyed 4-lane hash of the stub `.text` (plus, with
+   anti-debug, `PEB.BeingDebugged` and `ProcessDebugPort`) taken at install.
+   Every page-key derivation recomputes it. Tamper surfaces at the next decrypt
+   of a page encrypted *before* the tamper (wrong key, CRC mismatch, fail closed
+   on the faulting program thread); pages re-encrypted *after* the tamper are
+   consistent with the tampered state, so detection is "next cold page", not
+   continuous. Hooking `NtQueryInformationProcess` still defeats the debug-port
+   fold, as it defeats the existing checks.
+
+Not covered yet: Go (no toolchain on the build machine), Node (not run under
+eviction), other Windows builds, clean VMs, Intel CET hardware.
+
+Evidence (this machine: Ryzen 7 5800X, Windows 11 26200; none from other
+Windows builds or clean VMs yet):
+
+| Fixture | Test | Result |
+|---|---|---|
+| 1 single-thread hot/idle | `test_memguard_soak_native.py::test_fixture1_*` | pass |
+| 2 multi-thread stress, 8 workers + churn + concurrent table reads, fixed and ASLR | `test_fixture2_*[fixed/aslr]` (2 runs each) | pass |
+| CET-SS forced on (`ALWAYS_ON` creation policy, flags `0x105`) | `test_cetcompat_*` | pass |
+| first VEH via `GetProcAddress` | `test_first_vectored_handler_*` | pass |
+| Rust std threads + `catch_unwind` panics, 100 ms cadence | `test_rust_std_runtime_*` | pass |
+| concurrent reads of a guarded pointer table (race script, 40 runs) | baseline stub vs this stub | 6/40 crashed vs 0/40 (also 0/40 with eviction) |
+| `--memory-guard-bind`: 1-byte stub `.text` patch from outside | `test_integrity_binding_*` | next decrypt fails closed (exit 13); unbound control runs on |
+| `--memory-guard-bind --anti-debug on`: debugger attached after start | `test_debugger_attach_*` | next decrypt fails closed (exit 13); without anti-debug runs on |
+| GuardCF input + memory guard | `test_cfg_enforced_input_is_refused_*` | pack refused (existing rule) |
+| 3 long soak | `test_fixture3_*` (opt-in `LETHE_RUN_NATIVE_MEMGUARD_LONG_SOAK=1`) | see report |
+| dump probe | `test_dump_resistance.py` | see report |
 
 ## 6. References
 

@@ -14,6 +14,7 @@
 
 #include "tls_anchor.h"
 #include "pe_loader.h"
+#include "stub_hooks.h"   /* memguard_thread_gate / memguard_owns_current_thread */
 
 #pragma section(".tls$AAA", long, read, write)
 #pragma section(".tls$ZZZ", long, read, write)
@@ -37,6 +38,15 @@ extern void NTAPI lethe_stub_tls_callback(PVOID module, DWORD reason,
 void NTAPI lethe_stub_tls_callback_impl(PVOID module, DWORD reason,
                                         PVOID reserved)
 {
+    if (reason == DLL_THREAD_ATTACH || reason == DLL_THREAD_DETACH) {
+        /* memguard's sweep worker is the stub's thread, not the program's. */
+        if (memguard_owns_current_thread())
+            return;
+        /* Hold a new thread here, before any protected code, while a memguard
+         * sweep has the rest of the process frozen. No-op otherwise. */
+        if (reason == DLL_THREAD_ATTACH)
+            memguard_thread_gate();
+    }
     pe_loader_tls_anchor_dispatch(module, reason, reserved);
 }
 

@@ -136,17 +136,25 @@ def test_memguard_key_region_lock_failure_is_fatal() -> None:
 
 
 def test_memguard_decryption_scratch_lock_failure_is_fatal() -> None:
+    # The streamed split keeps a bounded plaintext window (inflate dictionary +
+    # one burst) in ONE locked scratch: a lock failure is fatal before any key
+    # is reassembled, and every later exit funnels through the single wipe +
+    # unlock + release at `out:`.
     source = _source()
     decrypt = _function_body(source, "mg_decrypt_section(")
 
-    assert "if (!lethe_virtual_lock(scratch, S->stored_size))" in decrypt
+    assert "if (!lethe_virtual_lock(sc, scratch_bytes))" in decrypt
     lock_failure = decrypt[
-        decrypt.index("if (!lethe_virtual_lock(scratch, S->stored_size))"):
+        decrypt.index("if (!lethe_virtual_lock(sc, scratch_bytes))"):
         decrypt.index("/* Prefer the scattered key")
     ]
-    assert "VirtualFree(scratch, 0, MEM_RELEASE);" in lock_failure
+    assert "VirtualFree(sc, 0, MEM_RELEASE);" in lock_failure
     assert "return -1;" in lock_failure
-    assert decrypt.count("VirtualUnlock(scratch, S->stored_size);") >= 5
+    cleanup = decrypt[decrypt.index("out:"):]
+    assert "mg_zero(sc, scratch_bytes);" in cleanup
+    assert "VirtualUnlock(sc, scratch_bytes);" in cleanup
+    assert decrypt.count("VirtualUnlock(sc, scratch_bytes);") == 1
+    assert "mz_uncompress" not in decrypt       # never inflate a whole section
 
 
 def test_guard_keeps_its_exception_and_continue_handlers_first() -> None:
@@ -177,7 +185,9 @@ def test_guard_keeps_its_exception_and_continue_handlers_first() -> None:
     assert "resolved == (void *)g_real_add_vch" in import_filter
     assert "s_guard_filters_imports = mg_want;" in loader
     assert "proc = (FARPROC)memguard_filter_import((void *)proc);" in loader
-    assert source.count("RemoveVectoredContinueHandler(ctx->vch);") == 2
+    # Removed on install rollback (eviction start failure, arming failure) and
+    # on shutdown.
+    assert source.count("RemoveVectoredContinueHandler(ctx->vch);") == 3
 
 
 def test_tamper_monitor_worker_is_a_valid_call_target_and_invisible_to_tls() -> None:

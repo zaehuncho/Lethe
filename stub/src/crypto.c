@@ -450,6 +450,81 @@ int crypto_aes256gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12],
     return rc;
 }
 
+/* GHASH(H, aad, ct) || lengths, then compare E(J0) ^ S with the tag. */
+int crypto_aes256gcm_stream_begin(crypto_gcm_stream *st, const uint8_t key[32],
+                                  const uint8_t nonce[12],
+                                  const uint8_t *ct, size_t ct_len,
+                                  const uint8_t tag[16],
+                                  const void *aad, size_t aad_len)
+{
+    const aes256_ctx *aes = (const aes256_ctx *)(const void *)st->rk;
+    uint8_t H[16], zero[16], S[16], lb[16], ekj0[16], blk[16];
+    const uint8_t *ap = (const uint8_t *)aad;
+    uint64_t aad_bits = (uint64_t)aad_len * 8;
+    uint64_t ct_bits  = (uint64_t)ct_len * 8;
+    uint8_t diff = 0;
+    size_t i;
+
+    aes256_key_expand((aes256_ctx *)(void *)st->rk, key);
+    xzero(zero, 16);
+    aes256_encrypt_block(aes, zero, H);
+    xcopy(st->ctr, nonce, 12);
+    st->ctr[12] = 0; st->ctr[13] = 0; st->ctr[14] = 0; st->ctr[15] = 1;
+    xzero(S, 16);
+
+    i = 0;
+    while (i + 16 <= aad_len) { ghash_block(S, H, ap + i); i += 16; }
+    if (i < aad_len) {
+        xzero(blk, 16);
+        xcopy(blk, ap + i, aad_len - i);
+        ghash_block(S, H, blk);
+    }
+    i = 0;
+    while (i + 16 <= ct_len) { ghash_block(S, H, ct + i); i += 16; }
+    if (i < ct_len) {
+        xzero(blk, 16);
+        xcopy(blk, ct + i, ct_len - i);
+        ghash_block(S, H, blk);
+    }
+    for (int k = 0; k < 8; k++) lb[k]     = (uint8_t)(aad_bits >> (56 - 8 * k));
+    for (int k = 0; k < 8; k++) lb[8 + k] = (uint8_t)(ct_bits  >> (56 - 8 * k));
+    ghash_block(S, H, lb);
+    aes256_encrypt_block(aes, st->ctr, ekj0);
+    for (int k = 0; k < 16; k++) diff |= (uint8_t)((S[k] ^ ekj0[k]) ^ tag[k]);
+
+    xzero(H, sizeof(H));
+    xzero(S, sizeof(S));
+    xzero(ekj0, sizeof(ekj0));
+    xzero(blk, sizeof(blk));
+    st->used = 16;   /* no keystream buffered; first xor advances to J0+1 */
+    if (diff != 0) {
+        crypto_aes256gcm_stream_end(st);
+        return 1;
+    }
+    return 0;
+}
+
+void crypto_aes256gcm_stream_xor(crypto_gcm_stream *st, const uint8_t *in,
+                                 uint8_t *out, size_t len)
+{
+    const aes256_ctx *aes = (const aes256_ctx *)(const void *)st->rk;
+    size_t i;
+    for (i = 0; i < len; ++i) {
+        if (st->used >= 16) {
+            for (int b = 15; b >= 12; b--) { if (++st->ctr[b]) break; }
+            aes256_encrypt_block(aes, st->ctr, st->ks);
+            st->used = 0;
+        }
+        out[i] = (uint8_t)(in[i] ^ st->ks[st->used++]);
+    }
+}
+
+void crypto_aes256gcm_stream_end(crypto_gcm_stream *st)
+{
+    if (st)
+        xzero(st, sizeof(*st));
+}
+
 int crypto_csprng(void *buf, size_t len)
 {
     NTSTATUS st;
