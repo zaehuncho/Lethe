@@ -1,23 +1,19 @@
 //===- LetheObfuscation.cpp - Lethe custom compile-time obfuscator --------===//
 //
-// Lethe obfuscation pass plugin  --  the "OLLVM but everything custom" layer.
+// Lethe obfuscation pass  --  the "OLLVM but everything custom" layer.
 //
 // Lethe already PACKS the shipping PE (per-section deflate + AES-256-GCM,
 // import elision, anti-debug, anti-dump).  Packing hides the code until it is
-// unpacked in RAM.  This plugin attacks the *other* half of the problem: once
+// unpacked in RAM.  This pass attacks the *other* half of the problem: once
 // an analyst has unpacked the image, the machine code they recover should have
 // no readable structure.  We do that at COMPILE TIME, in LLVM IR, before the
 // backend ever emits x64 -- so there is no runtime unpack cost and nothing for
 // a dumper to strip.
 //
-// Why custom instead of stock OLLVM?  Off-the-shelf deobfuscators
-// (D-810, SATURN, generic Triton/angr recipes) pattern-match the *known* OLLVM
-// transforms.  Every knob here is driven by a PER-BUILD SEED
-// (env LETHE_OBF_SEED, or the -lethe-seed pass option), so two builds of the
-// same source produce different flattened dispatchers, different opaque
-// predicates, different bogus blocks, and a different subset of MBA rewrites.
-// A tool tuned to one build does not transfer to the next, and there is no
-// public signature for "Lethe flavour" flattening because it is ours.
+// Every knob is driven by a PER-BUILD SEED (env LETHE_OBF_SEED, or the
+// -lethe-seed option), so two builds of the same source produce different
+// flattened dispatchers, different opaque predicates, different bogus blocks,
+// and a different subset of MBA rewrites.
 //
 // House rules (mirrored from Lethe's README / daedalus_mba.py):
 //   * Correctness is NON-NEGOTIABLE.  Every transform here is semantics-
@@ -25,17 +21,32 @@
 //     over the integers Z (and would *break* under two's-complement wraparound
 //     mod 2^n), we deliberately substitute an identity that is exact in
 //     Z/2^n and say so at the call site.  See emitOpaqueTrue().
-//   * The MBA identities are the same ones daedalus_mba.py PROVES with an
-//     oracle:  a^b = (a|b) - (a&b),  a+b = (a^b) + 2*(a&b).
+//   * Any construct a transform cannot provably handle is LEFT UNTOUCHED
+//     (the function or block is skipped, never "best-effort" rewritten).
+//   * The primary MBA identities are the ones daedalus_mba.py PROVES with an
+//     oracle (a^b = (a|b) - (a&b), a+b = (a^b) + 2*(a&b), ...); the seed picks
+//     between those and one alternate per opcode. Every identity and opaque
+//     predicate is checked exhaustively by obfuscation/tests/test_identities.py.
 //
-// Modern LLVM only:  new PassManager, opaque pointers, PassInfoMixin,
-// PreservedAnalyses run(Function&, FunctionAnalysisManager&).
-// Targeted at LLVM 17 / 18.  See the API-version caveats in obfuscation/README.md
-// and the inline "API NOTE" comments -- these are the exact spots to check when
-// you build this on a newer/older LLVM.
+// This file holds only the transforms.  The two front ends that run them are
+// LetheObfDriver.cpp (standalone lethe-obf tool -- the working Windows flow)
+// and LethePlugin.cpp (pass plugin, for hosts that support plugins).
+//
+// Built and validated against LLVM 18.1.8 (new PassManager, opaque pointers).
+// API NOTE (LLVM >= 19): DemoteRegToStack / DemotePHIToStack take an
+// std::optional<BasicBlock::iterator> AllocaPoint instead of Instruction*, and
+// the Instruction-pointer insertion constructors are deprecated. We only use
+// the defaulted AllocaPoint and IRBuilder insertion, which keeps this file
+// source-compatible, but re-run the oracle when you move LLVM versions.
 //
 //===----------------------------------------------------------------------===//
 
+#include "LetheObfuscation.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -43,21 +54,15 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
-#include "llvm/IR/PassManager.h" // PreservedAnalyses, FunctionAnalysisManager,
-                                 // createModuleToFunctionPassAdaptor
-#include "llvm/Passes/OptimizationLevel.h"
-#include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/Transforms/Utils/Local.h" // DemoteRegToStack / DemotePHIToStack
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringRef.h"
+#include "llvm/Transforms/Utils/Local.h" // DemoteRegToStack / DemotePHIToStack,
+                                         // removeUnreachableBlocks
 
 #include <cstdint>
 #include <cstdlib>
@@ -68,24 +73,14 @@
 
 using namespace llvm;
 
-// Windows DLL export: LLVM's PassPlugin loader resolves "llvmGetPassPluginInfo"
-// via GetProcAddress, so on Windows the symbol MUST be exported from the DLL.
-// LLVM_ATTRIBUTE_WEAK expands to nothing on MSVC, which is fine.
-#if defined(_WIN32)
-#define LETHE_EXPORT __declspec(dllexport)
-#else
-#define LETHE_EXPORT
-#endif
-
-#define LETHE_DEBUG_TYPE "lethe-obf"
-
 //===----------------------------------------------------------------------===//
 // Command-line / environment configuration.
 //
-// Precedence for every knob:  explicit pass option  >  environment variable  >
-// built-in default.  Environment variables are the ergonomic path for a build
-// pipeline ("set LETHE_OBF_SEED=%GIT_SHA% & clang-cl ..."); the -mllvm options
-// exist for one-off opt(1) experiments.
+// Precedence for every knob:  explicit -lethe-* option  >  environment
+// variable  >  built-in default.  Environment variables are the ergonomic path
+// for a build pipeline; they are also the ONLY path that reaches a pass plugin
+// loaded into a host that keeps its own private copy of LLVM's option registry
+// (see obfuscation/BUILD.md, "Why not -fpass-plugin on Windows").
 //===----------------------------------------------------------------------===//
 
 static cl::opt<std::string>
@@ -102,24 +97,32 @@ static cl::opt<int>
              cl::init(-1)); // -1 == "not set on the command line"
 
 static cl::opt<bool> OptFlatten("lethe-flatten",
-                                cl::desc("Enable control-flow flattening."),
+                                cl::desc("Enable control-flow flattening "
+                                         "(env LETHE_OBF_FLATTEN)."),
                                 cl::init(true));
 static cl::opt<bool> OptOpaque("lethe-opaque",
-                               cl::desc("Enable opaque-predicate insertion."),
+                               cl::desc("Enable opaque-predicate insertion "
+                                        "(env LETHE_OBF_OPAQUE)."),
                                cl::init(true));
 static cl::opt<bool> OptMBA("lethe-mba",
-                            cl::desc("Enable MBA arithmetic substitution."),
+                            cl::desc("Enable MBA arithmetic substitution "
+                                     "(env LETHE_OBF_MBA)."),
                             cl::init(true));
 static cl::opt<bool> OptBCF("lethe-bcf",
-                            cl::desc("Enable bogus control flow / block split."),
+                            cl::desc("Enable bogus control flow / block split "
+                                     "(env LETHE_OBF_BCF)."),
                             cl::init(true));
+static cl::opt<bool> OptStats("lethe-stats",
+                              cl::desc("Print one report line per function to "
+                                       "stderr (env LETHE_OBF_STATS)."),
+                              cl::init(false));
 
 namespace {
 
 // FNV-1a 64 -- the same hash family Lethe's stub uses for import resolution.
 // We use it both to fold a build-id string into a numeric seed and to spread
 // the global seed per-function so every function gets its own PRNG stream.
-static uint64_t fnv1a64(StringRef S) {
+uint64_t fnv1a64(StringRef S) {
   uint64_t H = 1469598103934665603ULL;
   for (unsigned char C : S) {
     H ^= C;
@@ -128,7 +131,85 @@ static uint64_t fnv1a64(StringRef S) {
   return H;
 }
 
-static uint64_t parseSeed(StringRef S) {
+// Parse "0"/"1"/"true"/"false"/"on"/"off"/"yes"/"no". Unknown text keeps the
+// default and warns, so a typo never silently flips a transform.
+bool envBool(const char *Name, bool Default) {
+  const char *E = std::getenv(Name);
+  if (!E)
+    return Default;
+  std::string L = StringRef(E).trim().lower();
+  if (L == "1" || L == "true" || L == "on" || L == "yes")
+    return true;
+  if (L == "0" || L == "false" || L == "off" || L == "no")
+    return false;
+  errs() << "[lethe-obf] warning: ignoring " << Name << "='" << E
+         << "' (expected 0/1/true/false)\n";
+  return Default;
+}
+
+bool knob(const cl::opt<bool> &Opt, const char *Env) {
+  if (Opt.getNumOccurrences())
+    return Opt;
+  return envBool(Env, Opt);
+}
+
+lethe::LetheConfig buildConfig() {
+  lethe::LetheConfig C;
+
+  // --- seed -------------------------------------------------------------
+  bool HaveSeed = false;
+  if (OptSeed.getNumOccurrences() && !OptSeed.getValue().empty()) {
+    C.Seed = lethe::parseLetheSeed(OptSeed.getValue());
+    HaveSeed = C.Seed != 0;
+  }
+  if (!HaveSeed) {
+    if (const char *E = std::getenv("LETHE_OBF_SEED")) {
+      C.Seed = lethe::parseLetheSeed(StringRef(E));
+      HaveSeed = C.Seed != 0;
+    }
+  }
+  if (!HaveSeed) {
+    // Deliberate fixed fallback so a build without a seed is still
+    // reproducible (never a *random* transform you cannot reproduce for a
+    // crash repro). Pipelines SHOULD set LETHE_OBF_SEED per build.
+    C.Seed = 0xC0FFEE1234ABCDEFULL;
+    C.SeedIsFallback = true;
+  }
+
+  // --- level ------------------------------------------------------------
+  int Lvl = 1;
+  if (OptLevel.getNumOccurrences() && OptLevel >= 0) {
+    Lvl = OptLevel;
+  } else if (const char *E = std::getenv("LETHE_OBF_LEVEL")) {
+    int V = 0;
+    if (StringRef(E).trim().getAsInteger(10, V)) // TRUE on error
+      errs() << "[lethe-obf] warning: ignoring LETHE_OBF_LEVEL='" << E
+             << "' (expected 0..3); using 1\n";
+    else
+      Lvl = V;
+  }
+  if (Lvl < 0)
+    Lvl = 0;
+  if (Lvl > 3)
+    Lvl = 3;
+  C.Level = static_cast<unsigned>(Lvl);
+
+  C.Flatten = knob(OptFlatten, "LETHE_OBF_FLATTEN");
+  C.Opaque = knob(OptOpaque, "LETHE_OBF_OPAQUE");
+  C.MBA = knob(OptMBA, "LETHE_OBF_MBA");
+  C.BCF = knob(OptBCF, "LETHE_OBF_BCF");
+  C.Stats = knob(OptStats, "LETHE_OBF_STATS");
+
+  if (C.SeedIsFallback && C.Level > 0)
+    errs() << "[lethe-obf] warning: no LETHE_OBF_SEED / -lethe-seed set; "
+              "using the fixed fallback seed. Set a per-build seed so each "
+              "release differs.\n";
+  return C;
+}
+
+} // namespace
+
+uint64_t lethe::parseLetheSeed(StringRef S) {
   S = S.trim();
   if (S.empty())
     return 0;
@@ -146,114 +227,123 @@ static uint64_t parseSeed(StringRef S) {
   return fnv1a64(S);
 }
 
-struct LetheConfig {
-  uint64_t Seed = 0;
-  unsigned Level = 1;
-  bool Flatten = true;
-  bool Opaque = true;
-  bool MBA = true;
-  bool BCF = true;
+const lethe::LetheConfig &lethe::LetheConfig::get() {
+  // Built once (thread-safe static init) on first use -- i.e. after the
+  // host has parsed its command line -- and cached for the whole process.
+  static const LetheConfig C = buildConfig();
+  return C;
+}
 
-  // Built once (thread-safe static init) and cached for the whole process.
-  static const LetheConfig &get() {
-    static LetheConfig C = build();
-    return C;
-  }
-
-private:
-  static LetheConfig build() {
-    LetheConfig C;
-
-    // --- seed -----------------------------------------------------------
-    bool HaveSeed = false;
-    if (OptSeed.getNumOccurrences() && !OptSeed.getValue().empty()) {
-      C.Seed = parseSeed(OptSeed.getValue());
-      HaveSeed = C.Seed != 0;
-    }
-    if (!HaveSeed) {
-      if (const char *E = std::getenv("LETHE_OBF_SEED")) {
-        C.Seed = parseSeed(StringRef(E));
-        HaveSeed = C.Seed != 0;
-      }
-    }
-    if (!HaveSeed) {
-      // Deliberate fixed fallback so a build without a seed is still
-      // reproducible (never a *random* transform you cannot reproduce for a
-      // crash repro). Pipelines SHOULD set LETHE_OBF_SEED per build.
-      C.Seed = 0xC0FFEE1234ABCDEFULL;
-      errs() << "[lethe-obf] warning: no LETHE_OBF_SEED / -lethe-seed set; "
-                "using the fixed fallback seed. Set a per-build seed so each "
-                "release differs.\n";
-    }
-
-    // --- level ----------------------------------------------------------
-    int Lvl = 1;
-    if (OptLevel.getNumOccurrences() && OptLevel >= 0)
-      Lvl = OptLevel;
-    else if (const char *E = std::getenv("LETHE_OBF_LEVEL"))
-      Lvl = std::atoi(E);
-    if (Lvl < 0)
-      Lvl = 0;
-    if (Lvl > 3)
-      Lvl = 3;
-    C.Level = static_cast<unsigned>(Lvl);
-
-    C.Flatten = OptFlatten;
-    C.Opaque = OptOpaque;
-    C.MBA = OptMBA;
-    C.BCF = OptBCF;
-    return C;
-  }
-};
+namespace {
 
 // Clamp a per-transform probability so even level 3 leaves *some* untouched
 // instructions (uniform saturation is itself a signature).
-static double scaledProb(double perLevel, unsigned level, double cap) {
-  double p = perLevel * static_cast<double>(level);
-  return p > cap ? cap : p;
+double scaledProb(double PerLevel, unsigned Level, double Cap) {
+  double P = PerLevel * static_cast<double>(Level);
+  return P > Cap ? Cap : P;
+}
+
+// Blocks the transforms themselves created. Tracked by pointer, never by name:
+// release builds of clang discard IR value names, so a name check is a no-op
+// there.
+using ScaffoldSet = SmallPtrSet<const BasicBlock *, 32>;
+
+//===----------------------------------------------------------------------===//
+// Source-level opt-out:  __attribute__((annotate("lethe_skip")))  leaves a
+// function completely untouched;  annotate("lethe_noflatten")  keeps the cheap
+// transforms but skips flattening (use it on hot paths).
+//===----------------------------------------------------------------------===//
+
+enum : unsigned { AnnSkip = 1u, AnnNoFlatten = 2u };
+
+unsigned annotationsFor(const Function &F) {
+  const GlobalVariable *GA =
+      F.getParent()->getNamedGlobal("llvm.global.annotations");
+  if (!GA || !GA->hasInitializer())
+    return 0;
+  const auto *CA = dyn_cast<ConstantArray>(GA->getInitializer());
+  if (!CA)
+    return 0;
+  unsigned Bits = 0;
+  for (const Use &U : CA->operands()) {
+    const auto *CS = dyn_cast<ConstantStruct>(U.get());
+    if (!CS || CS->getNumOperands() < 2)
+      continue;
+    if (CS->getOperand(0)->stripPointerCasts() != &F)
+      continue;
+    const auto *Str =
+        dyn_cast<GlobalVariable>(CS->getOperand(1)->stripPointerCasts());
+    if (!Str || !Str->hasInitializer())
+      continue;
+    const auto *Data = dyn_cast<ConstantDataSequential>(Str->getInitializer());
+    if (!Data || !Data->isCString())
+      continue;
+    StringRef S = Data->getAsCString();
+    if (S == "lethe_skip")
+      Bits |= AnnSkip;
+    else if (S == "lethe_noflatten")
+      Bits |= AnnNoFlatten;
+  }
+  return Bits;
+}
+
+bool hasMustTailCall(const Function &F) {
+  for (const BasicBlock &BB : F)
+    for (const Instruction &I : BB)
+      if (const auto *CI = dyn_cast<CallInst>(&I))
+        if (CI->isMustTailCall())
+          return true;
+  return false;
 }
 
 //===----------------------------------------------------------------------===//
 // Opaque-value source.
 //
-// Two internal, NON-constant i32 globals fed by VOLATILE loads. Volatile is the
-// load-bearing detail: it forbids the optimizer from assuming the stored value,
-// so GlobalOpt cannot constant-propagate the initializer and fold our
-// predicates away. A bogus block also volatile-STORES to one of them, which
-// further poisons any "this global is never written" analysis.
+// One private, NON-constant i32 global per module, read only through VOLATILE
+// loads. Volatile is the load-bearing detail: it forbids the optimizer (and the
+// backend) from assuming the stored value, so nothing can constant-propagate
+// the initializer and fold our predicates away. A bogus block also volatile-
+// STORES to it, which further poisons any "this global is never written"
+// analysis. Private linkage keeps the name out of the object's symbol table.
 //===----------------------------------------------------------------------===//
 
-static GlobalVariable *getOpaqueGlobal(Module &M, std::mt19937_64 &RNG) {
-  const char *Name = "__lethe_opaque_state";
+GlobalVariable *getOpaqueGlobal(Module &M, std::mt19937_64 &RNG) {
+  const char *Name = "lethe.opaque";
   if (GlobalVariable *G = M.getGlobalVariable(Name, /*AllowInternal=*/true))
     return G;
   IntegerType *I32 = Type::getInt32Ty(M.getContext());
   Constant *Init = ConstantInt::get(I32, static_cast<uint32_t>(RNG() | 1u));
   auto *G = new GlobalVariable(M, I32, /*isConstant=*/false,
-                               GlobalValue::InternalLinkage, Init, Name);
+                               GlobalValue::PrivateLinkage, Init, Name);
   G->setAlignment(Align(4));
   return G;
 }
 
 // Build an i1 that is ALWAYS TRUE at runtime but opaque to the optimizer/solver.
 //
-// IMPORTANT CORRECTNESS NOTE: the classic textbook predicate 7*y*y - 1 != x*x
-// (and cousins like x*x != 3*y*y) are only guaranteed over the INTEGERS Z. Under
-// two's-complement wraparound mod 2^n they can become FALSE for some x,y, which
-// would divert real control flow into a bogus block -> miscompile. So we do NOT
-// use them. Instead we use low-bit *parity* invariants that are exact for ALL
-// values in Z/2^n:
-//     x*(x+1)  is even           -> product of consecutive integers
-//     x*x + x  is even           -> == x*(x+1)
-//     x | (x+1) is odd           -> consecutive ints, one is odd
-// Each holds bit-for-bit under modular arithmetic, so the predicate is TRUE for
-// every possible runtime value of the volatile-loaded x.
-static Value *emitOpaqueTrue(IRBuilder<> &B, GlobalVariable *G,
-                             std::mt19937_64 &RNG) {
+// IMPORTANT CORRECTNESS NOTE: a predicate that is true over the INTEGERS Z is
+// not automatically true under two's-complement wraparound mod 2^n, and a
+// false "always true" predicate diverts real control flow into a bogus block
+// -> miscompile. (For the record: 7*y*y - 1 != x*x happens to survive mod 2^n
+// -- squares are 0/1/4 mod 8, 7y^2-1 is 3/6/7 mod 8 -- while x*x != 3*y*y is
+// false at x = y = 0 in any ring; tests/test_identities.py pins both down.)
+// We only use low-bit invariants whose proof is itself a mod-2^k argument
+// (the low k bits of a sum/product mod 2^n depend only on the low k bits of
+// the operands), checked exhaustively by tests/test_identities.py:
+//     x*(x+1)   is even          -> product of consecutive integers
+//     x*x + x   is even          -> == x*(x+1)
+//     x*(x^1)   is even          -> x^1 is x+1 or x-1: consecutive again
+//     x*x - x   is even          -> == x*(x-1)
+//     (x|1)^2 == 1 (mod 8)       -> every odd square is 1 mod 8
+// so the predicate is TRUE for every possible runtime value of the volatile-
+// loaded x. All five survive both LLVM's IR optimizer (opt -O3) and the
+// backend (llc -O3). The earlier "(x | (x+1)) & 1 == 1" form was dropped:
+// InstCombine proves it, so it would fold under any IR re-optimization (LTO).
+Value *emitOpaqueTrue(IRBuilder<> &B, GlobalVariable *G, std::mt19937_64 &RNG) {
   LoadInst *X = B.CreateLoad(B.getInt32Ty(), G, /*isVolatile=*/true, "lethe.op");
   Value *One = B.getInt32(1);
   Value *Zero = B.getInt32(0);
-  switch (RNG() % 3) {
+  switch (RNG() % 5) {
   case 0: { // (x*(x+1) & 1) == 0
     Value *T = B.CreateMul(X, B.CreateAdd(X, One));
     return B.CreateICmpEQ(B.CreateAnd(T, One), Zero);
@@ -262,9 +352,18 @@ static Value *emitOpaqueTrue(IRBuilder<> &B, GlobalVariable *G,
     Value *T = B.CreateAdd(B.CreateMul(X, X), X);
     return B.CreateICmpEQ(B.CreateAnd(T, One), Zero);
   }
-  default: { // ((x | (x+1)) & 1) == 1
-    Value *T = B.CreateOr(X, B.CreateAdd(X, One));
-    return B.CreateICmpEQ(B.CreateAnd(T, One), One);
+  case 2: { // (x*(x^1) & 1) == 0
+    Value *T = B.CreateMul(X, B.CreateXor(X, One));
+    return B.CreateICmpEQ(B.CreateAnd(T, One), Zero);
+  }
+  case 3: { // ((x*x - x) & 1) == 0
+    Value *T = B.CreateSub(B.CreateMul(X, X), X);
+    return B.CreateICmpEQ(B.CreateAnd(T, One), Zero);
+  }
+  default: { // (((x|1)*(x|1)) & 7) == 1
+    Value *O = B.CreateOr(X, One);
+    Value *T = B.CreateMul(O, O);
+    return B.CreateICmpEQ(B.CreateAnd(T, B.getInt32(7)), One);
   }
   }
 }
@@ -275,10 +374,11 @@ static Value *emitOpaqueTrue(IRBuilder<> &B, GlobalVariable *G,
 // nothing but fresh constants and a volatile load/store of the opaque global, so
 // there are no dominance hazards. Any PHIs in Target get an undef incoming for
 // this new predecessor edge -- correct precisely because the edge never fires.
-static BasicBlock *makeBogusBlock(Function &F, BasicBlock *Target,
-                                  GlobalVariable *G, std::mt19937_64 &RNG) {
+BasicBlock *makeBogusBlock(Function &F, BasicBlock *Target, GlobalVariable *G,
+                           std::mt19937_64 &RNG, ScaffoldSet &Scaffold) {
   LLVMContext &Ctx = F.getContext();
   BasicBlock *BB = BasicBlock::Create(Ctx, "lethe.bogus", &F);
+  Scaffold.insert(BB);
   IRBuilder<> B(BB);
   LoadInst *X = B.CreateLoad(B.getInt32Ty(), G, /*isVolatile=*/true);
   Value *J = B.CreateMul(X, B.getInt32(static_cast<uint32_t>(RNG() | 1u)));
@@ -288,10 +388,6 @@ static BasicBlock *makeBogusBlock(Function &F, BasicBlock *Target,
   for (PHINode &Phi : Target->phis())
     Phi.addIncoming(UndefValue::get(Phi.getType()), BB);
   return BB;
-}
-
-static bool isLetheScaffold(const BasicBlock &BB) {
-  return BB.getName().starts_with("lethe.");
 }
 
 //===----------------------------------------------------------------------===//
@@ -304,7 +400,7 @@ static bool isLetheScaffold(const BasicBlock &BB) {
 // (no unbounded growth).
 //===----------------------------------------------------------------------===//
 
-static bool substituteMBA(Function &F, std::mt19937_64 &RNG, unsigned Level) {
+unsigned substituteMBA(Function &F, std::mt19937_64 &RNG, unsigned Level) {
   const double Prob = scaledProb(0.35, Level, 0.9);
   std::uniform_real_distribution<double> Chance(0.0, 1.0);
 
@@ -331,44 +427,65 @@ static bool substituteMBA(Function &F, std::mt19937_64 &RNG, unsigned Level) {
     }
   }
 
-  bool Changed = false;
+  unsigned Count = 0;
   for (BinaryOperator *BO : Work) {
     if (Chance(RNG) > Prob)
       continue;
     IRBuilder<> B(BO);
-    Value *A = BO->getOperand(0);
-    Value *C = BO->getOperand(1);
+    // Every identity below reads each operand TWICE. An SSA value that is
+    // undef may legally differ between two uses, which would make the rewrite
+    // a non-refinement of the original op; freezing pins one value. Freeze is
+    // free in codegen (a register copy) and it also stops the DAG combiner
+    // from pattern-matching the expansion straight back to the original op.
+    auto Pin = [&](Value *V) -> Value * {
+      return isa<Constant>(V) ? V : B.CreateFreeze(V);
+    };
+    Value *A = Pin(BO->getOperand(0));
+    Value *C = Pin(BO->getOperand(1));
     Value *NV = nullptr;
+    // Two exact identities per opcode, picked by the seed (all are checked
+    // exhaustively over Z/2^8 and Z/2^16 by tests/test_identities.py, and
+    // end to end by tests/corpus/mba_exhaustive.c).
+    const bool Alt = RNG() & 1;
     switch (BO->getOpcode()) {
-    case Instruction::Add: // a + b = (a^b) + 2*(a&b)
-      NV = B.CreateAdd(B.CreateXor(A, C), B.CreateShl(B.CreateAnd(A, C), 1));
+    case Instruction::Add:
+      NV = Alt ? B.CreateAdd(B.CreateOr(A, C), B.CreateAnd(A, C)) // (a|b)+(a&b)
+               : B.CreateAdd(B.CreateXor(A, C),                   // (a^b)+2(a&b)
+                             B.CreateShl(B.CreateAnd(A, C), 1));
       break;
-    case Instruction::Sub: // a - b = (a^b) - 2*(~a & b)
-      NV = B.CreateSub(B.CreateXor(A, C),
-                       B.CreateShl(B.CreateAnd(B.CreateNot(A), C), 1));
+    case Instruction::Sub:
+      NV = Alt ? B.CreateSub(B.CreateAnd(A, B.CreateNot(C)),       // (a&~b)-(~a&b)
+                             B.CreateAnd(B.CreateNot(A), C))
+               : B.CreateSub(B.CreateXor(A, C),                    // (a^b)-2(~a&b)
+                             B.CreateShl(B.CreateAnd(B.CreateNot(A), C), 1));
       break;
-    case Instruction::Xor: // a ^ b = (a|b) - (a&b)
-      NV = B.CreateSub(B.CreateOr(A, C), B.CreateAnd(A, C));
+    case Instruction::Xor:
+      NV = Alt ? B.CreateSub(B.CreateAdd(A, C),                    // (a+b)-2(a&b)
+                             B.CreateShl(B.CreateAnd(A, C), 1))
+               : B.CreateSub(B.CreateOr(A, C), B.CreateAnd(A, C)); // (a|b)-(a&b)
       break;
-    case Instruction::And: // a & b = (a|b) - (a^b)
-      NV = B.CreateSub(B.CreateOr(A, C), B.CreateXor(A, C));
+    case Instruction::And:
+      NV = Alt ? B.CreateSub(B.CreateAdd(A, C), B.CreateOr(A, C))  // (a+b)-(a|b)
+               : B.CreateSub(B.CreateOr(A, C), B.CreateXor(A, C)); // (a|b)-(a^b)
       break;
-    case Instruction::Or: // a | b = (a&b) + (a^b)
-      NV = B.CreateAdd(B.CreateAnd(A, C), B.CreateXor(A, C));
+    case Instruction::Or:
+      NV = Alt ? B.CreateAdd(C, B.CreateAnd(A, B.CreateNot(C)))    // b+(a&~b)
+               : B.CreateAdd(B.CreateAnd(A, C), B.CreateXor(A, C)); // (a&b)+(a^b)
       break;
     default:
       break;
     }
     if (NV) {
-      // Note: we intentionally drop nsw/nuw poison flags -- the expansion uses
-      // plain wrapping arithmetic, which is always valid even when the original
-      // op promised no-wrap.
+      // Note: we intentionally drop nsw/nuw/disjoint poison flags -- the
+      // expansion uses plain wrapping arithmetic, which is always valid even
+      // when the original op promised no-wrap.
+      NV->takeName(BO);
       BO->replaceAllUsesWith(NV);
       BO->eraseFromParent();
-      Changed = true;
+      ++Count;
     }
   }
-  return Changed;
+  return Count;
 }
 
 //===----------------------------------------------------------------------===//
@@ -379,33 +496,34 @@ static bool substituteMBA(Function &F, std::mt19937_64 &RNG, unsigned Level) {
 // looks live and pollutes every reachability/def-use analysis.
 //===----------------------------------------------------------------------===//
 
-static bool insertOpaquePredicates(Function &F, GlobalVariable *G,
-                                   std::mt19937_64 &RNG, unsigned Level) {
+unsigned insertOpaquePredicates(Function &F, GlobalVariable *G,
+                                std::mt19937_64 &RNG, unsigned Level,
+                                ScaffoldSet &Scaffold) {
   const double Prob = scaledProb(0.25, Level, 0.85);
   std::uniform_real_distribution<double> Chance(0.0, 1.0);
 
   SmallVector<BranchInst *, 32> Uncond;
   for (BasicBlock &BB : F) {
-    if (isLetheScaffold(BB))
+    if (Scaffold.count(&BB))
       continue;
     auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
     if (Br && Br->isUnconditional())
       Uncond.push_back(Br);
   }
 
-  bool Changed = false;
+  unsigned Count = 0;
   for (BranchInst *Br : Uncond) {
     if (Chance(RNG) > Prob)
       continue;
     BasicBlock *Dest = Br->getSuccessor(0);
     IRBuilder<> B(Br);
     Value *Pred = emitOpaqueTrue(B, G, RNG);
-    BasicBlock *Bogus = makeBogusBlock(F, Dest, G, RNG);
+    BasicBlock *Bogus = makeBogusBlock(F, Dest, G, RNG, Scaffold);
     B.CreateCondBr(Pred, Dest, Bogus);
     Br->eraseFromParent();
-    Changed = true;
+    ++Count;
   }
-  return Changed;
+  return Count;
 }
 
 //===----------------------------------------------------------------------===//
@@ -417,35 +535,54 @@ static bool insertOpaquePredicates(Function &F, GlobalVariable *G,
 // through look like a real decision.
 //===----------------------------------------------------------------------===//
 
-static bool bogusControlFlow(Function &F, GlobalVariable *G,
-                             std::mt19937_64 &RNG, unsigned Level) {
+// Instructions that must remain in the entry block: static allocas (moving one
+// out makes it a dynamic, per-execution stack allocation) and llvm.localescape
+// (verifier: entry block only; SEH filters recover the frame through it).
+bool isEntryPinned(const Instruction &I) {
+  if (isa<AllocaInst>(&I))
+    return true;
+  if (const auto *II = dyn_cast<IntrinsicInst>(&I))
+    return II->getIntrinsicID() == Intrinsic::localescape;
+  return false;
+}
+
+unsigned bogusControlFlow(Function &F, GlobalVariable *G, std::mt19937_64 &RNG,
+                          unsigned Level, ScaffoldSet &Scaffold) {
   const double Prob = scaledProb(0.30, Level, 0.85);
   std::uniform_real_distribution<double> Chance(0.0, 1.0);
 
-  // Snapshot the blocks that exist *now*; we skip our own scaffold and any EH
-  // machinery so we never split something that must stay intact.
+  // Snapshot the blocks that exist *now*. Skipped (left whole):
+  //  * our own scaffold;
+  //  * EH pads and blocks ending in anything but br/switch/ret/unreachable
+  //    (invoke, callbr, indirectbr, resume, catchret, cleanupret, ...).
+  // The entry block IS eligible, but only past its last static alloca /
+  // llvm.localescape (both must stay in the entry block).
   SmallVector<BasicBlock *, 32> Blocks;
   for (BasicBlock &BB : F) {
-    if (isLetheScaffold(BB))
+    if (Scaffold.count(&BB) || BB.isEHPad())
       continue;
-    if (BB.isEHPad() || BB.isLandingPad())
-      continue;
-    if (isa<InvokeInst>(BB.getTerminator()) ||
-        isa<CallBrInst>(BB.getTerminator()))
+    const Instruction *T = BB.getTerminator();
+    if (!isa<BranchInst>(T) && !isa<SwitchInst>(T) && !isa<ReturnInst>(T) &&
+        !isa<UnreachableInst>(T))
       continue;
     Blocks.push_back(&BB);
   }
 
-  bool Changed = false;
+  unsigned Count = 0;
   for (BasicBlock *BB : Blocks) {
     if (Chance(RNG) > Prob)
       continue;
 
-    // Choose a split point strictly between the PHIs and the terminator, and
-    // never at an instruction that must lead its block (PHIs, EH pads).
+    // Choose a split point strictly between the PHIs and the terminator (and,
+    // in the entry block, after every entry-pinned instruction).
     SmallVector<Instruction *, 16> Points;
     Instruction *Term = BB->getTerminator();
+    const bool IsEntry = BB == &F.getEntryBlock();
     for (Instruction &I : *BB) {
+      if (IsEntry && isEntryPinned(I)) {
+        Points.clear(); // the tail may only start after the last one
+        continue;
+      }
       if (isa<PHINode>(&I) || &I == Term || I.isEHPad())
         continue;
       Points.push_back(&I);
@@ -462,12 +599,12 @@ static bool bogusControlFlow(Function &F, GlobalVariable *G,
     Instruction *Uncond = BB->getTerminator(); // the auto-inserted br Tail
     IRBuilder<> B(Uncond);
     Value *Pred = emitOpaqueTrue(B, G, RNG);
-    BasicBlock *Bogus = makeBogusBlock(F, Tail, G, RNG);
+    BasicBlock *Bogus = makeBogusBlock(F, Tail, G, RNG, Scaffold);
     B.CreateCondBr(Pred, Tail, Bogus);
     Uncond->eraseFromParent();
-    Changed = true;
+    ++Count;
   }
-  return Changed;
+  return Count;
 }
 
 //===----------------------------------------------------------------------===//
@@ -475,108 +612,137 @@ static bool bogusControlFlow(Function &F, GlobalVariable *G,
 //
 // Collapse the CFG into a dispatcher loop:
 //
-//     entry:  state = C0;  br loopEntry
-//     loopEntry:  s = load state;  switch s [ Ci -> Bi ... ] default swDefault
-//     Bi:  <original body>;  state = C(succ);  br loopEnd        (1 successor)
-//          <original body>;  state = sel(cond,Ct,Cf); br loopEnd (2 successors)
-//          <original body>;  ret / unreachable                   (0 successors)
-//     loopEnd:  br loopEntry
-//     swDefault:  br loopEnd
+//     entry:  state = C(first);  br dispatch
+//     dispatch:  s = load state;  switch s [ Ci -> Bi ... ] default dflt
+//     Bi:  <body>;  state = C(succ);                br backedge  (br)
+//          <body>;  state = select(c, Ct, Cf);      br backedge  (cond br)
+//          <body>;  switch v [k -> Ek ...]                         (switch)
+//              Ek:  state = C(succ_k);              br backedge
+//          <body>;  ret / unreachable                              (exit)
+//     backedge:  br dispatch
+//     dflt:      br backedge        (unreachable at runtime)
 //
 // Case constants are per-build random, so no two builds share a dispatcher.
 //
-// This is the well-known OLLVM construction, re-implemented for the new
-// PassManager / opaque pointers. The subtle correctness point: flattening
-// destroys the natural dominance between blocks (every Bi is now reached only
-// via the dispatcher), so any SSA value defined in one block and used in another
-// -- and every PHI -- must be demoted to a stack slot afterwards. fixStack()
-// does exactly that via LLVM's Demote{Reg,PHI}ToStack utilities.
+// The subtle correctness point: flattening destroys the natural dominance
+// between blocks (every Bi is now reached only via the dispatcher), so every
+// SSA value used outside its defining block -- and every PHI -- is demoted to a
+// stack slot afterwards (fixStack, via LLVM's Demote{Reg,PHI}ToStack).
 //===----------------------------------------------------------------------===//
 
-// Demote cross-block SSA values and all PHIs to stack slots so the flattened
-// CFG type-checks and preserves semantics. Loops until a fixed point because a
-// demotion can expose freshly-cross-block loads (it never does in practice, but
-// the loop is cheap insurance and matches OLLVM's fixStack).
-static void fixStack(Function &F) {
-  std::vector<PHINode *> Phis;
-  std::vector<Instruction *> Regs;
-  bool Again = true;
-  while (Again) {
-    Phis.clear();
-    Regs.clear();
-    for (BasicBlock &BB : F) {
-      for (Instruction &I : BB) {
-        if (auto *P = dyn_cast<PHINode>(&I)) {
-          Phis.push_back(P);
-        } else if (!isa<AllocaInst>(&I) && I.isUsedOutsideOfBlock(&BB)) {
-          // Entry-block allocas still dominate everything after flattening, so
-          // they never need demotion; skipping them avoids pointless slots.
-          Regs.push_back(&I);
-        }
+// Returns the reason flattening must leave F alone, or nullptr if it is safe.
+const char *flattenBlocker(Function &F) {
+  if (F.callsFunctionThatReturnsTwice())
+    return "returns_twice"; // setjmp-style: register/memory placement matters
+  if (F.isPresplitCoroutine())
+    return "coroutine";
+  for (BasicBlock &BB : F) {
+    if (BB.isEHPad())
+      return "eh-pad"; // landingpad / catchswitch / catchpad / cleanuppad
+    if (BB.hasAddressTaken())
+      return "blockaddress";
+    const Instruction *T = BB.getTerminator();
+    if (!T)
+      return "malformed";
+    if (isa<InvokeInst>(T))
+      return "invoke";
+    if (isa<IndirectBrInst>(T))
+      return "indirectbr";
+    if (isa<CallBrInst>(T))
+      return "callbr";
+    if (!isa<BranchInst>(T) && !isa<SwitchInst>(T) && !isa<ReturnInst>(T) &&
+        !isa<UnreachableInst>(T))
+      return "eh-terminator"; // resume / catchret / cleanupret / catchswitch
+    for (const Instruction &I : BB) {
+      // token values cannot be stored to memory, so they cannot be demoted.
+      if (I.getType()->isTokenTy())
+        return "token";
+      if (I.getType()->isX86_AMXTy())
+        return "x86_amx";
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (const auto *CI = dyn_cast<CallInst>(CB); CI && CI->isMustTailCall())
+          return "musttail";
+        if (CB->isConvergent())
+          return "convergent";
       }
     }
+  }
+  return nullptr;
+}
+
+// Demote cross-block SSA values and all PHIs to stack slots so the flattened
+// CFG is valid SSA and preserves semantics. Values defined in the entry block
+// still dominate every block after flattening, so they are left in registers.
+// Iterates to a fixed point (the second round finds nothing in practice).
+void fixStack(Function &F) {
+  BasicBlock *Entry = &F.getEntryBlock();
+  for (;;) {
+    SmallVector<PHINode *, 16> Phis;
+    for (BasicBlock &BB : F)
+      for (PHINode &P : BB.phis())
+        Phis.push_back(&P);
+    // PHIs first: a PHI's loads go where the PHI was and its stores go at the
+    // end of each (original) incoming block, which is exactly the edge the
+    // dispatcher replaced.
     for (PHINode *P : Phis)
       DemotePHIToStack(P);
+
+    SmallVector<Instruction *, 32> Regs;
+    for (BasicBlock &BB : F) {
+      if (&BB == Entry)
+        continue;
+      for (Instruction &I : BB)
+        if (I.isUsedOutsideOfBlock(&BB))
+          Regs.push_back(&I); // includes non-entry (dynamic) allocas
+    }
     for (Instruction *I : Regs)
       DemoteRegToStack(*I);
-    Again = !Phis.empty() || !Regs.empty();
+
+    if (Phis.empty() && Regs.empty())
+      return;
   }
 }
 
-static bool flattenFunction(Function &F, std::mt19937_64 &RNG) {
-  if (F.isDeclaration())
+bool flattenFunction(Function &F, std::mt19937_64 &RNG, const char *&Reason,
+                     bool &Modified) {
+  Reason = flattenBlocker(F);
+  if (Reason)
     return false;
 
-  // Bail out (leave the function untouched) on anything the simple switch
-  // dispatcher cannot faithfully reproduce. Correctness first; coverage second.
-  for (BasicBlock &BB : F) {
-    if (BB.isEHPad() || BB.hasAddressTaken())
-      return false;
-    Instruction *T = BB.getTerminator();
-    if (isa<InvokeInst>(T) || isa<IndirectBrInst>(T) || isa<CallBrInst>(T) ||
-        isa<SwitchInst>(T) || isa<ResumeInst>(T) || isa<CatchSwitchInst>(T) ||
-        isa<CatchReturnInst>(T) || isa<CleanupReturnInst>(T))
-      return false;
+  // Dead blocks would become live-looking dispatcher cases (and may hold
+  // self-referential instructions that only unreachable code can contain).
+  Modified |= removeUnreachableBlocks(F);
+  if (F.size() <= 1) {
+    Reason = "single-block";
+    return false;
   }
 
-  Module *M = F.getParent();
   LLVMContext &Ctx = F.getContext();
   IntegerType *I32 = Type::getInt32Ty(Ctx);
-  const unsigned AllocaAS = M->getDataLayout().getAllocaAddrSpace();
+  BasicBlock *Entry = &F.getEntryBlock();
 
-  // Every block except the entry becomes a switch case.
-  std::vector<BasicBlock *> OrigBB;
-  for (BasicBlock &BB : F)
-    OrigBB.push_back(&BB);
-  if (OrigBB.size() <= 1)
-    return false;
-  OrigBB.erase(OrigBB.begin()); // drop the entry
-
-  BasicBlock *PreHeader = &F.getEntryBlock();
-  Instruction *EntryTerm = PreHeader->getTerminator();
-  if (EntryTerm->getNumSuccessors() == 0)
-    return false; // entry just returns -- nothing to dispatch
-
-  // If the entry ends in a conditional branch, peel the branch off into its own
-  // block so the pre-header ends cleanly with a single edge. Splitting exactly
-  // at the terminator leaves the (cross-block) condition value in the pre-header
-  // -- fixStack() will demote it.
-  if (auto *Br = dyn_cast<BranchInst>(EntryTerm)) {
-    if (Br->isConditional()) {
-      BasicBlock *NB =
-          PreHeader->splitBasicBlock(Br->getIterator(), "lethe.first");
-      OrigBB.insert(OrigBB.begin(), NB);
-    }
+  // The entry must end in a single unconditional edge into the dispatcher. If
+  // it ends in a conditional branch or a switch, peel the terminator off into
+  // its own (dispatched) block. Values the terminator uses stay in the entry,
+  // which dominates everything, so they need no demotion.
+  {
+    Instruction *ET = Entry->getTerminator();
+    auto *EBr = dyn_cast<BranchInst>(ET);
+    if (!EBr || EBr->isConditional())
+      Entry->splitBasicBlock(ET->getIterator(), "lethe.first");
   }
+  BasicBlock *FirstReal = Entry->getTerminator()->getSuccessor(0);
 
-  // The single successor of the (now unconditional) pre-header terminator is the
-  // first block the dispatcher must jump to.
-  BasicBlock *FirstReal = PreHeader->getTerminator()->getSuccessor(0);
+  // Every block except the entry becomes a dispatcher case.
+  std::vector<BasicBlock *> Cases;
+  for (BasicBlock &BB : F)
+    if (&BB != Entry)
+      Cases.push_back(&BB);
 
   // Assign each case a unique, per-build-random 32-bit constant.
   DenseMap<BasicBlock *, ConstantInt *> CaseOf;
   std::unordered_set<uint32_t> Used;
-  for (BasicBlock *BB : OrigBB) {
+  for (BasicBlock *BB : Cases) {
     uint32_t V;
     do {
       V = static_cast<uint32_t>(RNG());
@@ -585,149 +751,153 @@ static bool flattenFunction(Function &F, std::mt19937_64 &RNG) {
     CaseOf[BB] = ConstantInt::get(I32, V);
   }
 
-  // Replace the pre-header terminator with: alloca state; state = C(FirstReal).
-  PreHeader->getTerminator()->eraseFromParent();
-  auto *StateVar = new AllocaInst(I32, AllocaAS, "lethe.state", PreHeader);
-  new StoreInst(CaseOf[FirstReal], StateVar, PreHeader);
+  // Entry: allocate the state variable (static alloca, at the top of the
+  // entry block) and enter the dispatcher at FirstReal.
+  Entry->getTerminator()->eraseFromParent();
+  IRBuilder<> AB(Entry, Entry->getFirstInsertionPt());
+  AllocaInst *State = AB.CreateAlloca(I32, nullptr, "lethe.state");
+  IRBuilder<> EB(Entry);
+  EB.CreateStore(CaseOf[FirstReal], State);
 
-  // Dispatcher scaffold.
-  BasicBlock *LoopEntry = BasicBlock::Create(Ctx, "lethe.dispatch", &F);
-  BasicBlock *LoopEnd = BasicBlock::Create(Ctx, "lethe.backedge", &F);
-  BasicBlock *SwDefault = BasicBlock::Create(Ctx, "lethe.default", &F);
+  BasicBlock *Dispatch = BasicBlock::Create(Ctx, "lethe.dispatch", &F);
+  BasicBlock *Backedge = BasicBlock::Create(Ctx, "lethe.backedge", &F);
+  BasicBlock *Default = BasicBlock::Create(Ctx, "lethe.default", &F);
+  EB.CreateBr(Dispatch);
 
-  auto *Load = new LoadInst(I32, StateVar, "lethe.s", LoopEntry);
-  SwitchInst *Switch =
-      SwitchInst::Create(Load, SwDefault, OrigBB.size(), LoopEntry);
+  IRBuilder<> DB(Dispatch);
+  LoadInst *S = DB.CreateLoad(I32, State, "lethe.s");
+  SwitchInst *Sw = DB.CreateSwitch(S, Default, Cases.size());
+  for (BasicBlock *BB : Cases)
+    Sw->addCase(CaseOf[BB], BB);
+  BranchInst::Create(Dispatch, Backedge); // back edge
+  BranchInst::Create(Backedge, Default);  // never taken: state is always valid
 
-  BranchInst::Create(LoopEntry, PreHeader); // pre-header -> dispatcher
-  BranchInst::Create(LoopEntry, LoopEnd);   // back edge
-  BranchInst::Create(LoopEnd, SwDefault);   // default is unreachable at runtime
-
-  for (BasicBlock *BB : OrigBB)
-    Switch->addCase(CaseOf[BB], BB);
-
-  // Rewire each original block's exit to update `state` and loop back.
-  for (BasicBlock *BB : OrigBB) {
+  // Rewire each original block's exit to update `state` and loop back. PHIs in
+  // the successors still name the ORIGINAL predecessor as their incoming block;
+  // fixStack() relies on that to put each PHI store at the end of the block
+  // that actually took the edge.
+  for (BasicBlock *BB : Cases) {
     Instruction *T = BB->getTerminator();
-    unsigned NSucc = T->getNumSuccessors();
-
-    if (NSucc == 0) // ret / unreachable -- leave it, it exits the function
-      continue;
-
-    if (NSucc == 1) {
-      BasicBlock *Succ = T->getSuccessor(0);
+    if (auto *Br = dyn_cast<BranchInst>(T)) {
       IRBuilder<> B(T);
-      B.CreateStore(CaseOf.lookup(Succ), StateVar);
-      B.CreateBr(LoopEnd);
+      Value *Next =
+          Br->isUnconditional()
+              ? static_cast<Value *>(CaseOf.lookup(Br->getSuccessor(0)))
+              : B.CreateSelect(Br->getCondition(),
+                               CaseOf.lookup(Br->getSuccessor(0)),
+                               CaseOf.lookup(Br->getSuccessor(1)));
+      B.CreateStore(Next, State);
+      B.CreateBr(Backedge);
       T->eraseFromParent();
-      continue;
+    } else if (auto *SI = dyn_cast<SwitchInst>(T)) {
+      // Keep the switch (and its condition) but point every distinct
+      // successor at a tiny setter block that records the next state.
+      DenseMap<BasicBlock *, BasicBlock *> Setter;
+      for (unsigned I = 0, E = SI->getNumSuccessors(); I != E; ++I) {
+        BasicBlock *Succ = SI->getSuccessor(I);
+        BasicBlock *&St = Setter[Succ];
+        if (!St) {
+          St = BasicBlock::Create(Ctx, "lethe.edge", &F);
+          IRBuilder<> B(St);
+          B.CreateStore(CaseOf.lookup(Succ), State);
+          B.CreateBr(Backedge);
+        }
+        SI->setSuccessor(I, St);
+      }
     }
-
-    if (NSucc == 2) {
-      auto *Br = cast<BranchInst>(T); // only conditional branches reach here
-      ConstantInt *CT = CaseOf.lookup(Br->getSuccessor(0));
-      ConstantInt *CF = CaseOf.lookup(Br->getSuccessor(1));
-      IRBuilder<> B(T);
-      // Pick the next state with the ORIGINAL condition -> behaviour preserved.
-      Value *Sel = B.CreateSelect(Br->getCondition(), CT, CF);
-      B.CreateStore(Sel, StateVar);
-      B.CreateBr(LoopEnd);
-      T->eraseFromParent();
-      continue;
-    }
-    // NSucc > 2 cannot occur: SwitchInst was rejected in the bail-out scan.
+    // ret / unreachable: leave as is -- it exits the function.
   }
 
   fixStack(F);
   return true;
 }
 
+void countIR(const Function &F, unsigned &Blocks, unsigned &Insts) {
+  Blocks = 0;
+  Insts = 0;
+  for (const BasicBlock &BB : F) {
+    ++Blocks;
+    Insts += static_cast<unsigned>(BB.size());
+  }
+}
+
+} // namespace
+
 //===----------------------------------------------------------------------===//
-// The pass itself. One FunctionPass drives all four transforms in the order
+// The pass itself. One function pass drives all four transforms in the order
 // that composes correctly: tangle arithmetic first, then multiply/guard the
 // CFG, then flatten LAST so it swallows every block the earlier steps produced.
 //===----------------------------------------------------------------------===//
 
-struct LetheObfuscationPass : PassInfoMixin<LetheObfuscationPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
-    if (F.isDeclaration() || F.hasFnAttribute(Attribute::OptimizeNone))
-      return PreservedAnalyses::all();
+PreservedAnalyses lethe::LetheObfuscationPass::run(Function &F,
+                                                   FunctionAnalysisManager &) {
+  if (F.isDeclaration())
+    return PreservedAnalyses::all();
 
-    const LetheConfig &Cfg = LetheConfig::get();
-    if (Cfg.Level == 0)
-      return PreservedAnalyses::all();
+  const LetheConfig &Cfg = LetheConfig::get();
+  if (Cfg.Level == 0)
+    return PreservedAnalyses::all();
 
-    // Per-function PRNG: same global seed, but spread by the function name so
-    // each function is obfuscated differently yet the whole build is
-    // reproducible from LETHE_OBF_SEED alone.
-    std::mt19937_64 RNG(Cfg.Seed ^ fnv1a64(F.getName()));
-
-    GlobalVariable *G = getOpaqueGlobal(*F.getParent(), RNG);
-
-    bool Changed = false;
-    if (Cfg.MBA)
-      Changed |= substituteMBA(F, RNG, Cfg.Level);
-    if (Cfg.Opaque)
-      Changed |= insertOpaquePredicates(F, G, RNG, Cfg.Level);
-    if (Cfg.BCF)
-      Changed |= bogusControlFlow(F, G, RNG, Cfg.Level);
-    if (Cfg.Flatten)
-      Changed |= flattenFunction(F, RNG);
-
-    // We rewrote the CFG and SSA form wholesale; invalidate everything.
-    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  const char *SkipAll = nullptr;
+  unsigned Ann = annotationsFor(F);
+  if (F.hasFnAttribute(Attribute::OptimizeNone))
+    SkipAll = "optnone";
+  else if (F.hasFnAttribute(Attribute::Naked))
+    SkipAll = "naked"; // no frame: allocas / extra code would break it
+  else if (Ann & AnnSkip)
+    SkipAll = "lethe_skip";
+  if (SkipAll) {
+    if (Cfg.Stats)
+      errs() << "[lethe-obf] fn=" << F.getName() << " skipped=" << SkipAll
+             << "\n";
+    return PreservedAnalyses::all();
   }
 
-  // Run even under -O0 / when marked "required" so -fpass-plugin auto-insertion
-  // is honoured; per-function opt-out is handled inside run() (OptimizeNone).
-  static bool isRequired() { return true; }
-};
+  unsigned B0, I0;
+  countIR(F, B0, I0);
 
-} // end anonymous namespace
+  // Per-function PRNG: same global seed, but spread by the function name so
+  // each function is obfuscated differently yet the whole build is
+  // reproducible from LETHE_OBF_SEED alone.
+  std::mt19937_64 RNG(Cfg.Seed ^ fnv1a64(F.getName()));
 
-//===----------------------------------------------------------------------===//
-// Plugin registration (new PassManager).
-//===----------------------------------------------------------------------===//
+  GlobalVariable *G = (Cfg.Opaque || Cfg.BCF)
+                          ? getOpaqueGlobal(*F.getParent(), RNG)
+                          : nullptr;
+  ScaffoldSet Scaffold;
+  // musttail requires the call to be immediately followed by its ret; keep
+  // every block of such a function intact (MBA/opaque never touch that pair).
+  const bool MustTail = hasMustTailCall(F);
 
-static llvm::PassPluginLibraryInfo getLethePluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "LetheObfuscation", LLVM_VERSION_STRING,
-          [](PassBuilder &PB) {
-            // 1) Invoke explicitly by name, e.g.
-            //    opt -load-pass-plugin=LetheObfuscation.dll \
-            //        -passes='function(lethe-obf)' in.ll
-            PB.registerPipelineParsingCallback(
-                [](StringRef Name, FunctionPassManager &FPM,
-                   ArrayRef<PassBuilder::PipelineElement>) -> bool {
-                  if (Name == "lethe-obf") {
-                    FPM.addPass(LetheObfuscationPass());
-                    return true;
-                  }
-                  return false;
-                });
+  unsigned NMBA = 0, NOpaque = 0, NBCF = 0;
+  if (Cfg.MBA)
+    NMBA = substituteMBA(F, RNG, Cfg.Level);
+  if (Cfg.Opaque)
+    NOpaque = insertOpaquePredicates(F, G, RNG, Cfg.Level, Scaffold);
+  if (Cfg.BCF && !MustTail)
+    NBCF = bogusControlFlow(F, G, RNG, Cfg.Level, Scaffold);
 
-            // 2) Run automatically at the very end of the optimization
-            //    pipeline (works with clang's -fpass-plugin). Late is the right
-            //    place: it lets the optimizer clean up first and keeps the
-            //    flattener's opaque predicates from being simplified away.
-            //
-            // API NOTE: in LLVM 17/18 the OptimizerLast callback is
-            //   void(ModulePassManager&, OptimizationLevel).
-            // In LLVM >= 20 it gained a 3rd arg (ThinOrFullLTOPhase); if you
-            // build there, add `ThinOrFullLTOPhase` to this lambda's params.
-            PB.registerOptimizerLastEPCallback(
-                [](ModulePassManager &MPM, OptimizationLevel Level) {
-                  // O0 is the only level with speedup level 0; comparing the
-                  // level scalar avoids depending on OptimizationLevel::operator==.
-                  if (Level.getSpeedupLevel() == 0)
-                    return; // don't silently transform unoptimized debug builds
-                  MPM.addPass(createModuleToFunctionPassAdaptor(
-                      LetheObfuscationPass()));
-                });
-          }};
-}
+  bool Flattened = false;
+  bool Modified = false;
+  const char *FlatReason = "off";
+  if (Cfg.Flatten) {
+    if (Ann & AnnNoFlatten)
+      FlatReason = "lethe_noflatten";
+    else
+      Flattened = flattenFunction(F, RNG, FlatReason, Modified);
+  }
 
-// The entry point LLVM's plugin loader looks for. Must be exported on Windows.
-extern "C" LETHE_EXPORT LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo
-llvmGetPassPluginInfo() {
-  return getLethePluginInfo();
+  bool Changed = Flattened || Modified || NMBA || NOpaque || NBCF;
+  if (Cfg.Stats) {
+    unsigned B1, I1;
+    countIR(F, B1, I1);
+    errs() << "[lethe-obf] fn=" << F.getName() << " blocks=" << B0 << "->"
+           << B1 << " insts=" << I0 << "->" << I1 << " mba=" << NMBA
+           << " opaque=" << NOpaque << " bcf=" << NBCF << " flatten="
+           << (Flattened ? "yes" : "no") << (Flattened ? "" : ":")
+           << (Flattened ? "" : FlatReason) << "\n";
+  }
+
+  // We rewrote the CFG and SSA form wholesale; invalidate everything.
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

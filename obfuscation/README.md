@@ -1,190 +1,210 @@
-# Lethe obfuscation pass — custom compile-time code tangling
+# Lethe obfuscation pass: custom compile-time code tangling
 
-This is the **"OLLVM but everything custom"** layer of Lethe. The packer
-(`../lethe.py`) hides the code until it is unpacked in RAM; this LLVM pass
-plugin makes sure that **even after an analyst unpacks the binary, the machine
-code has no readable structure**. It runs at *compile time*, in LLVM IR, so
-there is no runtime unpack cost and nothing for a dumper to strip out.
+This is the compile-time layer of Lethe. The packer (`../lethe.py`) hides the
+code until it is unpacked in RAM. This LLVM pass works on the code itself, so
+that **after an analyst unpacks the binary the machine code is still
+tangled**. It runs at compile time, in LLVM IR, so there is no runtime unpack
+step and nothing for a dumper to strip.
 
 Everything is driven by a **per-build seed**, so two builds of the same source
-produce different dispatchers, different opaque predicates, different bogus
-blocks, and a different subset of MBA rewrites. Off-the-shelf deobfuscators
-target the *known* OLLVM patterns; these transforms are ours and per-build
-randomized, so there is no matching tool and no build-to-build transfer.
+produce different dispatcher constants, different predicate choices,
+different bogus blocks and a different subset of MBA rewrites.
+
+**How to build and run it on Windows:** `BUILD.md`. Short version: build
+`lethe-obf.exe` against the LLVM 18.1.8 package, then compile each file in
+three steps (`clang-cl /O2 ... -Xclang -emit-llvm-bc` -> `lethe-obf` ->
+`clang-cl /O2 ... -Xclang -disable-llvm-passes`), or put
+`tools/lethe_cl.py` in front of clang-cl as a compiler launcher. The
+`-fpass-plugin` route **does not work** with the prebuilt Windows clang-cl
+(BUILD.md section 6).
 
 ## What it does (all semantics-preserving)
 
-| Transform | Flag | What it emits |
+| Transform | Knob | What it emits |
 |---|---|---|
-| **Control-flow flattening** | `-lethe-flatten` | Collapses each function into a single `switch` dispatcher over a state variable, with **per-build-random** case constants. |
-| **Opaque predicates** | `-lethe-opaque` | Rewrites `br Dest` into `br OPAQUE_TRUE, Dest, Bogus`. The predicate is provably true to us, opaque to a solver. |
-| **MBA substitution** | `-lethe-mba` | Rewrites `add/sub/and/or/xor` into mixed boolean-arithmetic identities (the same ones `../daedalus/daedalus_mba.py` proves with an oracle). |
-| **Bogus control flow** | `-lethe-bcf` | Splits blocks and adds opaque-guarded dead paths (extra fuel for the flattener). |
+| **Control-flow flattening** | `-lethe-flatten` / `LETHE_OBF_FLATTEN` | Each eligible function becomes one dispatcher loop: `switch` over a stack state variable with **per-build-random** 32-bit case constants. `switch` terminators are kept, with every case routed through the dispatcher. Cross-block SSA values and PHIs are demoted to stack slots. |
+| **Opaque predicates** | `-lethe-opaque` / `LETHE_OBF_OPAQUE` | Rewrites some `br Dest` into `br OPAQUE_TRUE, Dest, Bogus`. |
+| **MBA substitution** | `-lethe-mba` / `LETHE_OBF_MBA` | Rewrites integer `add/sub/and/or/xor` into mixed boolean-arithmetic identities: the primary ones are the identities `../daedalus/daedalus_mba.py` proves, plus one seed-selected alternate per opcode. Operands are `freeze`d, so the rewrite stays exact even for undef inputs. |
+| **Bogus control flow** | `-lethe-bcf` / `LETHE_OBF_BCF` | Splits blocks (including the entry block, after its static allocas) and guards the second half behind an opaque predicate with a dead alternate path. This feeds the flattener, and it means single-block functions get flattened too. |
 
-The MBA identities used (exact in Z/2ⁿ):
+Intensity: `-lethe-obf-level` / `LETHE_OBF_LEVEL` = 0 (off), 1 (default), 2, 3.
+The level scales the MBA / predicate / split probabilities. Every eligible
+function is flattened at every level >= 1.
+
+The MBA identities (exact in Z/2^n). For each rewritten site the seed picks
+one of the two; `tests/test_identities.py` checks all ten exhaustively over
+Z/2^8 and Z/2^16 and on samples in Z/2^32 and Z/2^64:
 
 ```
-a + b = (a ^ b) + 2*(a & b)
-a - b = (a ^ b) - 2*(~a & b)
-a ^ b = (a | b) - (a & b)
-a & b = (a | b) - (a ^ b)
-a | b = (a & b) + (a ^ b)
+a + b = (a ^ b) + 2*(a & b)     = (a | b) + (a & b)
+a - b = (a ^ b) - 2*(~a & b)    = (a & ~b) - (~a & b)
+a ^ b = (a | b) - (a & b)       = (a + b) - 2*(a & b)
+a & b = (a | b) - (a ^ b)       = (a + b) - (a | b)
+a | b = (a & b) + (a ^ b)       = b + (a & ~b)
 ```
 
-**Note on opaque predicates:** the classic textbook predicate `7*y*y - 1 != x*x`
-is only valid over the integers **Z** — under two's-complement wraparound mod 2ⁿ
-it can become *false* and corrupt control flow. This pass deliberately does
-**not** use it. It uses low-bit parity invariants that are exact for *every*
-value in Z/2ⁿ (`x*(x+1)` is always even, `x|(x+1)` is always odd, …). See the
-`emitOpaqueTrue()` comment in the source.
+**Note on opaque predicates:** a predicate that is true over the integers is
+not automatically true under two's-complement wraparound, and a false
+"always true" predicate corrupts control flow. The pass only uses low-bit
+invariants whose proof is a mod-2^k argument: `x*(x+1)`, `x*x+x`, `x*(x^1)`
+and `x*x-x` are even, and `(x|1)^2 = 1 (mod 8)`. `tests/test_identities.py`
+checks them exhaustively over Z/2^8 and Z/2^16, and on 2^20 samples in Z/2^32.
+(The previous version of this note said `7*y*y - 1 != x*x` breaks under
+wraparound. It doesn't: squares are 0/1/4 mod 8 and `7y^2-1` is 3/6/7 mod 8.
+The same test pins that down.) `x` is a volatile load of one private
+per-module global, so nothing can assume its value. The five forms were picked
+because they survive both LLVM's IR optimizer (`opt -O3`) and the backend
+(`llc -O3`). An earlier `x|(x+1)` odd form was dropped because InstCombine
+proves it.
 
-## Requirements
+## What is left alone (correctness over coverage)
 
-- **LLVM + Clang 17 or 18**, installed, with the CMake package files
-  (`lib/cmake/llvm/LLVMConfig.cmake`). LLVM 15/16 mostly works too; LLVM ≥ 19/20
-  needs the small API tweak flagged in the source (`registerOptimizerLastEPCallback`
-  gained a 3rd parameter).
-- **CMake ≥ 3.20**.
-- Build the plugin with the **same toolchain/version** you will feed it to. A
-  pass plugin resolves LLVM symbols against the loading `clang`/`opt` process, so
-  a version or RTTI/Release-vs-Debug mismatch will fail to load.
+A transform that cannot provably handle a construct skips it. **Skipping is
+always allowed; miscompiling never is.** `lethe-obf -lethe-stats` prints the
+reason for each function.
 
-## Build
+| Skipped by | Construct | Why |
+|---|---|---|
+| everything | `optnone` (all of `/Od`), `naked`, `annotate("lethe_skip")`, declarations | no optimizer contract / no frame / opted out |
+| flattening | any EH pad: `landingpad`, `catchswitch`, `catchpad`, `cleanuppad` (C++ `try`, RAII cleanups, SEH `__try`), `invoke` | funclet structure and unwind edges cannot be routed through a dispatcher |
+| flattening | `blockaddress` / `indirectbr` (computed goto) | block addresses escape |
+| flattening | `callbr` (`asm goto`) | indirect asm targets |
+| flattening | `musttail` (incl. MSVC-ABI variadic this-adjusting thunks) | call must stay immediately before its `ret` |
+| flattening | `returns_twice` callers (`setjmp`), unsplit coroutines, token-typed or `x86_amx` values, `convergent` calls | values cannot be demoted / placement matters |
+| flattening | `annotate("lethe_noflatten")` | opt-out for hot paths |
+| block splitting | EH pad blocks; blocks ending in `invoke`, `callbr`, `indirectbr`, `resume`, `catchret`, `cleanupret`, `catchswitch`; any function with `musttail` | keep EH/asm structure intact |
+| block splitting | the entry block before its last static `alloca` / `llvm.localescape` | both must stay in the entry block |
 
-```powershell
-# from obfuscation\
-cmake -S . -B build -G "Ninja" `
-      -DCMAKE_BUILD_TYPE=Release `
-      -DLLVM_DIR="C:/path/to/llvm/lib/cmake/llvm"
-cmake --build build --config Release
-# -> build\LetheObfuscation.dll   (Windows)
-# -> build/LetheObfuscation.so    (Linux/macOS)
-```
+Functions skipped by flattening still get MBA, opaque predicates and (where
+allowed) block splitting. That includes code inside C++ catch handlers and
+SEH funclets, and it is covered by the oracle.
 
-If you use the Visual Studio generator instead of Ninja:
+## Validation status (run on Windows, LLVM 18.1.8)
 
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-      -DLLVM_DIR="C:/path/to/llvm/lib/cmake/llvm"
-cmake --build build --config Release
-```
+- Differential oracle (`tests/test_oracle.py`): 21 corpus programs (C and
+  C++). They cover exceptions and RAII, virtual and multiple/virtual
+  inheritance with a variadic `musttail` thunk, switch-heavy interpreters,
+  loops with PHIs, recursion, 64-bit and mixed-width arithmetic edges,
+  every MBA site over all uint8 operand pairs, threads with atomics,
+  mutexes and condition variables, computed goto, `asm goto`, `musttail`,
+  SEH, dynamic `alloca`/VLA, varargs and function pointers, floating point,
+  and a mid-sized interpreter/compressor application. Every program is
+  checked at level 0..3 x every transform alone and all on, across several
+  seeds. All outputs match the plain `/O2` build. See BUILD.md section 4 for
+  the full list of checks.
+- Compiler launcher: a CMake + Ninja project built through
+  `tools/lethe_cl.py` produces programs identical in behaviour to plain
+  `/O2` builds.
+- First-party code: the stub's own native harnesses (metadata AAD vectors,
+  key-scatter concurrency stress, authenticated bytecode pages, paged VM with
+  tamper vectors), built with every stub source obfuscated at levels 1-3 and 3
+  seeds, all pass.
+- End to end: `tests/sample/sample_exe.c` (C++ EH, TLS callbacks, threads,
+  `/guard:cf`) obfuscated at L2/L3, packed by `lethe.py`, runs with the exact
+  expected output and exit code.
 
-## Use it with clang / clang-cl
+## Cost and survival
 
-**Automatic (recommended)** — the plugin registers an *OptimizerLast* callback,
-so simply loading it obfuscates every eligible function at `-O1`+:
+Measured with `tools/measure_obf.py` (seed `measure-0xA11CE`, `clang-cl /O2`,
+x64) on the 21 corpus programs plus `tests/bench/bench_kernels.c`. All
+configurations produced output identical to the baseline.
 
-```powershell
-# clang-cl, MSVC-style flags
-clang-cl /O2 -fpass-plugin=build\LetheObfuscation.dll /c mycode.c
+| Config | .text vs L0 (geomean / total) | IR blocks | IR insts | fns flattened | bench slowdown crc32 / sieve / vm / sort / mix64 |
+|---|---|---|---|---|---|
+| L1 | 2.44x / 2.93x | 4018 -> 7259 | 22600 -> 58111 | 227/399 | 1.51 / 2.74 / 4.69 / 1.01 / 2.87 |
+| L2 | 3.47x / 3.93x | 4018 -> 9642 | 22600 -> 80063 | 266/399 | 1.31 / 4.78 / 3.70 / 1.06 / 2.19 |
+| L3 | 4.20x / 4.79x | 4018 -> 11680 | 22600 -> 98001 | 302/399 | 1.49 / 4.32 / 5.47 / 1.42 / 3.19 |
+| L2 flatten only | 1.64x / 1.89x | 4018 -> 4861 | 22600 -> 36088 | 198/399 | 1.02 / 2.99 / 2.33 / 0.96 / 1.36 |
+| L2 opaque only | 1.10x / 1.21x | 4018 -> 4592 | 22600 -> 28340 | 0 | 1.02 / 0.96 / 1.55 / 1.03 / 0.98 |
+| L2 MBA only | 1.21x / 1.16x | unchanged | 22600 -> 28940 | 0 | 1.27 / 1.16 / 1.01 / 1.07 / 2.01 |
+| L2 BCF only | 1.54x / 1.72x | 4018 -> 7908 | 22600 -> 43995 | 0 | 1.01 / 1.39 / 1.16 / 1.05 / 1.04 |
 
-# clang driver
-clang -O2 -fpass-plugin=build/LetheObfuscation.so -c mycode.c
-```
+The bench kernels take 16-55 ms each at L0 (best of 7 runs), so treat the
+slowdowns as roughly +/-15%. That is also why L1 can look slower than L2 on
+one kernel: which sites get transformed is random per level. The cost is
+dominated by flattening of hot loops (`sieve`, `vm`): every iteration goes
+through the dispatcher and reloads demoted values from the stack. Code that
+is mostly calls (`sort` -> `qsort`) barely moves. Mark hot functions
+`lethe_noflatten`.
 
-**Explicit by name** (older clangs without `-fpass-plugin`, or for `opt`):
+What survives into the final machine code (same runs):
 
-```powershell
-# via the clang cc1 loader
-clang-cl /O2 -Xclang -load -Xclang build\LetheObfuscation.dll /c mycode.c
+| Config | dispatcher states in asm | predicates | predicate refs in asm | MBA rewrites | asm insts L0 -> config |
+|---|---|---|---|---|---|
+| L1 | 3713/3713 | 1293 | 3851 | 817 | 29298 -> 69392 |
+| L2 | 5218/5218 | 2555 | 7584 | 1593 | 29298 -> 91255 |
+| L3 | 6519/6519 | 3633 | 10733 | 2003 | 29298 -> 109439 |
 
-# run the pass by name on IR with opt
-opt -load-pass-plugin=build/LetheObfuscation.dll `
-    -passes="function(lethe-obf)" in.ll -o out.ll
-```
-
-Pass the tuning options through the compiler with `-mllvm`:
-
-```powershell
-clang-cl /O2 -fpass-plugin=build\LetheObfuscation.dll `
-   -mllvm -lethe-obf-level=2 -mllvm -lethe-seed=0xDEADBEEF /c mycode.c
-```
-
-### Integrating into an MSVC / CMake project
-
-Point the C/C++ compiler at `clang-cl` and add the plugin flags — the rest of
-your MSVC build (linker, `.rsrc`, manifest, signing) is unchanged:
-
-```powershell
-cmake -S yourproject -B out `
-   -T ClangCL `                                  # use the clang-cl toolset
-   -DCMAKE_C_FLAGS="-fpass-plugin=C:/.../LetheObfuscation.dll" `
-   -DCMAKE_CXX_FLAGS="-fpass-plugin=C:/.../LetheObfuscation.dll"
-```
-
-Then pack the resulting EXE/DLL with `../lethe.py` as usual. Obfuscation runs
-first (compile time); packing runs last (post-link). They compose.
+- **Flattening:** every dispatcher case constant is present in the final
+  code (the state stores and the compare tree).
+- **Opaque predicates:** each predicate is one volatile load plus a bogus
+  path with a volatile load and store. All loads are present. The count is
+  slightly under 3 per predicate only because the backend tail-merges
+  identical `mov [g], eax; jmp` suffixes of bogus blocks; each path still
+  executes its store.
+- **MBA:** in the codegen-only flow the backend keeps every identity (checked
+  per identity with `llc -O3`; for add it only forms an `lea`). The
+  instruction count grows by more than one per rewrite
+  (`test_mba_survives_codegen`).
+- **If the output is re-optimized** (step 3 without `-disable-llvm-passes`,
+  or a future LTO), L3 still keeps 6519/6519 dispatcher states and
+  10678/10733 predicate references, because all five predicate forms were
+  chosen to survive `opt -O3`. The MBA xor/and/or identities, however, fold
+  back: MBA-only builds went from 34687 to 32370 asm instructions against a
+  29298 baseline.
 
 ## The `LETHE_OBF_SEED` per-build seed
 
-Everything random is derived from one seed. Set it **per release build** so each
+Everything random comes from one seed. Set it **per release build** so each
 shipped binary differs:
 
 ```powershell
 $env:LETHE_OBF_SEED = git rev-parse HEAD    # any string: hashed with FNV-1a
-$env:LETHE_OBF_LEVEL = "2"                   # 0=off, 1=default, 2, 3=max
-clang-cl /O2 -fpass-plugin=build\LetheObfuscation.dll /c mycode.c
+$env:LETHE_OBF_LEVEL = "2"
 ```
 
-- Accepts a decimal, a `0x`-hex value, or **any string** (a git SHA, a build id)
-  which is folded to 64 bits with FNV-1a — the same hash family Lethe's stub
-  uses for import resolution.
-- The seed is spread per function (seed XOR FNV-1a(function name)), so each
-  function is tangled differently while the whole build stays **reproducible**
-  from the seed alone — you can rebuild the exact same obfuscated binary for a
-  crash repro.
-- Precedence per knob: pass option (`-lethe-seed`, `-lethe-obf-level`) →
-  environment variable → built-in default. With **no** seed set, the pass warns
-  and uses a fixed fallback (reproducible, but every release would be identical —
-  don't ship that way).
+- It accepts a decimal, a `0x` hex value, or **any string** (a git SHA, a
+  build id), which is folded to 64 bits with FNV-1a.
+- The seed is spread per function (seed XOR FNV-1a(function name)). Each
+  function is tangled differently, while the whole build stays **reproducible
+  from the seed alone**. The oracle checks that the same seed gives
+  byte-identical bitcode and `.obj` (with `/Brepro`), and that different seeds
+  give different code.
+- Precedence per knob: `-lethe-*` option, then environment variable, then the
+  built-in default. With **no** seed set, lethe-obf warns and uses a fixed
+  fallback seed. That build is reproducible, but every release would be
+  identical, so don't ship that way.
 
-Disable per build with `LETHE_OBF_LEVEL=0`, or disable individual transforms
-with `-mllvm -lethe-flatten=false` (likewise `-lethe-opaque`, `-lethe-mba`,
-`-lethe-bcf`).
+## Honest notes: read before you ship
 
----
-
-## Honest notes — read before you ship
-
-1. **This was NOT compiled in the authoring environment.** There is no LLVM
-   toolchain where it was written, so it has **not been built or run**. Treat it
-   as a careful first draft: it needs a code review and a real LLVM 17/18 box to
-   compile, and the transforms must be validated against an oracle (compile a
-   test corpus with and without the plugin and assert identical output/exit
-   codes — mirror what `../daedalus/tests/test_mba.py` does for the VM) before
-   any of it goes near a shipping binary. The `// API NOTE` comments in the
-   source mark the exact API calls to verify for your LLVM version.
-
+1. **Strength is moderate, not "no matching tool".** The per-build seed changes
+   constants and choices, not shapes. The flattener has the classic OLLVM
+   shape: one dispatcher, the state in a stack slot, constant stores per
+   block. Known unflattening techniques (symbolic execution of the
+   dispatcher, D-810-style pattern rules) apply. The opaque predicates are
+   five fixed low-bit identities over **one** global that is never written at
+   runtime, which is trivial for a solver or a single dynamic trace. The MBA
+   forms are ten textbook linear identities (two per opcode) that MBA
+   simplifiers (SiMBA, MBA-Blast, ...) reduce directly. Treat this layer as
+   cost-raising on top of packing and the Daedalus VM, not as a
+   secret-keeping primitive.
 2. **Heavy control-flow flattening can raise AV heuristic scores.** Flattened,
-   dispatcher-heavy code looks like malware to some heuristic engines — and
+   dispatcher-heavy code looks like malware to some heuristic engines, and
    "persistent AV false positives" is a release blocker in Lethe's IP plan.
-   **Measure it:** build with and without the plugin, and at each
-   `LETHE_OBF_LEVEL`, then AV-smoke on a clean Windows Defender VM (the same gate
-   the packer uses). Back the level off if Defender flags it.
-
-3. **Always verify the obfuscated binary still RUNS — functionality first.**
-   Obfuscation that changes behavior is worthless. After every build, run the
-   binary's real test suite / smoke path and diff against the un-obfuscated
-   build. Start at `LETHE_OBF_LEVEL=1`, confirm green, then raise it.
-
-4. **Flattening interacts badly with some optimizations — run it late.** The
-   plugin registers on the *OptimizerLast* extension point on purpose: it lets
-   the optimizer clean up first and keeps later passes from simplifying the
-   opaque predicates back out. If you invoke the pass manually, put it **at the
-   end** of your pipeline. Flattening also demotes cross-block SSA values to the
-   stack (required for correctness), which costs performance — don't apply it to
-   hot paths without measuring.
-
-### Additional caveats
-
-- **Correctness-driven bail-outs:** flattening skips functions containing
-  `switch`, `invoke`/EH pads, indirect/`callbr` branches, or blocks whose address
-  is taken. This is intentional (correctness over coverage); those functions are
-  left un-flattened but still get MBA/opaque/BCF where safe.
-- **CFG + packing:** per Lethe's README, packing already drops Windows CFG
-  enforcement on the packed payload; obfuscation doesn't change that trade-off,
-  but don't expect CFG to protect obfuscated code.
-- **Debuggability:** obfuscated + packed builds are effectively undebuggable and
-  produce useless minidumps. Keep an un-obfuscated build of each release for your
-  own crash triage — the same "pack last, after sign-off" discipline the packer
-  follows.
+   **Measure it** on a clean Defender VM at each level before shipping. That
+   scan has not been done.
+3. **Always verify the obfuscated binary still runs.** Run each obfuscated
+   release's own test suite, not just this oracle. Start at level 1.
+4. **The flow runs the pass after the full -O2 pipeline, and codegen only
+   after it.** That is what keeps the transforms intact. Flattening demotes
+   cross-block values to the stack, which costs speed and stack depth (deep
+   recursion uses more stack per frame). Mark hot functions
+   `annotate("lethe_noflatten")`.
+5. **Debuggability:** obfuscated + packed builds are effectively undebuggable.
+   Variable locations in flattened functions are mostly lost even with `/Zi`.
+   Keep an unobfuscated build of each release for crash triage. Use the same
+   seed to rebuild the exact obfuscated binary.
+6. **Not covered yet:** LTO (`/GL`, `-flto`; the pass would have to run at link
+   time), C++20 coroutines (should be skipped or handled since they are
+   already split by `/O2`, but untested), ARM64, and the Unix plugin flow
+   (implemented, not run).
