@@ -423,16 +423,19 @@ def test_packed_callouts_match_original(monkeypatch) -> None:
         source = _build_fixture(work)
         parsed, specs = _function_specs(source)
         native_calls = {}
+        faultable = {}
         for spec in specs:
             raw = pe_analyze._slice_at_rva(
                 parsed.sections, spec.rva, spec.size, what=spec.name)
             analysis = x64_lifter.analyze_internal_calls(raw, base=spec.rva)
             x64_lifter.lift_function(raw, base=spec.rva, strict_frame=True)
             native_calls[spec.name] = analysis.external_calls
+            faultable[spec.name] = analysis.published_fault_rvas
         assert {site.kind for site in native_calls["vm_calls"]} == {"direct", "rip_memory"}
         assert len(native_calls["vm_calls"]) == 3
         assert native_calls["vm_raise"][0].kind == "direct"
         assert [site.kind for site in native_calls["vm_tick"]] == ["rip_memory"]
+        assert faultable["vm_fault"] and not native_calls["vm_fault"]
 
         proof = direct_control_flow.analyze_direct_control_flow(
             parsed, specs, production=False)
@@ -480,12 +483,15 @@ def test_packed_callouts_match_original(monkeypatch) -> None:
         assert result.ok, result.error
         manifest = captured["result"].manifest
         assert len(manifest.functions) == len(specs)
-        # Every selected function with call-outs keeps its source unwind
-        # record; a call-free one (vm_fault) is replaced as before.
+        # Every selected function whose frame the runtime can present keeps
+        # its source unwind record: one with call-outs, or one with a guest
+        # memory access that may fault inside the interpreter (vm_fault, whose
+        # fault is now presented in its own frame). Only call-free, fault-free
+        # functions are replaced as before.
         retained = {record.begin_rva for record in manifest.exception_table.retained}
         removed = {record.begin_rva for record in manifest.exception_table.removed}
         for spec in specs:
-            if native_calls[spec.name]:
+            if native_calls[spec.name] or faultable[spec.name]:
                 assert spec.rva in retained and spec.rva not in removed
             else:
                 assert spec.rva in removed and spec.rva not in retained

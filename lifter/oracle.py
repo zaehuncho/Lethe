@@ -46,8 +46,12 @@ def _default_init():
     return [0] * 16
 
 
-def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE):
+def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE,
+                gs_base=0):
     mu = Uc(UC_ARCH_X86, UC_MODE_64)
+    if gs_base:
+        from unicorn.x86_const import UC_X86_REG_GS_BASE
+        mu.reg_write(UC_X86_REG_GS_BASE, gs_base)
     code_page = code_base & ~0xFFF
     code_size = ((code_base - code_page + max(len(code), 1) + 0xFFF) & ~0xFFF)
     mu.mem_map(code_page, code_size)
@@ -73,7 +77,8 @@ def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE):
 
 
 def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
-                  lift_base=BASE, image_base=0, *, optimize_flags=True):
+                  lift_base=BASE, image_base=0, *, optimize_flags=True,
+                  gs_base=0):
     blob = daedalus_asm.assemble(L.lift_function(
         code, base=lift_base, optimize_flags=optimize_flags))
     ds = struct.unpack_from("<H", blob, 0)[0]
@@ -85,6 +90,7 @@ def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
     vm.locals[L.IMAGE_BASE:L.IMAGE_BASE + 8] = (
         image_base & MASK64
     ).to_bytes(8, "little")
+    vm.locals[L.GS_BASE:L.GS_BASE + 8] = (gs_base & MASK64).to_bytes(8, "little")
     vm.run()
     regs = [int.from_bytes(vm.locals[i * 8:i * 8 + 8], "little") for i in range(16)]
     flags = {f: int.from_bytes(vm.locals[off:off + 8], "little")
@@ -95,7 +101,7 @@ def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
 
 def check(code: bytes, init=None, flags=("CF", "PF", "ZF", "SF", "OF"), mem=None,
           mem_base=MEM_BASE, *, code_rva=BASE, runtime_image_base=0,
-          optimize_flags=True):
+          optimize_flags=True, gs_base=0):
     """Assert the lifted bytecode matches Unicorn on regs, the given flags, and
     (when `mem` initial bytes are given) the final memory region. Raises
     AssertionError on any mismatch.
@@ -107,10 +113,11 @@ def check(code: bytes, init=None, flags=("CF", "PF", "ZF", "SF", "OF"), mem=None
     original preferred-base behaviour exactly."""
     init = list(init) if init is not None else _default_init()
     code_base = (runtime_image_base + code_rva) & MASK64
-    ur, uf, um = run_unicorn(code, init, mem, mem_base, code_base=code_base)
+    ur, uf, um = run_unicorn(code, init, mem, mem_base, code_base=code_base,
+                             gs_base=gs_base)
     dr, df, dm = run_daedalus(code, init, mem, mem_base,
                               lift_base=code_rva, image_base=runtime_image_base,
-                              optimize_flags=optimize_flags)
+                              optimize_flags=optimize_flags, gs_base=gs_base)
     for i in range(16):
         assert ur[i] == dr[i], (
             f"reg {L.GPR_NAMES[i]} mismatch: unicorn=0x{ur[i]:016X} "

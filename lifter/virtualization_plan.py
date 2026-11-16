@@ -679,6 +679,7 @@ def _validate_source_exceptions(
     specs: Sequence[FunctionSpec],
     *,
     required: bool,
+    allow_handlers: bool = False,
 ) -> tuple[
     tuple[PlannedRuntimeFunction, ...],
     tuple[PlannedRuntimeFunction, ...],
@@ -776,7 +777,9 @@ def _validate_source_exceptions(
                 selected,
                 "source runtime-function only partially matches the selected extent",
             )
-        if record.unwind_flags:
+        if record.unwind_flags and (
+            not allow_handlers or record.unwind_flags & UNW_FLAG_CHAININFO
+        ):
             raise FunctionRejected(
                 selected,
                 "source runtime-function uses unsupported unwind flags "
@@ -1021,12 +1024,18 @@ def compile_virtualization_manifest(
     mutate_level: int = 0,
     mutate_master: bytes | None = None,
     reserve_xfg_hash_slots: bool = False,
+    source_policy: Callable[..., str | None] | None = None,
 ) -> VirtualizationManifest:
     """Compile an all-or-nothing selected-function virtualization manifest.
 
     ``generated_text_rva`` and ``generated_data_rva`` are reservations supplied
     by a future packer placement stage. This function only plans bytes, ranges,
     relocations, CFG targets, and unwind records; it never writes an output PE.
+
+    ``source_policy(spec, unwind_info_rva, unwind_flags, call_analysis,
+    instructions)`` returns a rejection reason or None. It must prove a
+    language handler resume-free (lifter/exception_policy.py) and may veto
+    native calls; without it every source record with unwind flags is rejected.
     """
     ordered = _validate_specs(specs)
     supplied_opcode_table = opcode_table
@@ -1071,8 +1080,11 @@ def compile_virtualization_manifest(
             required=(
                 require_source_exception_metadata or require_shuffled_opcodes
             ),
+            allow_handlers=source_policy is not None,
         )
     )
+    if source_policy is not None and not callable(source_policy):
+        raise VirtualizationPlanError("source_policy must be callable")
     if runtime_common_rva is not None:
         _validate_rva_range(runtime_common_rva, 1, "runtime common entry")
     elif require_shuffled_opcodes:
@@ -1112,25 +1124,61 @@ def compile_virtualization_manifest(
         )
         for spec in ordered
     )
-    # A function that makes native call-outs keeps its source RUNTIME_FUNCTION:
-    # the call-out publishes the original return-site VA and the guest RSP as
-    # the unwinder's machine frame, so an exception raised by a native callee
-    # unwinds the (bit-identical) guest frame through the original unwind data,
-    # exactly as the unprotected function would. The tombstoned range never
-    # executes except its entry JMP, which sits before any prolog operation.
+    source_records = {record.begin_rva: record for record in removed_runtime_functions}
+    if source_policy is not None:
+        for item in compiled:
+            record = source_records.get(item.spec.rva)
+            if record is None:
+                continue
+            reason = source_policy(
+                item.spec,
+                record.unwind_info_rva,
+                record.unwind_flags,
+                item.call_analysis,
+                tuple(_decode_exact(item.spec, item.original)),
+            )
+            if reason:
+                raise FunctionRejected(item.spec, reason)
+    # The source RUNTIME_FUNCTION of a selected function is kept whenever the
+    # runtime can present the function's frame to the unwinder: a native
+    # call-out publishes the original return-site VA and the guest RSP as a
+    # machine frame, and a fault inside the interpreter at a published guest
+    # instruction is presented at that instruction by the bridge. The guest
+    # frame is bit-identical to native, so the original unwind data (and any
+    # proven resume-free language handler) apply exactly. The tombstoned range
+    # never executes except its entry JMP, which sits before any prolog
+    # operation. Functions that can neither call out nor fault keep the old
+    # replace-only treatment.
     native_call_targets = {
-        item.spec.rva for item in compiled if item.call_analysis.external_calls
+        item.spec.rva for item in compiled
+        if item.call_analysis.external_calls
+        or item.call_analysis.published_fault_rvas
+        or (item.spec.rva in source_records
+            and source_records[item.spec.rva].unwind_flags)
     }
     if native_call_targets:
         if source_exception_metadata is None:
-            raise VirtualizationPlanError(
-                "native call-outs require complete source exception metadata"
+            calling = next(
+                (item.spec for item in compiled if item.call_analysis.external_calls),
+                None,
             )
+            if calling is not None:
+                raise VirtualizationPlanError(
+                    "native call-outs require complete source exception metadata"
+                )
+            native_call_targets = set()
         kept = tuple(
             record for record in removed_runtime_functions
             if record.begin_rva in native_call_targets
         )
-        missing = native_call_targets - {record.begin_rva for record in kept}
+        # A function without a source record is a leaf natively too: the
+        # unwinder takes its return address from [RSP] at a presented fault,
+        # exactly as for the original. A function that calls out cannot be a
+        # leaf, so its record is mandatory.
+        calling = {
+            item.spec.rva for item in compiled if item.call_analysis.external_calls
+        }
+        missing = calling - {record.begin_rva for record in kept}
         if missing:
             rejected = next(item.spec for item in compiled if item.spec.rva in missing)
             raise FunctionRejected(
@@ -1290,7 +1338,10 @@ def compile_virtualization_manifest(
         capabilities = {
             "cet_shadow_stack_balanced": True,
             "cfg_target_declared": True,
-            "exception_handlers_supported": False,
+            "exception_handlers_supported": bool(
+                item.spec.rva in source_records
+                and source_records[item.spec.rva].unwind_flags
+            ),
             "external_calls_supported": has_native_calls,
             "external_interior_entries_supported": False,
             "direct_internal_calls_supported": True,

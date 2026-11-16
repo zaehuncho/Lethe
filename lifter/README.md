@@ -123,12 +123,34 @@ else + a **differential oracle** that proves every lift correct.
     call-out); GPRs, flags, XMM0-XMM5, heap, slots and the guest stack must
     match except dead memory a native callee wrote below the call-time RSP.
 
+- **Cut 13 (r2/vm): exception-bearing functions, Tier 1.**
+  - **Frames are presented for faults inside the VM.** Before every guest
+    instruction whose memory access can fault (`_may_fault`), the lift stores
+    its RVA into local `GUEST_RIP` (512). The bridge's guarded inner frame has a
+    language handler that, on the first pass, rewrites the presenter frame's
+    unwind slots (8 nonvolatiles + machine frame) with the guest state, so the
+    unwinder continues in the original function at the faulting instruction;
+    on the unwind pass it wipes the VM. The call-out's handler wipes the VM
+    when a callee's exception unwinds past it.
+  - **`gs:[disp32]`** operands (TEB/TLS) address local `GS_BASE` (520), which the
+    bridge fills with the TEB.
+  - **Stack aliases**: registers holding stack addresses (`lea r11,[rsp+N] ...
+    mov rsp, r11`, frame pointers) are tracked through the analysis; volatile
+    aliases die across native calls.
+  - **Dead code** (unreachable from the entry) lifts to a fail-fast HALT and no
+    longer has to be liftable; a final `call; nop` closes an extent like INT3
+    padding; alignment INT3 after a final RET/JMP is accepted.
+  - **Handler-bearing functions** pass `lifter/exception_policy.py` (resume-free
+    handlers only; EXCEPTION_FRAME_DESIGN.md §11.4). In production a
+    RIP-relative operand pointing into the selected extent is rejected.
+
 Still **bails** (left native — correctness over coverage): indirect
 (`call reg`, `call [reg]`), recursive, over-depth, or context-ambiguous
 `call`/`ret` graphs; any JMP leaving the extent (tail calls); `ret imm16`;
-64-bit `div`/`idiv`; LOCK/atomic memory forms; segment memory; SIMD/x87;
-string ops; stack frames deeper than 0x800 bytes or with dynamic RSP; and every
-function whose source unwind data has EHANDLER/UHANDLER/CHAININFO.
+64-bit `div`/`idiv`; LOCK/atomic memory forms; segment memory other than
+`gs:[disp32]`; SIMD/x87; string ops; stack frames deeper than 0x800 bytes or
+with dynamic RSP; handlers that can resume inside the function (catch,
+`__except`); and CHAININFO fragments.
 
 ## Extending it (the fan-out contract)
 To add an instruction:
@@ -154,9 +176,10 @@ carry a separate loader-relocated image-base pointer. The bridge rejects a zero
 base and imports it into VM local 504, so internal CALL return slots remain exact
 after ASLR. Native calls use the dedicated `call_import` call-out (Cut 12), never
 the legacy generic pointer-call opcode. The bridge's own unwind data is a
-machine frame (caller return address + caller RSP), so a fault raised inside the
-interpreter unwinds straight to the caller without trusting guest-owned stack
-slots. In a packed image the stub registers its grafted `.lpdata` table at
+machine frame plus the eight nonvolatile slots, initialized to the caller's
+state and rewritten with the guest state by the guarded frame's handler when a
+fault occurs at a published guest instruction (Cut 13), so the unwinder never
+trusts guest-owned stack slots it has not been handed. In a packed image the stub registers its grafted `.lpdata` table at
 entry (`stub_main.c`), which is what makes the bridge, interpreter and call-out
 frames unwindable at all. Each instruction addition remains oracle-gated.
 
@@ -229,10 +252,14 @@ The exception mutation plan is also all-or-nothing. Source AMD64
 `RUNTIME_FUNCTION` records must arrive as an immutable tuple sorted by
 `BeginAddress`, with non-overlapping code ranges and explicit unwind flags. A
 record exactly matching a selected function is removed and replaced by the
-generated thunk record, except for a function with native call-outs, whose
-source record is retained beside the thunk record (the call-out's machine frame
-points into it; the tombstoned range only ever executes its entry JMP). Partial overlaps and selected records using EHANDLER,
-UHANDLER, or CHAININFO are rejected. Retained and generated records are merged
+generated thunk record, except for a function that can call out, fault inside
+the VM, or carries a language handler: its source record is retained beside
+the thunk record (the call-out's machine frame and the bridge's presented
+fault frame point into it; the tombstoned range only ever executes its entry
+JMP). EHANDLER/UHANDLER records are admitted only through the planner's
+`source_policy` (production: `lifter/exception_policy.py`, Tier 1 = handlers
+proven never to resume inside the function; see EXCEPTION_FRAME_DESIGN.md
+§11.4). Partial overlaps and CHAININFO are rejected. Retained and generated records are merged
 in address order into one deterministic table allocated inside the declared
 generated-data reservation; each generated record and each function unwind plan
 contains its final record RVA. The manifest carries the retained, removed,

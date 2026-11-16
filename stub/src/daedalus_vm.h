@@ -80,7 +80,11 @@ extern "C" {
 #define DVM_X64_LOCAL_CALL_DEPTH 240
 #define DVM_X64_LOCAL_CALL_RET_BASE 248
 #define DVM_X64_LOCAL_IMAGE_BASE 504
-#define DVM_X64_LOCALS_REQUIRED 512
+/* RVA of the guest instruction whose memory access may fault (published by
+ * the lifted code before that access; 0 = none yet) and the GS base (TEB). */
+#define DVM_X64_LOCAL_GUEST_RIP 512
+#define DVM_X64_LOCAL_GS_BASE  520
+#define DVM_X64_LOCALS_REQUIRED 528
 
 #define DVM_X64_RFLAGS_CF (UINT64_C(1) << 0)
 #define DVM_X64_RFLAGS_PF (UINT64_C(1) << 2)
@@ -112,7 +116,18 @@ typedef struct DaedalusX64Context {
     uint64_t gpr[DVM_X64_GPR_COUNT];
     uint64_t rflags;
     uint64_t xmm[DVM_X64_XMM_QWORDS];   /* XMM0..XMM5, low qword first */
+    /* Exception plumbing (stub/src/daedalus_x64_thunk.asm). vm_state points at
+     * the running DaedalusVM while daedalus_vm_exec_x64* executes, else 0.
+     * unwind_slots, set by the common bridge, points at its unwind-visible
+     * block: 8 nonvolatile slots (rbx rbp rsi rdi r12 r13 r14 r15) followed by
+     * a machine frame (RIP CS EFLAGS RSP SS). On a fault inside the VM,
+     * dvm_x64_bridge_handler_impl fills it with the guest state so the
+     * unwinder continues in the original function frame at the faulting IP. */
+    uint64_t vm_state;
+    uint64_t unwind_slots;
 } DaedalusX64Context;
+
+#define DVM_X64_UNWIND_SLOT_COUNT 13u      /* 8 nonvolatiles + 5-qword machine frame */
 
 /* One native call-out request/result. Layout is fixed for the MASM routine. */
 typedef struct DaedalusX64Callout {
@@ -123,9 +138,25 @@ typedef struct DaedalusX64Callout {
     uint64_t unwind_rsp;               /* +152 guest RSP at the CALL (unwind)   */
     uint64_t window_bytes;             /* +160 guest argument window, 32..2048  */
     uint64_t xmm[DVM_X64_XMM_QWORDS];  /* +168 in/out XMM0..XMM5               */
+    uint64_t vm_state;                 /* +264 owning DaedalusVM (unwind wipe)  */
 } DaedalusX64Callout;
 
-#define DVM_X64_CALLOUT_SIZE 264u
+#define DVM_X64_CALLOUT_SIZE 272u
+/* Offsets inside the MASM frames read by the language handlers. */
+#define DVM_X64_CALLOUT_FRAME_PTR_OFFSET 4160u   /* callout: CO_FRAME_PTR    */
+#define DVM_X64_CALLOUT_COPY_BYTES       4096u   /* callout: CO_OUT..CO_SAVE */
+#define DVM_X64_GUARD_CONTEXT_OFFSET     40u     /* run_guarded: context ptr */
+
+/* Language handlers named by the MASM unwind data (C implementations behind
+ * endbr64 landing pads in the .asm files). Return EXCEPTION_DISPOSITION. */
+struct _EXCEPTION_RECORD;
+struct _CONTEXT;
+int dvm_x64_bridge_handler_impl(struct _EXCEPTION_RECORD *record,
+                                void *establisher_frame,
+                                struct _CONTEXT *context, void *dispatcher);
+int dvm_x64_callout_handler_impl(struct _EXCEPTION_RECORD *record,
+                                 void *establisher_frame,
+                                 struct _CONTEXT *context, void *dispatcher);
 
 /* Runs one call-out on the current (interpreter) stack. Returns 0. A harness
  * that links daedalus_vm.c without the MASM routine resolves this name to a
@@ -138,7 +169,7 @@ int daedalus_x64_callout(DaedalusX64Callout *frame);
 #define DVM_X64_DESCRIPTOR_SIZE    24u
 #define DVM_X64_PAGED_DESCRIPTOR_VERSION 4u
 #define DVM_X64_PAGED_DESCRIPTOR_SIZE    40u
-#define DVM_X64_CONTEXT_SIZE       232u
+#define DVM_X64_CONTEXT_SIZE       248u
 
 typedef struct DaedalusX64Descriptor {
     uint32_t version;
@@ -397,6 +428,7 @@ typedef struct DaedalusVM {
      * DaedalusX64Context like the GPR locals. */
     uint64_t       x64_xmm[DVM_X64_XMM_QWORDS];
     int            x64_callouts;
+    uint64_t       x64_context;   /* DaedalusX64Context* (unwind wipe), or 0 */
 } DaedalusVM;
 
 /* ---- public API --------------------------------------------------------- */

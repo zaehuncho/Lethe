@@ -798,6 +798,10 @@ def _reachable_selected(
     decoded_entries: frozenset[int],
 ) -> tuple[frozenset[int], tuple[TailExitApproval, ...]]:
     instruction_by_rva = {instruction.ip: instruction for instruction in decoded.instructions}
+    previous_by_rva = {
+        current.ip: previous
+        for previous, current in zip(decoded.instructions, decoded.instructions[1:])
+    }
     pending = [spec.rva]
     reachable = set()
     used_approvals = []
@@ -865,6 +869,15 @@ def _reachable_selected(
         elif flow == FlowControl.RETURN:
             pass
         elif flow == FlowControl.NEXT:
+            previous = previous_by_rva.get(instruction.ip)
+            if (instruction.mnemonic == Mnemonic.NOP
+                    and instruction.ip + instruction.len == spec.end_rva
+                    and previous is not None
+                    and previous.mnemonic == Mnemonic.CALL
+                    and previous.ip + previous.len == instruction.ip):
+                # Final `call <no-return>; nop`: the lift turns this NOP into
+                # a fail-fast trap, like INT3 call padding.
+                continue
             enqueue_fallthrough(instruction)
         elif flow in {FlowControl.EXCEPTION, FlowControl.INTERRUPT}:
             pass
