@@ -53,6 +53,17 @@ __declspec(dllexport) const char daedalus_handler_variant_sha256[] =
 /* Forward-declare the MASM trampoline for N_CALL_PTR (daedalus_trampoline.asm). */
 extern uint64_t daedalus_trampoline_call(void *func, int argc, const uint64_t *argv);
 
+/* Native x64 call-out (daedalus_x64_callout.asm). Unit-test harnesses that link
+ * this file without the MASM routine resolve the name to a fail-closed
+ * fallback through the MSVC /alternatename directive, so DVM_CALL_IMPORT there
+ * faults instead of failing the link. The stub DLL links the real routine. */
+int daedalus_x64_callout_unavailable(DaedalusX64Callout *frame)
+{
+    (void)frame;
+    return -1;
+}
+#pragma comment(linker, "/alternatename:daedalus_x64_callout=daedalus_x64_callout_unavailable")
+
 /* ---- tiny local helpers (no CRT) ---------------------------------------- */
 
 /* Push v onto the operand stack. Returns 0 on success, 1 on overflow. */
@@ -224,6 +235,70 @@ static __forceinline uint64_t dvm_sem_cmp_ne(uint64_t a, uint64_t b)
     volatile uint64_t difference = a ^ b;
     return (uint64_t)(difference != 0 ? 1u : 0u);
 #endif
+}
+
+/* ---- x64 native call-out (DVM_CALL_IMPORT) ------------------------------ */
+
+/* Mirrors daedalus_ref.py RefVM 'call_import' + lifter/oracle.py
+ * UnicornCallout. Guest GPRs, CF/PF/ZF/SF/OF and XMM0-XMM5 go to the callee;
+ * every GPR except RSP, the callee's arithmetic flags and XMM0-XMM5 come back.
+ * The MASM routine copies `window_qwords` qwords from the guest RSP as the
+ * callee's home space + stack arguments and writes back only bytes the callee
+ * changed there. Returns 0, or -1 (VM fault) on a malformed request. */
+static int dvm_x64_callout_service(DaedalusVM *vm, uint64_t target,
+                                   uint64_t return_va, uint32_t window_qwords)
+{
+    static const struct { uint32_t local; uint64_t bit; } flag_map[5] = {
+        { DVM_X64_LOCAL_CF, DVM_X64_RFLAGS_CF },
+        { DVM_X64_LOCAL_PF, DVM_X64_RFLAGS_PF },
+        { DVM_X64_LOCAL_ZF, DVM_X64_RFLAGS_ZF },
+        { DVM_X64_LOCAL_SF, DVM_X64_RFLAGS_SF },
+        { DVM_X64_LOCAL_OF, DVM_X64_RFLAGS_OF },
+    };
+    DaedalusX64Callout frame;
+    volatile uint8_t *scrub;
+    uint32_t i, b;
+    int rc;
+
+    if (!vm->x64_callouts || target == 0 || return_va == 0)
+        return -1;
+    if (window_qwords < 4u || window_qwords > DVM_X64_CALLOUT_WINDOW_QWORDS)
+        return -1;
+    for (i = 0; i < DVM_X64_GPR_COUNT; i++)
+        frame.gpr[i] = dvm_rd_u64(&vm->locals[i * 8u]);
+    frame.rflags = 0;
+    for (i = 0; i < 5u; i++)
+        if (vm->locals[flag_map[i].local] & 1u)
+            frame.rflags |= flag_map[i].bit;
+    frame.target = target;
+    frame.return_va = return_va;
+    frame.unwind_rsp = frame.gpr[DVM_X64_RSP];
+    frame.window_bytes = (uint64_t)window_qwords * 8u;
+    for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
+        frame.xmm[i] = vm->x64_xmm[i];
+
+    rc = daedalus_x64_callout(&frame);
+
+    if (rc == 0) {
+        for (i = 0; i < DVM_X64_GPR_COUNT; i++) {
+            if (i == DVM_X64_RSP)
+                continue;
+            for (b = 0; b < 8u; b++)
+                vm->locals[i * 8u + b] = (uint8_t)(frame.gpr[i] >> (b * 8u));
+        }
+        for (i = 0; i < 5u; i++) {
+            for (b = 0; b < 8u; b++)
+                vm->locals[flag_map[i].local + b] = 0;
+            vm->locals[flag_map[i].local] =
+                (uint8_t)((frame.rflags & flag_map[i].bit) ? 1u : 0u);
+        }
+        for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
+            vm->x64_xmm[i] = frame.xmm[i];
+    }
+    scrub = (volatile uint8_t *)&frame;
+    for (i = 0; i < (uint32_t)sizeof(frame); i++)
+        scrub[i] = 0;
+    return rc == 0 ? 0 : -1;
 }
 
 /* ---- interpreter -------------------------------------------------------- */
@@ -958,6 +1033,21 @@ fault_dispatch_done:
             break;
         }
 
+        /* ---- native x64 call-out (lifter `call_import`) ------------------ */
+        /* u16 operand: guest argument window in qwords. Pops the return-site
+         * VA (TOS) then the target VA. Only valid under daedalus_vm_exec_x64*. */
+        case DVM_CALL_IMPORT: {
+            uint64_t target, return_va;
+            uint16_t window_qwords;
+            if (!dvm_have(vm, 3)) return -1;
+            window_qwords = dvm_rd_u16(ip + 1);
+            if (dvm_pop(vm, &return_va) || dvm_pop(vm, &target)) return -1;
+            if (dvm_x64_callout_service(vm, target, return_va, window_qwords) != 0)
+                return -1;
+            vm->pc += 3;
+            break;
+        }
+
 #ifdef DVM_SHUFFLED
         DVM_DECOY_CASES
 #endif
@@ -1165,6 +1255,9 @@ static void dvm_x64_import(DaedalusVM *vm,
                         (flags & DVM_X64_RFLAGS_OF) ? 1u : 0u);
     dvm_x64_local_write(vm, DVM_X64_LOCAL_IMAGE_BASE,
                         (uint64_t)(uintptr_t)image_base);
+    for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
+        vm->x64_xmm[i] = context->xmm[i];
+    vm->x64_callouts = 1;
 }
 
 static void dvm_x64_export(const DaedalusVM *vm,
@@ -1186,6 +1279,8 @@ static void dvm_x64_export(const DaedalusVM *vm,
     if (dvm_x64_local_read(vm, DVM_X64_LOCAL_OF) & 1u)
         flags |= DVM_X64_RFLAGS_OF;
     context->rflags = flags;
+    for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
+        context->xmm[i] = vm->x64_xmm[i];
 }
 
 int daedalus_vm_exec_x64(const uint8_t *program, uint32_t program_size,

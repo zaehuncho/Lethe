@@ -539,6 +539,50 @@ via `inspect.getsource` grep over each live entry point.
 
 ---
 
+## §11.1 P1 landed (2026-11-16) — different mechanism than §3
+
+Status: **`call rel32` out of the extent and `call qword ptr [rip+disp32]`
+are lifted** (lane/virt-coverage). The §3 plan (pack-time IAT resolution, an
+`ImportDescriptor` table, a `daedalus_call_import` shim that sets up only the
+four register arguments) was not implemented, for three reasons found while
+building it:
+
+1. **Resolving the slot at pack time is unnecessary.** A `call [rip+disp]`
+   reads its slot when it executes; the VM does the same load at the same
+   moment (`image_base + slot_rva`, `load64`). The semantics are identical
+   for IAT entries, `__guard_dispatch_icall_fptr` / XFG dispatch pointers and
+   ordinary function-pointer globals, so no IAT model and no forwarding /
+   delay-load special case is needed. CFG and XFG checks are preserved because
+   dispatch-pointer calls still go through the dispatch routine with the
+   guest's RAX (target) and R10 (XFG hash).
+2. **The §3.4 shim was not ABI-complete**: Win64 callees also read stack
+   arguments, home space, XMM0-XMM3 and may write their home space; they also
+   must be unwindable when they throw.
+3. **The guest stack overlapped the bridge.** See `lifter/README.md` Cut 12.
+
+What landed instead:
+
+| Piece | Location |
+|---|---|
+| Lifter: external CALL classification + window size per call site | `lifter/x64_lifter.py:_external_call_kind`, `_analyze_internal_calls`, `ExternalCallSite` |
+| Lifter: emission (`[target, return VA] call_import <window_qwords>`) | `lifter/x64_lifter.py:_Lifter._external_call` |
+| Opcode | reserved `0xB0 call_import` (u16 operand = argument window in qwords, 4..256); `0xB1 jmp_import` stays unused |
+| Reference VM | `daedalus/daedalus_ref.py` (`callout=` hook) |
+| Oracle | `lifter/oracle.py:check_native_calls`, `UnicornCallout` |
+| C interpreter | `stub/src/daedalus_vm.c:dvm_x64_callout_service`, `case DVM_CALL_IMPORT` |
+| Native call-out | `stub/src/daedalus_x64_callout.asm` (machine-frame unwind, argument window copy + changed-byte write-back, XMM0-XMM5) |
+| Bridge | `stub/src/daedalus_x64_thunk.asm` (guest reservation, machine frame, XMM carry) |
+| Plan | source RUNTIME_FUNCTION retained for functions with call-outs |
+| Packed images | `stub/src/stub_main.c:stub_register_runtime_unwind` |
+| Tests | `tests/test_lifter_native_calls.py`, `tests/test_lifter_native_callout_runtime.py`, `tests/test_native_virtualization_callouts.py` (opt-in) |
+
+`lifter/import_dispatch.py` (`ImportDescriptor`, `IMPORT_DISPATCH`) is still
+unused scaffolding. Remaining from this document: §1.2 tail calls (`jmp
+[rip+disp]`, `jmp rel32` out of the extent), §1.3 switch tables inside lifted
+functions, and §8 (`call reg` / `call [reg+disp]`).
+
+---
+
 ## §12 Cross-references
 
 - `lifter/x64_lifter.py` — current bail site (line ~1843)

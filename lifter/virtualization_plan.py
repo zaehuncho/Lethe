@@ -889,16 +889,29 @@ def _decode_exact(spec: FunctionSpec, code: bytes):
             if instruction.op_kind(0) != OpKind.NEAR_BRANCH64:
                 raise FunctionRejected(spec, "indirect or non-near branch")
             target = instruction.near_branch_target
+            if not spec.rva <= target < spec.rva + spec.size:
+                kind = "jump" if instruction.mnemonic == Mnemonic.JMP else "conditional jump"
+                raise FunctionRejected(
+                    spec,
+                    f"branch target RVA 0x{target:X} is not an instruction "
+                    f"boundary of the declared extent: the {kind} leaves it",
+                )
             if target not in starts:
                 raise FunctionRejected(
                     spec,
                     f"branch target RVA 0x{target:X} is not an instruction boundary",
                 )
     final = instructions[-1]
-    # No fall-through off the extent: a plain RET, or a terminal unconditional
-    # near JMP whose in-extent instruction-boundary target was proven above.
-    if not x64_lifter.is_closed_terminator(final):
-        raise FunctionRejected(spec, "declared extent must end in a plain RET or an in-extent near JMP")
+    previous = instructions[-2] if len(instructions) > 1 else None
+    # No fall-through off the extent: a plain RET, a terminal unconditional
+    # near JMP whose in-extent instruction-boundary target was proven above, or
+    # INT3 padding right after a CALL (lifted as a fail-fast HALT).
+    if not x64_lifter.is_closed_terminator(final, previous):
+        raise FunctionRejected(
+            spec,
+            "declared extent must end in a plain RET, an in-extent near JMP, "
+            "or INT3 padding after a CALL",
+        )
     return instructions
 
 
@@ -926,7 +939,9 @@ def _compile_one(
     _decode_exact(spec, original)
     try:
         call_analysis = x64_lifter.analyze_internal_calls(original, base=spec.rva)
-        assembly = x64_lifter.lift_function(original, base=spec.rva)
+        assembly = x64_lifter.lift_function(
+            original, base=spec.rva, strict_frame=True
+        )
         # OPTIONAL, DEFAULT-OFF metamorphic mutation of the lifted .vasm between
         # lift and assembly. At mutate_level 0 (the default) the lifter/oracle
         # path is untouched and stays byte-identical/green; only an explicit
@@ -1097,6 +1112,40 @@ def compile_virtualization_manifest(
         )
         for spec in ordered
     )
+    # A function that makes native call-outs keeps its source RUNTIME_FUNCTION:
+    # the call-out publishes the original return-site VA and the guest RSP as
+    # the unwinder's machine frame, so an exception raised by a native callee
+    # unwinds the (bit-identical) guest frame through the original unwind data,
+    # exactly as the unprotected function would. The tombstoned range never
+    # executes except its entry JMP, which sits before any prolog operation.
+    native_call_targets = {
+        item.spec.rva for item in compiled if item.call_analysis.external_calls
+    }
+    if native_call_targets:
+        if source_exception_metadata is None:
+            raise VirtualizationPlanError(
+                "native call-outs require complete source exception metadata"
+            )
+        kept = tuple(
+            record for record in removed_runtime_functions
+            if record.begin_rva in native_call_targets
+        )
+        missing = native_call_targets - {record.begin_rva for record in kept}
+        if missing:
+            rejected = next(item.spec for item in compiled if item.spec.rva in missing)
+            raise FunctionRejected(
+                rejected,
+                "native call-outs require the selected function's exact source "
+                "RUNTIME_FUNCTION for unwinding",
+            )
+        retained_runtime_functions = tuple(sorted(
+            (*retained_runtime_functions, *kept),
+            key=lambda record: record.source_record_rva,
+        ))
+        removed_runtime_functions = tuple(
+            record for record in removed_runtime_functions if record not in kept
+        )
+
     descriptor_version = DESCRIPTOR_VERSION_PLAIN
     if program_sealer is not None:
         sealed_items = []
@@ -1237,14 +1286,15 @@ def compile_virtualization_manifest(
             ),
         )
         has_internal_calls = bool(item.call_analysis.internal_call_rvas)
+        has_native_calls = bool(item.call_analysis.external_calls)
         capabilities = {
             "cet_shadow_stack_balanced": True,
             "cfg_target_declared": True,
             "exception_handlers_supported": False,
-            "external_calls_supported": False,
+            "external_calls_supported": has_native_calls,
             "external_interior_entries_supported": False,
             "direct_internal_calls_supported": True,
-            "leaf_only": not has_internal_calls,
+            "leaf_only": not (has_internal_calls or has_native_calls),
             "nonvolatile_registers_preserved": True,
             "stack_arguments_supported": True,
             "target_entry_rel32_patch_emitted": True,

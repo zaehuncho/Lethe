@@ -12,11 +12,14 @@ change):
   - daedalus/shuffle_opcodes.py  CANONICAL_OPCODES mirror of the same
   - stub/src/daedalus_vm.h       VvmOpcode enum constants (not dispatched)
 
-Nothing here is imported by the live lift/pack pipeline. The lifter never
-emits these mnemonics (RIP-disp recognition lands in a later pass per
-INDIRECT_CALL_RIP_DISP_DESIGN.md SS3.1), and daedalus_ref.py's RefVM does
-not call into IMPORT_DISPATCH. The dispatch table exists so a P1 opcode
-handler, once written, has a documented stub to replace.
+Superseded for `call_import` (2026-11-16): the lifter now emits
+`call_import <window_qwords>` for native call-outs with a different operand
+meaning (argument-window size, not an import index), implemented in
+daedalus_ref.py (RefVM `callout=` hook), lifter/oracle.py (UnicornCallout),
+stub/src/daedalus_vm.c (DVM_CALL_IMPORT) and stub/src/daedalus_x64_callout.asm;
+see INDIRECT_CALL_RIP_DISP_DESIGN.md SS11.1. Nothing in this module is used by
+that path: IMPORT_DISPATCH and ImportDescriptor remain unused scaffolding, and
+`jmp_import` is still not emitted or dispatched.
 """
 from __future__ import annotations
 

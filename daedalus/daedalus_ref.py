@@ -138,7 +138,8 @@ class RefVM:
     """
 
     def __init__(self, code: bytes, data: bytes, args=None,
-                 decoder=None, mem=None, mem_base=0):
+                 decoder=None, mem=None, mem_base=0, callout=None,
+                 regions=None):
         self.code = code
         self.data = bytes(data)
         self.args = list(args or [])
@@ -150,12 +151,23 @@ class RefVM:
         # exact prior behaviour for every other caller.
         self.mem = bytearray(mem) if mem is not None else None
         self.mem_base = mem_base
+        # Optional extra writable regions [(base, bytes), ...] beside `mem`
+        # (the x64 oracle maps image pointer slots and heap data this way).
+        self.regions = [
+            (int(base), bytearray(blob)) for base, blob in (regions or ())
+        ]
         self.pc = 0
         # `decoder`, when supplied, is a RollingDecoder-like object exposing
         # fetch(pc) -> (mnemonic, width, kind, operand, plain_bytes). When None
         # the interpreter decodes plaintext `code` directly.
         self.decoder = decoder
         self.trace: list[int] = []   # dispatched pc sequence (for diffing)
+        # Optional model of the native x64 call-out (`call_import`). The C
+        # interpreter calls real code; the reference VM delegates to this
+        # callable(vm, target, return_va, window_qwords), which must apply the
+        # same register/flag/argument-window contract (see lifter/oracle.py).
+        # None (the default) keeps call_import unsupported here.
+        self.callout = callout
 
     # ---- stack helpers (fault on under/overflow, like the C) -------------
     def _push(self, v):
@@ -186,6 +198,12 @@ class RefVM:
             if off + size > len(self.mem):
                 raise DaedalusError("mem OOB")
             return self.mem, off
+        for base, blob in self.regions:
+            if base <= addr < base + len(blob):
+                off = addr - base
+                if off + size > len(blob):
+                    raise DaedalusError("region OOB")
+                return blob, off
         raise DaedalusError(f"unmodeled memory address 0x{addr:X}")
 
     def _fetch(self):
@@ -306,6 +324,18 @@ class RefVM:
                     raise DaedalusError("ret stack underflow")
                 self.pc = self.ret_stack.pop()
                 continue
+            elif m == 'call_import':
+                # Mirrors daedalus_vm.c DVM_CALL_IMPORT: operand = argument
+                # window in qwords (4..256); pops return VA (TOS) then target.
+                if self.callout is None:
+                    raise NativeOpUnsupported(m)
+                if not 4 <= operand <= 256:
+                    raise DaedalusError("call_import window out of range")
+                return_va = self._pop()
+                target = self._pop()
+                if target == 0:
+                    raise DaedalusError("call_import null target")
+                self.callout(self, target, return_va, operand)
             elif m.startswith('n_'):
                 raise NativeOpUnsupported(m)
             else:

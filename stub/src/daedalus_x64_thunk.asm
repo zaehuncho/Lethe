@@ -7,11 +7,33 @@
 ;   jmp  SHORT resume            ; exact two-byte instruction
 ;   dq   OFFSET descriptor       ; read through return_address + 2
 ;
-; At common entry the original target-function RSP is [rsp + 48]:
+; At common entry the original target-function RSP is 48 bytes above RSP:
 ; return-to-shim (8) + shadow (32) + saved RFLAGS (8). The bridge captures all
 ; GPRs before using a scratch register and stores that original RSP in the VM
 ; context, so [rsp+40] stack arguments and RSP-relative loads retain x64 entry
 ; semantics. The API commits its context only after a successful HALT.
+;
+; Guest stack reservation. The lifted function reads and writes its stack frame
+; at the same addresses it would use natively: everything below the original
+; entry RSP down to DVM_X64_GUEST_STACK_BYTES is guest-owned while the VM runs
+; (lifter/x64_lifter.py proves each selected function stays inside it). The
+; shim's 48 bytes are the top of that area; this bridge allocates the rest
+; (GUEST_RESERVE) above its own private frame, so the guest can never overwrite
+; the bridge context, its saved nonvolatiles, or any interpreter frame. Native
+; call-outs (daedalus_x64_callout.asm) run below the interpreter.
+;
+; Two shim slots inside the guest area matter after entry and are handled here:
+;   * the return-to-shim address is copied at entry and rewritten before RET
+;     (the guest may have reused that stack slot);
+;   * this frame's unwind data is a UWOP_PUSH_MACHFRAME whose machine frame
+;     holds the caller's return address and the caller's RSP, so an exception
+;     raised inside the VM (for example a guest memory fault) unwinds straight
+;     to the caller without trusting any guest-owned slot.
+;
+; XMM0-XMM5 are captured into the context and restored on exit: lifted code
+; never touches vector state, so values passed to and returned from native
+; callees flow through the VM, and the interpreter's own use of volatile XMM
+; registers is invisible to the caller.
 ;
 ; On success, volatile GPRs come from the VM, RAX is the function return, and
 ; Win64 nonvolatiles are restored from private copies. Physical return RFLAGS
@@ -29,7 +51,10 @@ PUBLIC daedalus_x64_enter_common
 DVM_DESCRIPTOR_VERSION_PLAIN EQU 3
 DVM_DESCRIPTOR_VERSION_PAGED EQU 4
 
-FRAME_SIZE          EQU 248
+DVM_X64_GUEST_STACK_BYTES EQU 2048
+SHIM_BYTES          EQU 48
+GUEST_RESERVE       EQU DVM_X64_GUEST_STACK_BYTES - SHIM_BYTES
+
 CTX                 EQU 40
 CTX_RAX             EQU CTX + 0
 CTX_RCX             EQU CTX + 8
@@ -48,15 +73,27 @@ CTX_R13             EQU CTX + 104
 CTX_R14             EQU CTX + 112
 CTX_R15             EQU CTX + 120
 CTX_RFLAGS          EQU CTX + 128
+CTX_XMM             EQU CTX + 136       ; XMM0..XMM5, 16 bytes each
 
-SAVE_RBX            EQU 176
-SAVE_RBP            EQU 184
-SAVE_RSI            EQU 192
-SAVE_RDI            EQU 200
-SAVE_R12            EQU 208
-SAVE_R13            EQU 216
-SAVE_R14            EQU 224
-SAVE_R15            EQU 232
+SAVE_RBX            EQU CTX + 232
+SAVE_RBP            EQU SAVE_RBX + 8
+SAVE_RSI            EQU SAVE_RBX + 16
+SAVE_RDI            EQU SAVE_RBX + 24
+SAVE_R12            EQU SAVE_RBX + 32
+SAVE_R13            EQU SAVE_RBX + 40
+SAVE_R14            EQU SAVE_RBX + 48
+SAVE_R15            EQU SAVE_RBX + 56
+RET_COPY            EQU SAVE_RBX + 64   ; private copy of the return-to-shim
+MACHFRAME           EQU RET_COPY + 8    ; RIP, CS, EFLAGS, RSP, SS
+PRIVATE_SIZE        EQU MACHFRAME + 40 + 8
+FRAME_SIZE          EQU PRIVATE_SIZE + GUEST_RESERVE
+
+IF (FRAME_SIZE MOD 16) NE 8
+    .ERR <daedalus_x64_enter_common frame breaks Win64 call alignment>
+ENDIF
+IF FRAME_SIZE GE 4096
+    .ERR <daedalus_x64_enter_common frame needs more than one stack probe>
+ENDIF
 
 COMMON_RETURN       EQU FRAME_SIZE
 SHIM_STATUS         EQU FRAME_SIZE + 8
@@ -72,12 +109,31 @@ ORIGINAL_ENTRY_RSP  EQU FRAME_SIZE + 48
 ; The pad is a NOP on pre-Tiger-Lake / pre-Zen-3 silicon.
 daedalus_x64_enter_common PROC FRAME
     endbr64
+    ; Commit the frame's page (the frame is below one page), then build the
+    ; machine frame below RSP before allocating it: the unwind codes apply only
+    ; after the allocation and must always find a complete machine frame.
+    ; Flags are free here; the shim already saved the caller's RFLAGS.
+    test    QWORD PTR [rsp - FRAME_SIZE], rsp
+    mov     [rsp - FRAME_SIZE + CTX_RAX], rax
+    mov     rax, [rsp]
+    mov     [rsp - FRAME_SIZE + RET_COPY], rax
+    mov     rax, [rsp + 48]
+    mov     [rsp - FRAME_SIZE + MACHFRAME + 0], rax
+    mov     QWORD PTR [rsp - FRAME_SIZE + MACHFRAME + 8], 33h
+    mov     rax, [rsp + 40]
+    mov     [rsp - FRAME_SIZE + MACHFRAME + 16], rax
+    mov     [rsp - FRAME_SIZE + CTX_RFLAGS], rax
+    lea     rax, [rsp + 56]
+    mov     [rsp - FRAME_SIZE + MACHFRAME + 24], rax
+    mov     QWORD PTR [rsp - FRAME_SIZE + MACHFRAME + 32], 2Bh
+    lea     rax, [rsp + 48]
+    mov     [rsp - FRAME_SIZE + CTX_RSP], rax
     sub     rsp, FRAME_SIZE
-    .allocstack FRAME_SIZE
+    .pushframe
+    .allocstack MACHFRAME
     .endprolog
 
-    ; Capture every incoming GPR before clobbering any scratch register.
-    mov     [rsp + CTX_RAX], rax
+    ; Capture the remaining GPRs (untouched so far) and XMM0-XMM5.
     mov     [rsp + CTX_RCX], rcx
     mov     [rsp + CTX_RDX], rdx
     mov     [rsp + CTX_RBX], rbx
@@ -92,11 +148,12 @@ daedalus_x64_enter_common PROC FRAME
     mov     [rsp + CTX_R13], r13
     mov     [rsp + CTX_R14], r14
     mov     [rsp + CTX_R15], r15
-
-    lea     rax, [rsp + ORIGINAL_ENTRY_RSP]
-    mov     [rsp + CTX_RSP], rax
-    mov     rax, [rsp + SHIM_SAVED_RFLAGS]
-    mov     [rsp + CTX_RFLAGS], rax
+    movups  [rsp + CTX_XMM + 0], xmm0
+    movups  [rsp + CTX_XMM + 16], xmm1
+    movups  [rsp + CTX_XMM + 32], xmm2
+    movups  [rsp + CTX_XMM + 48], xmm3
+    movups  [rsp + CTX_XMM + 64], xmm4
+    movups  [rsp + CTX_XMM + 80], xmm5
 
     ; Private copies guarantee the bridge preserves Win64 nonvolatiles even if
     ; lifted bytecode writes their VM slots.
@@ -111,7 +168,7 @@ daedalus_x64_enter_common PROC FRAME
 
     ; The exact return address is the two-byte short jump. Its following qword
     ; is the generated function's descriptor pointer.
-    mov     r11, [rsp + COMMON_RETURN]
+    mov     r11, [rsp + RET_COPY]
     mov     r11, [r11 + 2]
     test    r11, r11
     jz      dvm_enter_failed
@@ -157,6 +214,18 @@ dvm_enter_failed:
     mov     DWORD PTR [rsp + SHIM_STATUS], 1
 
 dvm_restore_context:
+    ; The guest owned the shim's return slot while it ran; restore it before
+    ; RET so the return (and the CET shadow-stack comparison) are exact.
+    mov     rax, [rsp + RET_COPY]
+    mov     [rsp + COMMON_RETURN], rax
+
+    movups  xmm0, [rsp + CTX_XMM + 0]
+    movups  xmm1, [rsp + CTX_XMM + 16]
+    movups  xmm2, [rsp + CTX_XMM + 32]
+    movups  xmm3, [rsp + CTX_XMM + 48]
+    movups  xmm4, [rsp + CTX_XMM + 64]
+    movups  xmm5, [rsp + CTX_XMM + 80]
+
     ; VM-produced volatile state is observable on success. On failure these are
     ; the original captured values. RSP is restored structurally below.
     mov     rax, [rsp + CTX_RAX]

@@ -82,12 +82,53 @@ else + a **differential oracle** that proves every lift correct.
   - High-8 sub-registers: `ah`, `bh`, `ch`, `dh` reads, writes, and in-place arithmetic with architectural parent GPR preservation (bits 0..7 and 16..63 untouched).
   - Backward-liveness dead-flag elimination (`optimize_flags=True`): prunes dead flag-computation bytecode when overwritten before consumption, reducing bytecode size while maintaining strict differential parity.
 
-Still **bails** (left native — correctness over coverage): external, indirect,
-recursive, over-depth, or context-ambiguous `call`/`ret` graphs; `ret imm16`,
-`div`/`idiv` because the current thunk cannot deliver architectural `#DE`,
-ALU with a memory **dest**
-(read-modify-write) when LOCK-prefixed, RIP-relative/segment memory,
-SIMD, string ops, and indirect/external branches.
+- **Cut 12** — native call-outs and a proven guest stack frame:
+  - **Guest stack reservation.** The lifted function's stack lives at its native
+    addresses below the entry RSP. The common bridge now reserves
+    `GUEST_STACK_BYTES` (0x800) there and keeps its own context, saved
+    nonvolatiles and the interpreter strictly below; the guest may reuse the
+    shim's 48 bytes (the bridge restores the shim's return slot before RET).
+    Production lifting (`strict_frame=True`, used by `analyze_internal_calls`,
+    the plan and discovery) tracks RSP/RBP offsets through every state and
+    rejects untracked stack-pointer writes (`mov rsp, rax`, `and rsp, -16`,
+    `pop rsp`, `sub rsp, reg`), frames deeper than the reservation, an RSP that
+    rises above the entry RSP, and an outer RET on an unbalanced frame.
+    *Before this cut the bridge frame sat directly below the entry RSP: any
+    lifted frame deeper than ~40 bytes overwrote the shim return slot and the
+    bridge's saved nonvolatiles (a six-push + 0x28 function crashed with
+    0xC0000005 through the HEAD bridge).*
+  - **Native calls.** `call rel32` out of the extent and `call qword ptr
+    [rip+disp]` (IAT, CFG/XFG dispatch pointers, function-pointer globals) lift
+    to `call_import <window_qwords>` (opcode 0xB0, previously reserved). The
+    target is computed exactly as the CPU does (`image_base + rva`, or a load of
+    the slot at call time), so CFG/XFG dispatch through
+    `__guard_dispatch_icall_fptr` keeps RAX/R10 and its checks. The runtime
+    (`stub/src/daedalus_x64_callout.asm`) copies the statically proven guest
+    frame (home space + stack arguments, at least 32 bytes) into an aligned
+    argument area below the interpreter, loads every guest GPR except RSP, the
+    arithmetic flags and XMM0-XMM5, calls, then commits every GPR except RSP,
+    the callee's flags, XMM0-XMM5 and every argument-area byte the callee
+    changed. Its unwind data is a machine frame carrying the original return
+    VA and the guest RSP, and the plan **retains the function's source
+    RUNTIME_FUNCTION**, so an exception from a callee unwinds the bit-identical
+    guest frame exactly as the original would. A misaligned native call, `call
+    reg`, `call [reg+disp]` and unreachable native calls stay rejected.
+  - **XMM0-XMM5 pass through the VM** (bridge capture/restore + context fields);
+    before this cut the interpreter's own volatile XMM use could clobber a
+    double argument or return value the function never touches.
+  - **INT3 padding after a CALL** (MSVC's no-return padding) lifts to a fail-fast
+    HALT and closes an extent; any other INT3 is rejected.
+  - Oracle: `oracle.check_native_calls` runs the caller and callees natively in
+    Unicorn and the bytecode with `UnicornCallout` (the reference model of the
+    call-out); GPRs, flags, XMM0-XMM5, heap, slots and the guest stack must
+    match except dead memory a native callee wrote below the call-time RSP.
+
+Still **bails** (left native — correctness over coverage): indirect
+(`call reg`, `call [reg]`), recursive, over-depth, or context-ambiguous
+`call`/`ret` graphs; any JMP leaving the extent (tail calls); `ret imm16`;
+64-bit `div`/`idiv`; LOCK/atomic memory forms; segment memory; SIMD/x87;
+string ops; stack frames deeper than 0x800 bytes or with dynamic RSP; and every
+function whose source unwind data has EHANDLER/UHANDLER/CHAININFO.
 
 ## Extending it (the fan-out contract)
 To add an instruction:
@@ -111,9 +152,13 @@ return flags are ABI-volatile and are not restored by the legal
 fail-fast path. Descriptor versions 3 (plain, 24 bytes) and 4 (paged, 40 bytes)
 carry a separate loader-relocated image-base pointer. The bridge rejects a zero
 base and imports it into VM local 504, so internal CALL return slots remain exact
-after ASLR. Native/external calls still require a rigorously typed ABI bridge;
-they are not routed through the legacy generic pointer-call opcode. Each
-instruction addition remains oracle-gated.
+after ASLR. Native calls use the dedicated `call_import` call-out (Cut 12), never
+the legacy generic pointer-call opcode. The bridge's own unwind data is a
+machine frame (caller return address + caller RSP), so a fault raised inside the
+interpreter unwinds straight to the caller without trusting guest-owned stack
+slots. In a packed image the stub registers its grafted `.lpdata` table at
+entry (`stub_main.c`), which is what makes the bridge, interpreter and call-out
+frames unwindable at all. Each instruction addition remains oracle-gated.
 
 The oracle models a writable memory region: `oracle.check(code, init, flags,
 mem=<initial bytes>)` maps it in both Unicorn and the reference VM (via the
@@ -184,7 +229,9 @@ The exception mutation plan is also all-or-nothing. Source AMD64
 `RUNTIME_FUNCTION` records must arrive as an immutable tuple sorted by
 `BeginAddress`, with non-overlapping code ranges and explicit unwind flags. A
 record exactly matching a selected function is removed and replaced by the
-generated thunk record. Partial overlaps and selected records using EHANDLER,
+generated thunk record, except for a function with native call-outs, whose
+source record is retained beside the thunk record (the call-out's machine frame
+points into it; the tombstoned range only ever executes its entry JMP). Partial overlaps and selected records using EHANDLER,
 UHANDLER, or CHAININFO are rejected. Retained and generated records are merged
 in address order into one deterministic table allocated inside the declared
 generated-data reservation; each generated record and each function unwind plan

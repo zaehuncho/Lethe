@@ -12,6 +12,7 @@
 #include "stub_hooks.h"
 #include "key_scatter.h"
 #include "crypto.h"
+#include "daedalus_vm.h"   /* daedalus_x64_callout: unwind-table anchor */
 
 #ifdef DVM_ROLLING
 #include <intrin.h>            /* __fastfail                                     */
@@ -50,6 +51,60 @@ static volatile uintptr_t s_oep_key  = 0;
 static volatile int       s_has_oep  = 0;
 static volatile uint32_t  s_pdata_rva   = 0;
 static volatile uint32_t  s_pdata_count = 0;
+static PRUNTIME_FUNCTION  s_stub_pdata  = NULL;
+
+extern IMAGE_DOS_HEADER __ImageBase;
+
+/* Register the grafted runtime's own unwind table.
+ *
+ * The packer grafts this stub's sections (including .pdata, renamed .lpdata)
+ * behind the original image but publishes no exception directory: the
+ * original table is registered at runtime by pe_loader. Without this, no stub
+ * frame is unwindable in a packed image, so an exception raised by a native
+ * callee of a virtualized function (daedalus_x64_callout) or inside the VM could
+ * not propagate to the program's handlers. Grafting moves every stub RVA by one
+ * constant, so the table's RVAs are exact relative to this code's own
+ * RIP-relative __ImageBase. The table is identified by the entry that begins at
+ * daedalus_x64_callout. Absent (an unpacked stub) or unmatched: nothing to do. */
+static void stub_register_runtime_unwind(const uint8_t *module)
+{
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)module;
+    const IMAGE_NT_HEADERS64 *nt;
+    const IMAGE_SECTION_HEADER *section;
+    DWORD64 stub_base = (DWORD64)(uintptr_t)&__ImageBase;
+    DWORD anchor;
+    WORD i;
+
+    if (s_stub_pdata || stub_base == (DWORD64)(uintptr_t)module)
+        return;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return;
+    nt = (const IMAGE_NT_HEADERS64 *)(const void *)(module + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return;
+    anchor = (DWORD)((DWORD64)(uintptr_t)&daedalus_x64_callout - stub_base);
+    section = IMAGE_FIRST_SECTION(nt);
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++, section++) {
+        const RUNTIME_FUNCTION *table;
+        DWORD count, j;
+        if (section->Name[0] != '.' || section->Name[1] != 'l' ||
+            section->Name[2] != 'p' || section->Name[3] != 'd')
+            continue;
+        count = section->Misc.VirtualSize / (DWORD)sizeof(RUNTIME_FUNCTION);
+        if (count == 0)
+            continue;
+        table = (const RUNTIME_FUNCTION *)(const void *)
+                (module + section->VirtualAddress);
+        for (j = 0; j < count; j++)
+            if (table[j].BeginAddress == anchor)
+                break;
+        if (j == count)
+            continue;
+        if (RtlAddFunctionTable((PRUNTIME_FUNCTION)table, count, stub_base))
+            s_stub_pdata = (PRUNTIME_FUNCTION)table;
+        return;
+    }
+}
 
 /* Builder/runtime capability handshake. Packed DLLs require an outer import
  * table plus pre-decrypt IAT capture; refusing older stubs prevents silently
@@ -104,6 +159,10 @@ static void release_dll_runtime(HINSTANCE hInst, DWORD reason, LPVOID reserved)
         RtlDeleteFunctionTable(
             (PRUNTIME_FUNCTION)((uint8_t *)hInst + s_pdata_rva));
     }
+    if (s_stub_pdata) {
+        RtlDeleteFunctionTable(s_stub_pdata);
+        s_stub_pdata = NULL;
+    }
     key_scatter_destroy();
     s_unpacked = 0;
     s_oep = NULL;
@@ -129,6 +188,7 @@ void __cdecl StubExeEntryImpl(void)
             ExitProcess(0);
     }
 
+    stub_register_runtime_unwind((const uint8_t *)base);
     void *oep_tmp = NULL;
     if (pe_loader_run(base, &g_packinfo, &oep_tmp) != 0)
         ExitProcess(1);
@@ -168,6 +228,7 @@ BOOL WINAPI StubDllMainImpl(HINSTANCE hInst, DWORD reason, LPVOID reserved)
                 return FALSE;   /* fail the load, don't kill the host */
         }
 
+        stub_register_runtime_unwind((const uint8_t *)base);
         void *oep_tmp = NULL;
         if (pe_loader_run(base, &g_packinfo, &oep_tmp) != 0)
             return FALSE;

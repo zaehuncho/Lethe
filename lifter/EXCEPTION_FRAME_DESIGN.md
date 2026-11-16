@@ -561,6 +561,50 @@ peeking at private PC/dispatch state.
 
 ---
 
+## §11.3 Status check (2026-11-16, lane/virt-coverage)
+
+Verified in code: the §11.2/§11.2.4 opcodes exist in `daedalus_asm.py`,
+`exception_frame.py` and `daedalus_vm.c` as state machines only. Nothing emits
+them, the reference VM (`daedalus_ref.py`) does not dispatch them, no
+`__lethe_passthrough_handler` exists, and every source record with
+EHANDLER/UHANDLER/CHAININFO is still rejected by discovery
+(`function_discovery._lift_status`) and by the plan
+(`virtualization_plan._validate_source_exceptions`). Tier 1 has not started.
+
+New groundwork from the native call-out work (`lifter/README.md` Cut 12) that
+changes the Tier-1 design:
+
+- A virtualized function's stack frame is now **bit-identical to native** (same
+  addresses, guest-owned reservation below the entry RSP).
+- A native call-out publishes a **machine frame** whose RIP is the original
+  return-site VA and whose RSP is the guest RSP, and the plan **retains the
+  source RUNTIME_FUNCTION**. An exception raised by a callee therefore reaches
+  the original function's unwind data *and its language handler* with the
+  correct ControlPc (IP-to-state) and establisher frame, and native funclets
+  (destructors) run against the real guest frame. This is proven for
+  flags-0 functions (`tests/test_lifter_native_callout_runtime.py`,
+  `tests/test_native_virtualization_callouts.py`).
+
+This makes the §3.1 personality-shim and `cleanup_push` replay unnecessary for
+**unwind-only C++ frames (UHANDLER via `__CxxFrameHandler3/4`)**: the original
+handler runs as-is. Recommended next round:
+
+1. Accept UHANDLER-only records whose handler is `__CxxFrameHandler3/4` or
+   `__GSHandlerCheck_EH*`, retaining the record exactly as for call-outs.
+2. Keep rejecting EHANDLER with catch blocks: a catch funclet returns a
+   continuation inside the tombstoned original body, which the VM cannot resume
+   (Tier 2 needs a VM continuation entry).
+3. Gap to close first: a fault raised *inside the interpreter* (guest memory
+   access) unwinds through the bridge's machine frame directly to the caller,
+   skipping the original frame. For C++ `/EHsc` frames that matches native
+   only if no destructor would run for an SEH exception at that IP; either
+   prove that from the IP-to-state map or publish the current guest RVA in the
+   bridge machine frame before every guest memory access.
+4. Native fixture: `/EHsc` C++ with RAII locals thrown through by a callee,
+   packed, destructor side effects compared against the unpacked binary.
+
+---
+
 ## §12 Cross-references
 
 - `lifter/x64_lifter.py` — current bail site

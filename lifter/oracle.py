@@ -168,6 +168,297 @@ def check_function(code: bytes, init=None,
     return (ur, uf), (dr, df)
 
 
+# ---------------------------------------------------------------------------
+# Native call-out oracle (`call_import`).
+#
+# Ground truth: Unicorn runs the selected function AND its native callees on
+# one stack, exactly like the original binary. Candidate: the reference VM runs
+# the lifted bytecode; each `call_import` is serviced by `UnicornCallout`, which
+# reproduces the runtime contract of stub/src/daedalus_x64_callout.asm:
+#   * the callee runs on a separate stack whose argument area is a copy of the
+#     `window_qwords` qwords at the guest RSP (home space + stack arguments);
+#   * every guest GPR except RSP and the arithmetic flags go in; every GPR
+#     except RSP and the callee's flags come back;
+#   * XMM0-XMM5 (the Win64 volatile vector argument/return registers the VM
+#     never touches) pass through the call-out unchanged by the interpreter;
+#   * pointer writes into guest memory land directly; a byte the callee changed
+#     in its own argument-area copy is written back to the guest window.
+# The only state allowed to differ is guest-stack memory below the call-time
+# RSP that the native callee (or the CALL's own return-address push) wrote last:
+# that memory is dead once the callee returns, and the call-out deliberately
+# runs the callee elsewhere.
+# ---------------------------------------------------------------------------
+
+CALLOUT_STACK_BASE = 0x600000
+CALLOUT_STACK_SIZE = 0x4000
+CALLOUT_SENTINEL = 0x7F0000          # mapped, never executed: callee return
+_XMM_REGS = None
+
+
+def _xmm_regs():
+    global _XMM_REGS
+    if _XMM_REGS is None:
+        from unicorn.x86_const import (
+            UC_X86_REG_XMM0, UC_X86_REG_XMM1, UC_X86_REG_XMM2,
+            UC_X86_REG_XMM3, UC_X86_REG_XMM4, UC_X86_REG_XMM5)
+        _XMM_REGS = [UC_X86_REG_XMM0, UC_X86_REG_XMM1, UC_X86_REG_XMM2,
+                     UC_X86_REG_XMM3, UC_X86_REG_XMM4, UC_X86_REG_XMM5]
+    return _XMM_REGS
+
+
+def _map_span(mu, lo, hi, mapped):
+    page = lo & ~0xFFF
+    while page < hi:
+        if page not in mapped:
+            mu.mem_map(page, 0x1000)
+            mapped.add(page)
+        page += 0x1000
+
+
+class _NativeImage:
+    """Caller + callee code + pointer slots placed at image RVAs."""
+
+    def __init__(self, image_base, code_rva, code, callees, slots):
+        self.image_base = image_base
+        self.code_rva = code_rva
+        self.code = code
+        self.callees = dict(callees)
+        self.slots = dict(slots)
+
+    def blobs(self):
+        out = [(self.image_base + self.code_rva, self.code)]
+        out += [(self.image_base + rva, blob) for rva, blob in self.callees.items()]
+        out += [
+            (self.image_base + rva,
+             struct.pack("<Q", (self.image_base + target) & MASK64))
+            for rva, target in self.slots.items()
+        ]
+        return out
+
+    def install(self, mu, mapped):
+        for va, blob in self.blobs():
+            _map_span(mu, va, va + max(len(blob), 1), mapped)
+        for va, blob in self.blobs():
+            mu.mem_write(va, bytes(blob))
+
+
+class UnicornCallout:
+    """Reference model of the native call-out used by RefVM `call_import`."""
+
+    def __init__(self, image, stack_base, data_regions, xmm, expected_returns):
+        self.image = image
+        self.stack_base = stack_base
+        self.data_regions = data_regions          # [(base, size)]
+        self.xmm = list(xmm)
+        self.expected_returns = frozenset(expected_returns)
+        self.calls = []
+
+    def __call__(self, vm, target, return_va, window_qwords):
+        if return_va not in self.expected_returns:
+            raise AssertionError(
+                f"call_import published return VA 0x{return_va:X}, which is not "
+                "the next instruction of a native CALL in the original code"
+            )
+        regs = [int.from_bytes(vm.locals[i * 8:i * 8 + 8], "little")
+                for i in range(16)]
+        guest_rsp = regs[4]
+        flags = {name: int.from_bytes(vm.locals[off:off + 8], "little") & 1
+                 for name, off in _FLAG_LOCAL.items()}
+        window = window_qwords * 8
+        stack_off = guest_rsp - self.stack_base
+        if stack_off < 0 or stack_off + window > len(vm.mem):
+            raise AssertionError("call_import window leaves the modeled guest stack")
+        snapshot = bytes(vm.mem[stack_off:stack_off + window])
+
+        mu = Uc(UC_ARCH_X86, UC_MODE_64)
+        mapped = set()
+        self.image.install(mu, mapped)
+        _map_span(mu, self.stack_base, self.stack_base + len(vm.mem), mapped)
+        mu.mem_write(self.stack_base, bytes(vm.mem))
+        for (base, blob) in vm.regions:
+            _map_span(mu, base, base + len(blob), mapped)
+            mu.mem_write(base, bytes(blob))
+        _map_span(mu, CALLOUT_STACK_BASE,
+                  CALLOUT_STACK_BASE + CALLOUT_STACK_SIZE, mapped)
+        _map_span(mu, CALLOUT_SENTINEL, CALLOUT_SENTINEL + 1, mapped)
+        area = (CALLOUT_STACK_BASE + CALLOUT_STACK_SIZE - window - 0x40) & ~0xF
+        callee_rsp = area - 8
+        mu.mem_write(area, snapshot)
+        mu.mem_write(callee_rsp, struct.pack("<Q", CALLOUT_SENTINEL))
+        for index, reg in enumerate(_UC_REGS):
+            mu.reg_write(reg, callee_rsp if index == 4 else regs[index])
+        eflags = 0x2
+        for name, bit in FLAG_BIT.items():
+            eflags |= flags[name] << bit
+        mu.reg_write(UC_X86_REG_EFLAGS, eflags)
+        for reg, value in zip(_xmm_regs(), self.xmm):
+            mu.reg_write(reg, value)
+        mu.emu_start(target, CALLOUT_SENTINEL)
+        if mu.reg_read(UC_X86_REG_RSP) != callee_rsp + 8:
+            raise AssertionError("native callee returned with an unbalanced stack")
+        for index, reg in enumerate(_UC_REGS):
+            if index != 4:
+                vm.locals[index * 8:index * 8 + 8] = (
+                    mu.reg_read(reg) & MASK64).to_bytes(8, "little")
+        ef = mu.reg_read(UC_X86_REG_EFLAGS)
+        for name, bit in FLAG_BIT.items():
+            off = _FLAG_LOCAL[name]
+            vm.locals[off:off + 8] = ((ef >> bit) & 1).to_bytes(8, "little")
+        self.xmm = [mu.reg_read(reg) for reg in _xmm_regs()]
+        # Pointer writes land directly in guest memory ...
+        vm.mem[:] = bytes(mu.mem_read(self.stack_base, len(vm.mem)))
+        for index, (base, blob) in enumerate(vm.regions):
+            vm.regions[index] = (base, bytearray(mu.mem_read(base, len(blob))))
+        # ... and argument-area bytes the callee changed are written back.
+        after = bytes(mu.mem_read(area, window))
+        for index in range(window):
+            if after[index] != snapshot[index]:
+                vm.mem[stack_off + index] = after[index]
+        self.calls.append((target, return_va, window_qwords))
+
+
+def check_native_calls(code: bytes, init=None,
+                       flags=("CF", "PF", "ZF", "SF", "OF"), *,
+                       callees, slots=(), data=None, xmm=None,
+                       code_rva=BASE, runtime_image_base=0x140000000,
+                       strict_frame=True):
+    """Differential-check a complete function whose CALLs leave the extent.
+
+    `callees` maps image RVAs to native callee code, `slots` maps pointer-slot
+    RVAs to target RVAs (an IAT-like table read by `call [rip+disp]`), `data`
+    seeds a writable heap region at MEM_BASE, and `xmm` seeds XMM0-XMM5 (the
+    lifted body never touches them; callees may). Unicorn runs everything
+    natively; the VM runs the lifted bytecode with `UnicornCallout`. GPRs, the
+    requested flags, XMM0-XMM5, the heap, the pointer slots and the guest stack
+    must match, except guest-stack bytes below a call-time RSP that a native
+    callee (or the CALL's return-address push) wrote last.
+    """
+    from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
+    from unicorn.x86_const import UC_X86_REG_RIP
+
+    init = list(init) if init is not None else _default_init()
+    slots = dict(slots)
+    callees = dict(callees)
+    xmm = list(xmm) if xmm is not None else [0] * 6
+    entry_rsp = init[L.GPR_NAMES.index("rsp")] & MASK64
+    stack_base = STACK - 0x1000
+    stack = bytearray(0x2000)
+    if not stack_base + 0x100 <= entry_rsp <= stack_base + len(stack) - 0x100:
+        raise ValueError("native-call oracle requires RSP inside its mapped stack")
+    code_va = runtime_image_base + code_rva
+    struct.pack_into("<Q", stack, entry_rsp - stack_base, code_va + len(code))
+    image = _NativeImage(runtime_image_base, code_rva, code, callees, slots)
+
+    analysis = L._analyze_internal_calls(
+        L._decode_exact(code, code_rva), code_rva, code_rva + len(code),
+        strict_frame=strict_frame,
+    )
+    external = {site.rva: site for site in analysis.external_calls}
+    if not external:
+        raise ValueError("check_native_calls needs at least one native call")
+    expected_returns = {runtime_image_base + site.return_rva for site in external.values()}
+
+    # ---- ground truth: everything native on one stack ----------------------
+    mu = Uc(UC_ARCH_X86, UC_MODE_64)
+    mapped = set()
+    image.install(mu, mapped)
+    _map_span(mu, stack_base, stack_base + len(stack), mapped)
+    mu.mem_write(stack_base, bytes(stack))
+    if data is not None:
+        _map_span(mu, MEM_BASE, MEM_BASE + len(data), mapped)
+        mu.mem_write(MEM_BASE, bytes(data))
+    mu.reg_write(UC_X86_REG_EFLAGS, 0x2)
+    for reg, value in zip(_UC_REGS, init):
+        mu.reg_write(reg, value & MASK64)
+    for reg, value in zip(_xmm_regs(), xmm):
+        mu.reg_write(reg, value)
+    floor = [None]
+    last_writer = {}
+
+    def on_code(uc, address, size, _user):
+        site = external.get(address - runtime_image_base)
+        if site is not None:
+            floor[0] = uc.reg_read(UC_X86_REG_RSP)
+
+    def on_write(uc, _access, address, size, _value, _user):
+        if not stack_base <= address < stack_base + len(stack):
+            return
+        rip = uc.reg_read(UC_X86_REG_RIP)
+        in_caller = code_va <= rip < code_va + len(code)
+        is_call = in_caller and (rip - runtime_image_base) in external
+        dead = (not in_caller or is_call) and floor[0] is not None and address < floor[0]
+        for byte in range(address, address + size):
+            last_writer[byte] = "dead" if dead else "live"
+
+    mu.hook_add(UC_HOOK_CODE, on_code, begin=code_va, end=code_va + len(code) - 1)
+    mu.hook_add(UC_HOOK_MEM_WRITE, on_write)
+    mu.emu_start(code_va, code_va + len(code))
+    native_regs = [mu.reg_read(reg) & MASK64 for reg in _UC_REGS]
+    if native_regs[4] != entry_rsp + 8:
+        raise AssertionError("x64 function did not return with one balanced outer RET")
+    native_regs[4] = entry_rsp
+    ef = mu.reg_read(UC_X86_REG_EFLAGS)
+    native_flags = {name: (ef >> bit) & 1 for name, bit in FLAG_BIT.items()}
+    native_xmm = [mu.reg_read(reg) for reg in _xmm_regs()]
+    native_stack = bytearray(mu.mem_read(stack_base, len(stack)))
+    native_data = bytes(mu.mem_read(MEM_BASE, len(data))) if data is not None else None
+    native_slots = {rva: bytes(mu.mem_read(runtime_image_base + rva, 8)) for rva in slots}
+
+    # ---- candidate: lifted bytecode + call-out model -----------------------
+    blob = daedalus_asm.assemble(L.lift_function(
+        code, base=code_rva, strict_frame=strict_frame))
+    ds = struct.unpack_from("<H", blob, 0)[0]
+    regions = [(runtime_image_base + rva, struct.pack(
+        "<Q", (runtime_image_base + target) & MASK64)) for rva, target in slots.items()]
+    if data is not None:
+        regions.append((MEM_BASE, bytes(data)))
+    callout = UnicornCallout(
+        image, stack_base, [], xmm, expected_returns
+    )
+    vm = RefVM(blob[2 + ds:], blob[2:2 + ds], args=[], mem=bytes(stack),
+               mem_base=stack_base, callout=callout, regions=regions)
+    for i in range(16):
+        vm.locals[i * 8:i * 8 + 8] = (init[i] & MASK64).to_bytes(8, "little")
+    vm.locals[L.IMAGE_BASE:L.IMAGE_BASE + 8] = (
+        runtime_image_base & MASK64).to_bytes(8, "little")
+    halt = vm.run()
+    if halt != 0:
+        raise AssertionError(f"lifted function HALTed with {halt}")
+    vm_regs = [int.from_bytes(vm.locals[i * 8:i * 8 + 8], "little") for i in range(16)]
+    vm_flags = {name: int.from_bytes(vm.locals[off:off + 8], "little")
+                for name, off in _FLAG_LOCAL.items()}
+
+    for i in range(16):
+        assert native_regs[i] == vm_regs[i], (
+            f"reg {L.GPR_NAMES[i]} mismatch: unicorn=0x{native_regs[i]:016X} "
+            f"daedalus=0x{vm_regs[i]:016X}")
+    for name in flags:
+        assert native_flags[name] == vm_flags[name], (
+            f"flag {name} mismatch: unicorn={native_flags[name]} daedalus={vm_flags[name]}")
+    for index in range(6):
+        assert native_xmm[index] == callout.xmm[index], (
+            f"xmm{index} mismatch: unicorn=0x{native_xmm[index]:032X} "
+            f"daedalus=0x{callout.xmm[index]:032X}")
+    vm_stack = bytearray(vm.mem)
+    for byte, writer in last_writer.items():
+        if writer == "dead":
+            native_stack[byte - stack_base] = 0
+            vm_stack[byte - stack_base] = 0
+    assert native_stack == vm_stack, (
+        "stack mismatch:\n  unicorn ="
+        f"{native_stack.hex()}\n  daedalus={vm_stack.hex()}")
+    vm_regions = {base: bytes(blob) for base, blob in vm.regions}
+    for rva, value in native_slots.items():
+        assert vm_regions[runtime_image_base + rva] == value, f"slot 0x{rva:X} mismatch"
+    if data is not None:
+        assert vm_regions[MEM_BASE] == native_data, "heap data mismatch"
+    return {
+        "calls": list(callout.calls),
+        "analysis": analysis,
+        "native_regs": native_regs,
+    }
+
+
 def run_daedalus_capture(code: bytes, init, mem=None, mem_base=MEM_BASE,
                          lift_base=BASE, image_base=0):
     """Like run_daedalus but returns (halt_value, regs). Used to assert the fault

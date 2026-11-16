@@ -13,7 +13,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from iced_x86 import Decoder, FlowControl, Mnemonic, OpKind
+from iced_x86 import (
+    Decoder, FlowControl, InstructionInfoFactory, MemorySizeExt, Mnemonic,
+    OpAccess, OpKind, Register, RegisterExt,
+)
 
 
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
@@ -368,12 +371,309 @@ def _read_executable(
     return result
 
 
+_TABLE_LIMIT = 4096
+_INFO_FACTORY = InstructionInfoFactory()
+_WRITE_ACCESS = frozenset({
+    OpAccess.WRITE, OpAccess.COND_WRITE, OpAccess.READ_WRITE,
+    OpAccess.READ_COND_WRITE,
+})
+_BOUND_IMMEDIATES = frozenset({
+    OpKind.IMMEDIATE8, OpKind.IMMEDIATE8TO32, OpKind.IMMEDIATE8TO64,
+    OpKind.IMMEDIATE32, OpKind.IMMEDIATE32TO64,
+})
+
+
+def _writes_full_register(instruction: Any, register: Any) -> bool:
+    info = _INFO_FACTORY.info(instruction)
+    return any(
+        used.access in _WRITE_ACCESS
+        and RegisterExt.full_register(used.register) == register
+        for used in info.used_registers()
+    )
+
+
+def _recognize_jump_table(run: Sequence[Any], code: bytes, begin: int, end: int):
+    """Match an MSVC x64 dense switch dispatch ending at ``run[-1]``:
+
+        cmp   idx, N                    ; ja/jae default (proves the bound)
+        [movsxd idx', idx32 | mov idx'32, idx32]
+        lea   base, [rip+...]           ; resolves to __ImageBase (RVA 0)
+        [movzx idx'', byte [base + idx' + BYTES]]   ; optional index table
+        mov   r32, [base + idx*4 + TABLE]
+        add   r64, base
+        jmp   r64
+
+    Returns (targets, data_regions) or None. Every register in the chain must
+    stay unwritten between its definition and its use, the guard must bound the
+    exact register feeding the table index, and every table must lie inside the
+    runtime function. A byte index table bounds the dword table by its largest
+    entry.
+    """
+    jump = run[-1]
+    dispatch = RegisterExt.full_register(jump.op_register(0))
+    position = len(run) - 2
+    add_base = None
+    while position >= 0:
+        item = run[position]
+        if (item.mnemonic == Mnemonic.ADD and item.op_count == 2
+                and item.op_kind(0) == OpKind.REGISTER
+                and item.op_kind(1) == OpKind.REGISTER
+                and RegisterExt.full_register(item.op_register(0)) == dispatch):
+            add_base = RegisterExt.full_register(item.op_register(1))
+            break
+        if _writes_full_register(item, dispatch):
+            return None
+        position -= 1
+    if add_base is None:
+        return None
+    position -= 1
+    load_position = None
+    while position >= 0:
+        item = run[position]
+        if _writes_full_register(item, dispatch):
+            if (item.mnemonic == Mnemonic.MOV and item.op_count == 2
+                    and item.op_kind(1) == OpKind.MEMORY
+                    and int(MemorySizeExt.size(item.memory_size)) == 4
+                    and RegisterExt.full_register(item.memory_base) == add_base
+                    and item.memory_index != Register.NONE
+                    and item.memory_index_scale == 4
+                    and item.segment_prefix == Register.NONE
+                    and begin <= item.memory_displacement < end):
+                load_position = position
+            break
+        if _writes_full_register(item, add_base):
+            return None
+        position -= 1
+    if load_position is None:
+        return None
+    load = run[load_position]
+    index = RegisterExt.full_register(load.memory_index)
+    table = load.memory_displacement
+    byte_table = None
+    base_set = False
+    bound = None
+    position = load_position - 1
+    while position >= 0:
+        item = run[position]
+        if item.mnemonic in (Mnemonic.JA, Mnemonic.JAE) and position > 0:
+            compare = run[position - 1]
+            if (compare.mnemonic != Mnemonic.CMP or compare.op_count != 2
+                    or compare.op_kind(0) != OpKind.REGISTER
+                    or RegisterExt.full_register(compare.op_register(0)) != index
+                    or compare.op_kind(1) not in _BOUND_IMMEDIATES):
+                return None
+            limit = compare.immediate(1) & 0xFFFFFFFF
+            bound = limit + 1 if item.mnemonic == Mnemonic.JA else limit
+            break
+        if _writes_full_register(item, add_base):
+            if (base_set or item.mnemonic != Mnemonic.LEA
+                    or item.memory_base != Register.RIP
+                    or item.memory_index != Register.NONE
+                    or item.memory_displacement != 0):
+                return None
+            base_set = True
+        if _writes_full_register(item, index):
+            source = None
+            if (item.mnemonic in (Mnemonic.MOVSXD, Mnemonic.MOV)
+                    and item.op_count == 2 and item.op_kind(1) == OpKind.REGISTER
+                    and RegisterExt.size(item.op_register(1)) == 4):
+                source = item.op_register(1)    # zero/sign extension of a 32-bit index
+            elif (byte_table is None and item.mnemonic == Mnemonic.MOVZX
+                    and item.op_count == 2 and item.op_kind(1) == OpKind.MEMORY
+                    and int(MemorySizeExt.size(item.memory_size)) == 1
+                    and RegisterExt.full_register(item.memory_base) == add_base
+                    and item.memory_index != Register.NONE
+                    and item.memory_index_scale == 1
+                    and item.segment_prefix == Register.NONE
+                    and begin <= item.memory_displacement < end):
+                if base_set:
+                    # Walking backward, the base `lea` must come later: it has
+                    # to precede this byte-table read in program order.
+                    return None
+                byte_table = item.memory_displacement
+                source = item.memory_index
+            if source is None:
+                return None
+            index = RegisterExt.full_register(source)
+        position -= 1
+    if not base_set or bound is None or not 0 < bound <= _TABLE_LIMIT:
+        return None
+    regions = []
+    if byte_table is not None:
+        if byte_table + bound > end:
+            return None
+        entries = code[byte_table - begin:byte_table - begin + bound]
+        regions.append((byte_table, bound))
+        dword_count = max(entries) + 1
+    else:
+        dword_count = bound
+    if table + 4 * dword_count > end:
+        return None
+    regions.append((table, 4 * dword_count))
+    targets = [
+        int.from_bytes(code[table - begin + 4 * slot:table - begin + 4 * slot + 4], "little")
+        for slot in range(dword_count)
+    ]
+    return targets, regions
+
+
+def decode_with_embedded_jump_tables(
+    code: bytes, begin: int
+) -> tuple[tuple[Any, ...], tuple[tuple[int, int], ...]]:
+    """Recursive-descent decode of one runtime function whose range embeds
+    MSVC x64 dense switch tables (see `_recognize_jump_table`).
+
+    Every byte of the range must be explained: code reachable from the entry
+    (following fall-through, in-range direct branches and recognized jump-table
+    entries), a jump table whose entry count is proven by its bounds check, or
+    INT3/NOP padding. Anything else -- an unrecognized indirect jump, a table or
+    target leaving the function, overlapping instructions, code overlapping a
+    table, an unexplained byte -- raises DirectControlFlowError, like the strict
+    linear decoder. Returns (instructions sorted by address,
+    ((table_rva, table_bytes), ...)) for every dword or byte-index table.
+    """
+    end = begin + len(code)
+    decoded: dict[int, Any] = {}
+    covered = bytearray(len(code))           # 1 = code, 2 = table data
+    tables: dict[int, int] = {}
+    pending = [begin]
+
+    while pending:
+        ip = pending.pop()
+        run: list[Any] = []
+        while ip not in decoded:
+            if not begin <= ip < end:
+                raise DirectControlFlowError(
+                    f"runtime function 0x{begin:X} flows outside its range"
+                )
+            instruction = next(iter(Decoder(64, code[ip - begin:], ip=ip)))
+            if instruction.code == 0 or instruction.len <= 0 or ip + instruction.len > end:
+                raise DirectControlFlowError(
+                    f"undecodable runtime function at RVA 0x{ip:X}"
+                )
+            span = range(ip - begin, ip - begin + instruction.len)
+            if any(covered[offset] for offset in span):
+                raise DirectControlFlowError(
+                    f"runtime function 0x{begin:X} has overlapping code or "
+                    f"table bytes at RVA 0x{ip:X}"
+                )
+            for offset in span:
+                covered[offset] = 1
+            decoded[ip] = instruction
+            run.append(instruction)
+            flow = instruction.flow_control
+            if flow in (FlowControl.RETURN, FlowControl.INTERRUPT,
+                        FlowControl.EXCEPTION):
+                break
+            if flow in (FlowControl.UNCONDITIONAL_BRANCH,
+                        FlowControl.CONDITIONAL_BRANCH):
+                if instruction.op_kind(0) in _NEAR_BRANCH_KINDS:
+                    target = instruction.near_branch_target
+                    if begin <= target < end:
+                        pending.append(target)
+                if flow == FlowControl.UNCONDITIONAL_BRANCH:
+                    break
+            elif flow == FlowControl.INDIRECT_BRANCH:
+                if instruction.op_kind(0) != OpKind.REGISTER:
+                    break                      # jmp [mem]: leaves the function
+                recognized = _recognize_jump_table(run, code, begin, end)
+                if recognized is None:
+                    raise DirectControlFlowError(
+                        f"runtime function 0x{begin:X} has an unrecognized "
+                        f"indirect jump at RVA 0x{ip:X}"
+                    )
+                targets, regions = recognized
+                for table, size in regions:
+                    for offset in range(table - begin, table - begin + size):
+                        if covered[offset] == 1:
+                            raise DirectControlFlowError(
+                                f"runtime function 0x{begin:X} has code overlapping "
+                                f"the jump table at RVA 0x{table:X}"
+                            )
+                        covered[offset] = 2
+                    tables[table] = max(tables.get(table, 0), size)
+                for target in targets:
+                    if not begin <= target < end:
+                        raise DirectControlFlowError(
+                            f"runtime function 0x{begin:X} jump-table entry "
+                            f"0x{target:X} leaves its range"
+                        )
+                    pending.append(target)
+                break
+            ip = ip + instruction.len
+
+    # Bytes outside reachable code and tables must be alignment padding: the
+    # whole uncovered run must decode exactly as NOP (any length) / INT3.
+    offset = 0
+    while offset < len(code):
+        if covered[offset]:
+            offset += 1
+            continue
+        stop = offset
+        while stop < len(code) and not covered[stop]:
+            stop += 1
+        cursor = begin + offset
+        for filler in Decoder(64, code[offset:stop], ip=cursor):
+            if (filler.ip != cursor or filler.code == 0 or filler.len <= 0
+                    or filler.mnemonic not in (Mnemonic.NOP, Mnemonic.INT3)):
+                raise DirectControlFlowError(
+                    f"runtime function 0x{begin:X} has unexplained bytes at RVA "
+                    f"0x{cursor:X}"
+                )
+            cursor += filler.len
+        if cursor != begin + stop:
+            raise DirectControlFlowError(
+                f"runtime function 0x{begin:X} has unexplained bytes at RVA "
+                f"0x{cursor:X}"
+            )
+        offset = stop
+    return (
+        tuple(decoded[ip] for ip in sorted(decoded)),
+        tuple(sorted(tables.items())),
+    )
+
+
 def _decode_runtime(
     sections: Sequence[_Section], begin: int, end: int
 ) -> _RuntimeDecode:
     code = _read_executable(
         sections, begin, end - begin, f"runtime function 0x{begin:X}"
     )
+    instructions = decode_runtime_instructions(code, begin)
+    return _RuntimeDecode(
+        begin, end, instructions,
+        frozenset(instruction.ip for instruction in instructions),
+    )
+
+
+def decode_runtime_instructions(code: bytes, begin: int) -> tuple[Any, ...]:
+    """Decode one runtime function for direct-edge analysis.
+
+    A clean linear decode is used unless the function dispatches through a
+    register JMP: then table bytes may have decoded as bogus instructions, so
+    the proven recursive-descent decode (every byte explained) is preferred
+    when it succeeds. If the linear decode fails, the descent must succeed.
+    """
+    end = begin + len(code)
+    try:
+        linear = _decode_runtime_linear(code, begin, end).instructions
+    except DirectControlFlowError:
+        instructions, _tables = decode_with_embedded_jump_tables(code, begin)
+        return instructions
+    if any(
+        instruction.flow_control == FlowControl.INDIRECT_BRANCH
+        and instruction.op_kind(0) == OpKind.REGISTER
+        for instruction in linear
+    ):
+        try:
+            instructions, _tables = decode_with_embedded_jump_tables(code, begin)
+            return instructions
+        except DirectControlFlowError:
+            pass
+    return linear
+
+
+def _decode_runtime_linear(code: bytes, begin: int, end: int) -> _RuntimeDecode:
     instructions = tuple(Decoder(64, code, ip=begin))
     if not instructions:
         raise DirectControlFlowError(
