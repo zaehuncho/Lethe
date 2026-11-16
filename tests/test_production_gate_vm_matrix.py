@@ -24,6 +24,8 @@ CLEAN_VM_FEATURE_ID = production_gate.CLEAN_VM_FEATURE_ID
 
 
 SAMPLE_HASH = "a" * 64
+STUB_HASH = "b" * 64
+SOURCE_COMMIT = "c" * 40
 REQUIRED_NAMES = ("W10-22H2", "W11-23H2", "W11-24H2")
 WINDOWS_BUILDS = {
     "W10-22H2": "10.0.19045",
@@ -43,6 +45,8 @@ def _clean_entry(name: str) -> dict:
         "vm_name": name,
         "vm_snapshot": "baseline-2026-11-03",
         "artifact_sha256": SAMPLE_HASH,
+        "stub_sha256": STUB_HASH,
+        "source_commit": SOURCE_COMMIT,
         "windows_version": WINDOWS_BUILDS[name],
         "defender_signature_date": _iso(now - timedelta(hours=4)),
         "defender_signature_age_hours": 4,
@@ -63,6 +67,8 @@ def _clean_matrix() -> dict:
     return {
         "schema": 1,
         "artifact_sha256": SAMPLE_HASH,
+        "stub_sha256": STUB_HASH,
+        "source_commit": SOURCE_COMMIT,
         "aggregated_at": _iso(datetime.now(timezone.utc).replace(microsecond=0)),
         "vms": entries,
         "pass_count": 3,
@@ -213,3 +219,66 @@ class TestCustomRequiredList:
         feature = _feature(snapshot, CLEAN_VM_FEATURE_ID)
         assert feature["status"] == "partial"
         assert "w11-24h2" in feature["blocker"].lower()
+
+
+class TestVmMatrixBinding:
+    """Round 2: the gate rejects a matrix captured for another stub, another
+    artifact, or a source tree that has since changed."""
+
+    def _write(self, tmp_path) -> Path:
+        path = tmp_path / "vm_matrix.json"
+        path.write_text(json.dumps(_clean_matrix()), encoding="utf-8")
+        return path
+
+    def test_matching_bindings_promote(self, tmp_path, declared_matrix):
+        snapshot = copy.deepcopy(declared_matrix)
+        production_gate.apply_vm_matrix_promotion(
+            snapshot, self._write(tmp_path), expected_stub_sha256=STUB_HASH,
+            expected_artifact_sha256=SAMPLE_HASH, source_commit_check=lambda c: "")
+        assert _feature(snapshot, CLEAN_VM_FEATURE_ID)["status"] == "proven"
+
+    def test_other_stub_demotes_to_partial(self, tmp_path, declared_matrix):
+        snapshot = copy.deepcopy(declared_matrix)
+        production_gate.apply_vm_matrix_promotion(
+            snapshot, self._write(tmp_path), expected_stub_sha256="f" * 64)
+        feature = _feature(snapshot, CLEAN_VM_FEATURE_ID)
+        assert feature["status"] == "partial"
+        assert "stub being judged" in feature["blocker"]
+
+    def test_other_artifact_demotes_to_partial(self, tmp_path, declared_matrix):
+        snapshot = copy.deepcopy(declared_matrix)
+        production_gate.apply_vm_matrix_promotion(
+            snapshot, self._write(tmp_path), expected_artifact_sha256="f" * 64)
+        assert "release artifact" in _feature(snapshot, CLEAN_VM_FEATURE_ID)["blocker"]
+
+    def test_changed_source_demotes_to_partial(self, tmp_path, declared_matrix):
+        snapshot = copy.deepcopy(declared_matrix)
+        production_gate.apply_vm_matrix_promotion(
+            snapshot, self._write(tmp_path),
+            source_commit_check=lambda commit: f"source tree changed since {commit[:12]}")
+        feature = _feature(snapshot, CLEAN_VM_FEATURE_ID)
+        assert feature["status"] == "partial"
+        assert "source tree changed" in feature["blocker"]
+
+    def test_commit_check_against_this_repository(self):
+        import subprocess
+        head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        root_commit = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-list", "--max-parents=0", "HEAD"],
+            capture_output=True, text=True, check=True).stdout.split()[0]
+        # Commits are compared, not the working tree (promotion separately
+        # requires a clean tree and the corpus evidence records dirtiness).
+        assert production_gate.vm_matrix_commit_problem(head) == ""
+        assert "source tree changed" in production_gate.vm_matrix_commit_problem(root_commit)
+        assert "not an ancestor" in production_gate.vm_matrix_commit_problem("0" * 40)
+
+    def test_cli_binds_to_the_tracked_prebuilt(self, tmp_path, capsys):
+        path = self._write(tmp_path)
+        code = production_gate.main(["--scope", "all", "--format", "json",
+                                     "--vm-matrix", str(path)])
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 1
+        row = [b for b in payload["blockers"] if b["id"] == CLEAN_VM_FEATURE_ID][0]
+        assert row["status"] == "partial"
+        assert "stub being judged" in row["blocker"]

@@ -5,7 +5,7 @@ A small MSVC fixture (C entry + MASM routines with exact .pdata extents, no CRT)
 times direct calls to each routine with QueryPerformanceCounter and prints
 ns/call.  The original runs natively; each ``--stub`` packs a copy with the
 routines virtualized through the production path (lifter -> shuffled bytecode
--> authenticated 256-byte pages -> generated Win64 thunk -> stub VM), exactly
+-> authenticated bytecode pages -> generated Win64 thunk -> stub VM), exactly
 like tests/test_native_virtualization_corpus.py.  A fixed correctness probe
 (all routines on fixed inputs) must match the native result bit-for-bit, and
 every virtualized variant must produce identical timed-loop results.
@@ -17,6 +17,11 @@ iterations so the per-iteration cost separates from call overhead),
 
     python tools/bench/bench_vm_exe.py --stub base=.test-bench/stubs/base.dll \
         --stub opt=.test-bench/stubs/opt.dll
+
+Packing goes through each tree's own lethe.py (``--tree LABEL=DIR``, default
+this repository), so a previous revision can be compared in the same session;
+``--page LABEL=N`` overrides packer/virtualize.py's bytecode page size for
+that label only, and the size actually passed to seal_program is recorded and checked.
 """
 from __future__ import annotations
 
@@ -182,9 +187,29 @@ target_link_libraries(vm_bench PRIVATE kernel32.lib)
     return exe
 
 
-def pack_virtualized(source: Path, stub: Path, target: Path) -> None:
+PACK_WRAPPER = r"""
+import os, runpy, sys
+tree, page = sys.argv[1], sys.argv[2]
+sys.argv = [os.path.join(tree, "lethe.py")] + sys.argv[3:]
+sys.path.insert(0, tree)
+from packer import bytecode_pages, virtualize   # the modules lethe.py will use
+if page != "-":
+    virtualize._PAGED_PROGRAM_SIZE = int(page)
+_seal = bytecode_pages.seal_program
+def _recording_seal(*args, **kwargs):
+    sys.stderr.write("LETHE_SEALED_PAGE %d\n" % kwargs.get("page_size", -1))
+    return _seal(*args, **kwargs)
+bytecode_pages.seal_program = _recording_seal
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+SEALED_RE = re.compile(rb"LETHE_SEALED_PAGE (-?\d+)")
+
+
+def virtualization_args(source: Path) -> list[str]:
+    """CLI arguments selecting the fixture routines (and acknowledging the
+    linker gaps between them), computed with this tree's analyzers."""
     from lifter import direct_control_flow, virtualization_plan  # noqa: PLC0415
-    from packer import assemble, orchestrator, pe_analyze  # noqa: PLC0415
+    from packer import assemble, pe_analyze  # noqa: PLC0415
 
     parsed = pe_analyze.analyze_pe(str(source))
     image = assemble._StubImage(source.read_bytes())
@@ -198,27 +223,34 @@ def pack_virtualized(source: Path, stub: Path, target: Path) -> None:
             name, records[0].begin_rva, records[0].end_rva - records[0].begin_rva))
     proof = direct_control_flow.analyze_direct_control_flow(
         parsed, tuple(specs), production=False)
-    gaps = tuple(orchestrator.VirtualizationGapAcknowledgement(
-        gap.rva, gap.size, "first-party benchmark fixture linker gap")
-        for gap in proof.coverage_gaps)
-    os.environ["LETHE_ENABLE_EXPERIMENTAL_VIRTUALIZATION"] = "1"
-    progress: list[str] = []
+    argv = ["--enable-experimental-virtualization",
+            "--acknowledge-unproven-indirect-targets"]
+    for spec in specs:
+        argv += ["--virtualize-function", f"{spec.name}:0x{spec.rva:X}:0x{spec.size:X}"]
+    for gap in proof.coverage_gaps:
+        argv += ["--virtualization-gap",
+                 f"0x{gap.rva:X}:0x{gap.size:X}:first-party benchmark fixture linker gap"]
+    return argv
+
+
+def pack_virtualized(source: Path, stub: Path, target: Path, *, tree: Path,
+                     page_size: int | None, selection: list[str]) -> int:
+    """Pack through ``tree``'s own lethe.py CLI (so another revision of the
+    packer can be compared), optionally overriding the packer's bytecode page
+    size for this run only."""
     if target.exists():
         target.unlink()
-    result = orchestrator.pack_file(
-        str(source),
-        orchestrator.PackOptions(
-            output_path=str(target), is_dll=False, stub_path=str(stub),
-            virtualization_specs=tuple(orchestrator.VirtualizationSpec(
-                spec.name, spec.rva, spec.size) for spec in specs),
-            virtualization_gap_acknowledgements=gaps,
-            acknowledge_unproven_indirect_targets=True),
-        progress.append)
-    if not result.ok:
-        raise bc.BenchError(f"virtualized pack failed with {stub.name}: {result.error}")
-    if not any(f"virtualized {len(ROUTINES)} selected function" in line
-               for line in progress):
-        raise bc.BenchError("pack did not report the expected virtualized routines")
+    result = bc.run_measured(
+        [sys.executable, "-c", PACK_WRAPPER, tree, "-" if page_size is None else str(page_size),
+         "--stub-path", stub, *selection, source, target], cwd=tree)
+    if result.exit_code != 0 or not target.is_file():
+        raise bc.BenchError(
+            f"virtualized pack failed with {stub.name} (tree {tree}, page {page_size}):\n"
+            + (result.stdout + result.stderr).decode(errors="replace")[-3000:])
+    sealed = {int(value) for value in SEALED_RE.findall(result.stderr)}
+    if len(sealed) != 1:
+        raise bc.BenchError(f"could not confirm one sealed page size: {sealed}")
+    return sealed.pop()
 
 
 def run(exe: Path) -> tuple[dict[str, list[tuple[float, str]]], str]:
@@ -239,6 +271,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stub", action="append", required=True, help="LABEL=PATH")
+    parser.add_argument("--tree", action="append", default=[],
+                        help="LABEL=DIR: pack that label with another repository tree")
+    parser.add_argument("--page", action="append", default=[],
+                        help="LABEL=N: override the packer's bytecode page size")
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--scale", type=float, default=1.0,
                         help="multiplies the per-sample call counts")
@@ -250,12 +286,24 @@ def main(argv: list[str] | None = None) -> int:
         bc.require_quiet_host(args.force)
         out = args.out.resolve()
         native = build_fixture(out, args.repeats, args.scale * 100)
+        fixture = build_fixture(out / "vm-exe-virtualized", args.repeats, args.scale)
+        selection = virtualization_args(fixture)
+        trees = dict(item.split("=", 1) for item in args.tree)
+        pages = {label: int(value) for label, value in
+                 (item.split("=", 1) for item in args.page)}
         variants = {"native": native}
+        sealed_pages = {}
         for item in args.stub:
             label, _, path = item.partition("=")
-            fixture = build_fixture(out / f"vm-exe-{label}", args.repeats, args.scale)
-            target = out / f"vm-exe-{label}" / "vm_bench.virtualized.exe"
-            pack_virtualized(fixture, Path(path).resolve(), target)
+            target = out / "vm-exe-virtualized" / f"vm_bench.{label}.exe"
+            sealed_pages[label] = pack_virtualized(
+                fixture, Path(path).resolve(), target,
+                tree=Path(trees.get(label, bc.ROOT)).resolve(),
+                page_size=pages.get(label), selection=selection)
+            if label in pages and sealed_pages[label] != pages[label]:
+                raise bc.BenchError(f"{label}: packed page size {sealed_pages[label]} "
+                                    f"!= requested {pages[label]}")
+            print(f"packed {label}: bytecode page size {sealed_pages[label]}")
             variants[label] = target
         report: dict[str, object] = {"variants": {}}
         reference: dict[str, str] = {}
@@ -295,7 +343,8 @@ def main(argv: list[str] | None = None) -> int:
                                       "ns_per_x64_instruction_in_loop": loop_iter / 5}
             print(f"  {label:<12} loop: {loop_iter:.2f} ns/iteration "
                   f"({loop_iter / 5:.2f} ns per x64 instruction)")
-        report["variants"] = {label: {"exe": str(exe), "rows": rows[label]}
+        report["variants"] = {label: {"exe": str(exe), "rows": rows[label],
+                                      "page_size": sealed_pages.get(label)}
                               for label, exe in variants.items()}
         target = args.json or (out / f"vm-exe-{time.strftime('%Y%m%d-%H%M%S')}.json")
         bc.write_json(target, report)

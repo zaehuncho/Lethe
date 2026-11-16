@@ -8,8 +8,9 @@ Writes the aggregated structure to ``--output <path>`` (default
 ``release-evidence/vm_matrix.json``) with:
 
 * ``schema`` pinned at 1
-* ``artifact_sha256`` carried from the per-VM entries (all must agree; mismatch
-  fails the aggregation rather than letting a mixed matrix ship)
+* ``artifact_sha256``, ``stub_sha256`` and ``source_commit`` carried from the
+  per-VM entries (all must agree; a mismatch fails the aggregation rather than
+  letting a mixed matrix ship)
 * ``aggregated_at`` set to the invocation's UTC timestamp
 * ``vms`` -- the per-VM entries in deterministic ``vm_name`` order
 * ``pass_count`` / ``fail_count`` -- a quick heuristic count; authoritative
@@ -34,6 +35,8 @@ PER_VM_REQUIRED_FIELDS: tuple[str, ...] = (
     "vm_name",
     "vm_snapshot",
     "artifact_sha256",
+    "stub_sha256",
+    "source_commit",
     "windows_version",
     "defender_signature_date",
     "defender_signature_age_hours",
@@ -91,12 +94,14 @@ def aggregate(
     if not entries:
         raise AggregationError("no per-VM evidence inputs supplied")
 
-    hashes = {entry["artifact_sha256"] for entry in entries}
-    if len(hashes) != 1:
-        raise AggregationError(
-            "per-VM entries disagree on artifact_sha256: " + ", ".join(sorted(hashes))
-        )
-    (artifact_hash,) = hashes
+    carried: dict[str, str] = {}
+    for field in ("artifact_sha256", "stub_sha256", "source_commit"):
+        values = {entry[field] for entry in entries}
+        if len(values) != 1:
+            raise AggregationError(
+                f"per-VM entries disagree on {field}: " + ", ".join(sorted(values))
+            )
+        (carried[field],) = values
 
     seen_vms: set[str] = set()
     for entry in entries:
@@ -112,7 +117,9 @@ def aggregate(
     aggregated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     return {
         "schema": 1,
-        "artifact_sha256": artifact_hash,
+        "artifact_sha256": carried["artifact_sha256"],
+        "stub_sha256": carried["stub_sha256"],
+        "source_commit": carried["source_commit"],
         "aggregated_at": aggregated_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "vms": entries,
         "pass_count": pass_count,

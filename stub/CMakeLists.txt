@@ -34,6 +34,13 @@ target_include_directories(lethe_stub_x64 PRIVATE src)
 target_link_libraries(lethe_stub_x64 PRIVATE kernel32 bcrypt)
 target_compile_definitions(lethe_stub_x64 PRIVATE DVM_PAGED_RUNTIME)
 
+# Vendored libdeflate decompressor sources (used by the stub below and a test).
+set(_lethe_libdeflate_sources
+    src/libdeflate/lib/deflate_decompress.c
+    src/libdeflate/lib/zlib_decompress.c
+    src/libdeflate/lib/adler32.c
+    src/libdeflate/lib/x86/cpu_features.c)
+
 if(BUILD_TESTING)
     add_executable(LetheMetadataAADTest
         tests/metadata_aad_test.c
@@ -44,6 +51,96 @@ if(BUILD_TESTING)
         target_compile_options(LetheMetadataAADTest PRIVATE /W4 /WX /O2)
     endif()
     add_test(NAME LetheMetadataAADVector COMMAND LetheMetadataAADTest)
+
+    # The other native harnesses in tests/ (also built by pytest) run under
+    # CTest too, so `ctest` -- and with it tools/promote_stub.py -- exercises
+    # them against exactly this tree's sources. Each passes only when it prints
+    # its success line. Vector-driven harnesses read inputs written by a Python
+    # setup fixture from the same generators the pytest tests use.
+    set(_lethe_test_defs WIN32_LEAN_AND_MEAN NOMINMAX)
+
+    add_executable(LetheAntidumpFaultTest tests/antidump_fault_test.c src/antidump.c)
+    target_include_directories(LetheAntidumpFaultTest PRIVATE src)
+    target_compile_definitions(LetheAntidumpFaultTest PRIVATE
+        ${_lethe_test_defs} LETHE_ANTIDUMP_TEST_HOOKS)
+    add_test(NAME LetheAntidumpFault COMMAND LetheAntidumpFaultTest)
+    set_tests_properties(LetheAntidumpFault PROPERTIES TIMEOUT 120
+        PASS_REGULAR_EXPRESSION "anti-dump fault injection: PASS")
+
+    add_executable(LetheKeyScatterStressTest
+        tests/key_scatter_stress_test.c src/key_scatter.c)
+    target_include_directories(LetheKeyScatterStressTest PRIVATE src)
+    target_compile_definitions(LetheKeyScatterStressTest PRIVATE ${_lethe_test_defs})
+    target_link_libraries(LetheKeyScatterStressTest PRIVATE bcrypt)
+    add_test(NAME LetheKeyScatterStress COMMAND LetheKeyScatterStressTest)
+    set_tests_properties(LetheKeyScatterStress PROPERTIES TIMEOUT 120
+        PASS_REGULAR_EXPRESSION "key scatter concurrency: PASS")
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        set(_lethe_vectors "${CMAKE_CURRENT_BINARY_DIR}/ctest-vectors")
+        add_test(NAME LetheNativeVectors
+            COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/gen_ctest_vectors.py"
+                    --out "${_lethe_vectors}")
+        set_tests_properties(LetheNativeVectors PROPERTIES
+            FIXTURES_SETUP LetheVectors TIMEOUT 300)
+        set(_lethe_key "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+
+        add_executable(LetheBytecodePagesTest tests/bytecode_pages_test.c
+            src/bytecode_pages.c src/crypto.c src/daedalus_vm.c)
+        target_include_directories(LetheBytecodePagesTest PRIVATE src)
+        target_compile_definitions(LetheBytecodePagesTest PRIVATE ${_lethe_test_defs})
+        target_link_libraries(LetheBytecodePagesTest PRIVATE bcrypt)
+        add_test(NAME LetheBytecodePages COMMAND LetheBytecodePagesTest
+            "${_lethe_vectors}/program.dvpg" "${_lethe_vectors}/program.bin" ${_lethe_key})
+        set_tests_properties(LetheBytecodePages PROPERTIES TIMEOUT 120
+            FIXTURES_REQUIRED LetheVectors
+            PASS_REGULAR_EXPRESSION "authenticated bytecode page vectors: PASS")
+
+        add_executable(LethePagedVmTest tests/daedalus_paged_vm_test.c
+            src/bytecode_pages.c src/crypto.c src/daedalus_vm.c src/key_scatter.c)
+        target_include_directories(LethePagedVmTest PRIVATE src)
+        target_compile_definitions(LethePagedVmTest PRIVATE
+            ${_lethe_test_defs} DVM_PAGED_RUNTIME)
+        target_link_libraries(LethePagedVmTest PRIVATE bcrypt)
+        add_test(NAME LethePagedVm COMMAND LethePagedVmTest
+            "${_lethe_vectors}/paged-vm.dvpg" ${_lethe_key}
+            fedcba98765432100123456789abcdef 8877665544332211)
+        set_tests_properties(LethePagedVm PROPERTIES TIMEOUT 120
+            FIXTURES_REQUIRED LetheVectors
+            PASS_REGULAR_EXPRESSION "paged VM cross-page execution and tamper vectors: PASS")
+
+        foreach(_engine auto portable)
+            add_executable(LetheCryptoKat_${_engine} tests/crypto_kat_test.c src/crypto.c)
+            target_include_directories(LetheCryptoKat_${_engine} PRIVATE src)
+            target_compile_definitions(LetheCryptoKat_${_engine} PRIVATE
+                ${_lethe_test_defs} LETHE_CRYPTO_TEST_HOOKS)
+            target_link_libraries(LetheCryptoKat_${_engine} PRIVATE bcrypt)
+            add_test(NAME LetheCryptoKat_${_engine} COMMAND LetheCryptoKat_${_engine}
+                "${_lethe_vectors}/crypto.kat")
+            set_tests_properties(LetheCryptoKat_${_engine} PROPERTIES TIMEOUT 300
+                FIXTURES_REQUIRED LetheVectors
+                PASS_REGULAR_EXPRESSION "crypto KAT: PASS")
+        endforeach()
+        target_compile_definitions(LetheCryptoKat_portable PRIVATE
+            LETHE_CRYPTO_FORCE_PORTABLE)
+
+        # Loader inflate (libdeflate) vs miniz, differential (tests/test_stub_inflate_native.py).
+        add_executable(LetheInflateDiffTest tests/inflate_diff_test.c src/lethe_inflate.c
+            src/miniz.c ${_lethe_libdeflate_sources})
+        target_include_directories(LetheInflateDiffTest PRIVATE src)
+        target_compile_definitions(LetheInflateDiffTest PRIVATE ${_lethe_test_defs}
+            _CRT_SECURE_NO_WARNINGS MINIZ_NO_STDIO MINIZ_NO_TIME MINIZ_NO_DEFLATE_APIS
+            MINIZ_NO_ARCHIVE_APIS MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
+        add_test(NAME LetheInflateDiff COMMAND LetheInflateDiffTest
+            "${_lethe_vectors}/inflate.vec")
+        set_tests_properties(LetheInflateDiff PROPERTIES TIMEOUT 300
+            FIXTURES_REQUIRED LetheVectors
+            PASS_REGULAR_EXPRESSION "inflate differential: PASS")
+    else()
+        message(STATUS "Python 3 not found: vector-driven native stub tests are not registered")
+    endif()
 endif()
 
 # Freestanding: no CRT, no default libs, no DLL entry point.
@@ -90,6 +187,19 @@ set_source_files_properties(src/miniz.c PROPERTIES
 if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     set_property(SOURCE src/miniz.c APPEND PROPERTY
         COMPILE_DEFINITIONS "MINIZ_USE_UNALIGNED_LOADS_AND_STORES=1")
+endif()
+
+# Vendored libdeflate, decompressor only (src/libdeflate/VENDORED.md): the
+# loader's per-section zlib inflate, ~2x miniz on real sections. Unmodified
+# upstream code: lower warning level, never /WX, no /GS (no CRT cookie).
+# miniz stays for memguard's streaming inflate and CRC-32.
+target_sources(lethe_stub_x64 PRIVATE src/lethe_inflate.c ${_lethe_libdeflate_sources})
+if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    set_source_files_properties(${_lethe_libdeflate_sources} PROPERTIES
+        COMPILE_OPTIONS "/W3;/GS-;/Oi;/O2")
+else()
+    set_source_files_properties(${_lethe_libdeflate_sources} PROPERTIES
+        COMPILE_OPTIONS "/W3;/WX-;/GS-;/Oi;/O2")
 endif()
 
 # Key-binding integrity: the builder hashes .text to derive the AES key.

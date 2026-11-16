@@ -38,7 +38,8 @@ clean, separable component.
   checks are strong regression evidence, not a formal proof or external audit.
 - **A real virtual machine + a real lifter.** Daedalus runs selected scalar x64
   bodies as VM bytecode. Production materialization replaces the complete native
-  extent with a Win64 thunk and stores bytecode in authenticated 256-byte pages;
+  extent with a Win64 thunk and stores bytecode in authenticated 1 KiB pages
+  (one decrypted page resident per running VM call);
   wrong keys, page swaps, truncation, descriptor mismatch, and modified page
   metadata fail closed. Unicorn differential tests remain the semantic oracle.
 - **Per-build variance.** Keys, optional opcode mappings, and customer-specific
@@ -149,7 +150,7 @@ after signing.
 ```
 lethe.py            CLI front-end
 packer/             the packer core (container ABI, PE analysis, payload, assemble, orchestrator)
-stub/               native no-CRT C stub (manual PE loader + crypto + anti-* + Daedalus VM)
+stub/               native no-CRT C stub (manual PE loader + crypto + inflate + anti-* + Daedalus VM)
 cipher/             Kalypso (kalypso.py/.c/.h) + the red-team crackme generators
 daedalus/           the Daedalus VM: assembler, disassembler, reference interpreter, MBA, rolling, shuffle
 lifter/             x64 -> Daedalus lifter + the Unicorn differential oracle

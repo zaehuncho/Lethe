@@ -41,6 +41,8 @@ def _iso(ts: datetime) -> str:
 
 
 SAMPLE_HASH = "a" * 64
+STUB_HASH = "b" * 64
+SOURCE_COMMIT = "c" * 40
 REQUIRED_NAMES = ("W10-22H2", "W11-23H2", "W11-24H2")
 WINDOWS_BUILDS = {
     "W10-22H2": "10.0.19045",
@@ -57,6 +59,8 @@ def _clean_entry(name: str, *, artifact_hash: str = SAMPLE_HASH, now: datetime |
         "vm_name": name,
         "vm_snapshot": "baseline-2026-11-03",
         "artifact_sha256": artifact_hash,
+        "stub_sha256": STUB_HASH,
+        "source_commit": SOURCE_COMMIT,
         "windows_version": WINDOWS_BUILDS[name],
         "defender_signature_date": _iso(sig_date),
         "defender_signature_age_hours": 6,
@@ -77,6 +81,8 @@ def _clean_matrix(artifact_hash: str = SAMPLE_HASH, now: datetime | None = None)
     return {
         "schema": 1,
         "artifact_sha256": artifact_hash,
+        "stub_sha256": STUB_HASH,
+        "source_commit": SOURCE_COMMIT,
         "aggregated_at": _iso(now or _now_utc()),
         "vms": entries,
         "pass_count": 3,
@@ -337,3 +343,63 @@ class TestCliEntryPoint:
             "--format", "json",
         ])
         assert rc == 3
+
+
+class TestBindingAndFreshness:
+    """The matrix names one stub and one source commit, is fresh, and its VM
+    names match the reported Windows family (round-2 release tooling)."""
+
+    def _validate(self, module, matrix, **kwargs):
+        module.validate(matrix, required_vms=("w10-22h2", "w11-23h2", "w11-24h2"),
+                        max_sig_age_hours=48, **kwargs)
+
+    def test_bound_matrix_passes_with_matching_expectations(self, validate_module):
+        self._validate(validate_module, _clean_matrix(),
+                       expected_stub_sha256=STUB_HASH,
+                       expected_artifact_sha256=SAMPLE_HASH)
+
+    def test_matrix_for_another_stub_is_rejected(self, validate_module):
+        with pytest.raises(validate_module.MatrixInvalid, match="not the stub being judged"):
+            self._validate(validate_module, _clean_matrix(),
+                           expected_stub_sha256="d" * 64)
+
+    def test_matrix_for_another_artifact_is_rejected(self, validate_module):
+        with pytest.raises(validate_module.MatrixInvalid, match="not the release artifact"):
+            self._validate(validate_module, _clean_matrix(),
+                           expected_artifact_sha256="e" * 64)
+
+    @pytest.mark.parametrize("field,value", [("stub_sha256", "d" * 64),
+                                             ("source_commit", "d" * 40)])
+    def test_mixed_stub_or_commit_across_vms_fails(self, validate_module, field, value):
+        matrix = _clean_matrix()
+        matrix["vms"][2][field] = value
+        with pytest.raises(validate_module.MatrixInvalid, match=f"{field} differs"):
+            self._validate(validate_module, matrix)
+
+    def test_stale_evidence_fails(self, validate_module):
+        matrix = _clean_matrix(now=_now_utc() - timedelta(days=20))
+        with pytest.raises(validate_module.MatrixInvalid, match="old"):
+            self._validate(validate_module, matrix)
+
+    def test_stale_limit_is_configurable(self, validate_module):
+        matrix = _clean_matrix(now=_now_utc() - timedelta(days=20))
+        self._validate(validate_module, matrix, max_evidence_age_hours=24 * 30)
+
+    def test_future_evidence_fails(self, validate_module):
+        matrix = _clean_matrix(now=_now_utc() + timedelta(hours=5))
+        with pytest.raises(validate_module.MatrixInvalid, match="future"):
+            self._validate(validate_module, matrix)
+
+    def test_windows_family_must_match_vm_name(self, validate_module):
+        matrix = _clean_matrix()
+        matrix["vms"][0]["windows_version"] = "10.0.26100"      # W10 VM running W11
+        with pytest.raises(validate_module.MatrixInvalid, match="not Windows 10"):
+            self._validate(validate_module, matrix)
+
+    @pytest.mark.parametrize("field,value", [("stub_sha256", "XYZ"),
+                                             ("source_commit", "abc123")])
+    def test_malformed_binding_fields(self, validate_module, field, value):
+        matrix = _clean_matrix()
+        matrix[field] = value
+        with pytest.raises(validate_module.MatrixMalformed, match=field):
+            self._validate(validate_module, matrix)

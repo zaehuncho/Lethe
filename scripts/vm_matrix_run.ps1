@@ -16,7 +16,26 @@ scripts/vm_matrix_aggregate.py, then validate with
 scripts/vm_matrix_validate.py.
 
 .PARAMETER TargetVm
-Logical VM identifier, e.g. W10-22H2, W11-23H2, W11-24H2.
+Hyper-V VM name, or VMware VM: a bare name looked up as <name>.vmx under the
+usual inventory folders, or the full path to the .vmx file.
+
+.PARAMETER VmName
+Name recorded as vm_name in the evidence (the validator requires the release
+names W10-22H2, W11-23H2, W11-24H2). Default: -TargetVm, or the .vmx file's
+base name when -TargetVm is a .vmx path.
+
+.PARAMETER StubPath
+The exact native stub DLL the artifact was packed with. Its SHA-256 is
+recorded as stub_sha256 so the gate can bind the matrix to the stub being
+promoted.
+
+.PARAMETER SourceCommit
+Full 40-hex git commit the stub and artifact were built from
+(git rev-parse HEAD). Recorded as source_commit.
+
+.PARAMETER Credential
+Hyper-V only: guest credential for PowerShell Direct (Invoke-Command -VMName).
+Without it PowerShell prompts once per call.
 
 .PARAMETER VmSnapshot
 Snapshot name to roll back to before running the artifact.
@@ -36,7 +55,8 @@ Path inside the guest where the artifact will be copied.
 Default: C:\scan-staging
 
 .PARAMETER LaunchTimeoutSec
-Wall-clock budget for running the artifact in the guest. Default 300.
+Wall-clock budget for running the artifact in the guest. Default 300. On
+timeout the process is killed and launch_exit_code is -2 (both hypervisors).
 
 .EXAMPLE
 # Hyper-V
@@ -44,7 +64,10 @@ pwsh scripts/vm_matrix_run.ps1 `
     -TargetVm W11-24H2 `
     -VmSnapshot clean-2026-11-03 `
     -Artifact "C:\src\Lethe\release\MyApp.packed.exe" `
-    -EvidenceOut "C:\src\Lethe\release-evidence\per-vm"
+    -StubPath "C:\src\Lethe\stub\build\Release\lethe_stub_x64.dll" `
+    -SourceCommit (git rev-parse HEAD) `
+    -EvidenceOut "C:\src\Lethe\release-evidence\per-vm" `
+    -Credential (Get-Credential)
 
 .EXAMPLE
 # VMware Workstation (explicit)
@@ -52,6 +75,8 @@ pwsh scripts/vm_matrix_run.ps1 `
     -TargetVm W10-22H2 `
     -VmSnapshot clean-2026-11-03 `
     -Artifact "C:\src\Lethe\release\MyApp.packed.exe" `
+    -StubPath "C:\src\Lethe\stub\build\Release\lethe_stub_x64.dll" `
+    -SourceCommit (git rev-parse HEAD) `
     -EvidenceOut "C:\src\Lethe\release-evidence\per-vm" `
     -Hypervisor vmware
 #>
@@ -61,6 +86,10 @@ param(
     [Parameter(Mandatory = $true)][string]$VmSnapshot,
     [Parameter(Mandatory = $true)][string]$Artifact,
     [Parameter(Mandatory = $true)][string]$EvidenceOut,
+    [Parameter(Mandatory = $true)][string]$StubPath,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{40}$')][string]$SourceCommit,
+    [string]$VmName = '',
+    [System.Management.Automation.PSCredential]$Credential,
     [ValidateSet('hyperv', 'vmware', 'auto')][string]$Hypervisor = 'auto',
     [string]$GuestStagingDir = 'C:\scan-staging',
     [int]$LaunchTimeoutSec = 300,
@@ -97,8 +126,11 @@ function Capture-ViaHyperV {
         [string]$Snapshot,
         [string]$HostArtifact,
         [string]$GuestStaging,
-        [int]$TimeoutSec
+        [int]$TimeoutSec,
+        [System.Management.Automation.PSCredential]$Cred
     )
+    $direct = @{}
+    if ($Cred) { $direct['Credential'] = $Cred }
     Write-Verbose "[hyperv] restoring $Vm to snapshot $Snapshot"
     Restore-VMSnapshot -VMName $Vm -Name $Snapshot -Confirm:$false
     Start-VM -Name $Vm -ErrorAction SilentlyContinue | Out-Null
@@ -106,7 +138,7 @@ function Capture-ViaHyperV {
     # Give the integration services time to come up; probe Invoke-Command.
     $deadline = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $deadline) {
-        try { Invoke-Command -VMName $Vm -ScriptBlock { 1 } -ErrorAction Stop | Out-Null; break }
+        try { Invoke-Command -VMName $Vm @direct -ScriptBlock { 1 } -ErrorAction Stop | Out-Null; break }
         catch { Start-Sleep -Seconds 2 }
     }
 
@@ -114,7 +146,7 @@ function Capture-ViaHyperV {
     $guestArtifact = Join-Path $GuestStaging $artifactName
 
     # Prepare guest staging directory.
-    Invoke-Command -VMName $Vm -ScriptBlock {
+    Invoke-Command -VMName $Vm @direct -ScriptBlock {
         param($Dir)
         if (-not (Test-Path $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
     } -ArgumentList $GuestStaging
@@ -122,7 +154,7 @@ function Capture-ViaHyperV {
     Copy-VMFile -Name $Vm -SourcePath $HostArtifact -DestinationPath $guestArtifact -CreateFullPath -FileSource Host -Force
 
     $launchStart = Get-Date
-    $capture = Invoke-Command -VMName $Vm -ScriptBlock {
+    $capture = Invoke-Command -VMName $Vm @direct -ScriptBlock {
         param($GuestArtifact, $TimeoutSec)
 
         $launchStartUtc = (Get-Date).ToUniversalTime()
@@ -298,19 +330,24 @@ function Capture-ViaVmware {
     Invoke-Vmrun ($guest + @('createDirectoryInGuest', $vmxPath, $GuestStaging)) -AllowFailure | Out-Null
     Invoke-Vmrun ($guest + @('copyFileFromHostToGuest', $vmxPath, $HostArtifact, $guestArtifact)) | Out-Null
 
-    $launchSw = [System.Diagnostics.Stopwatch]::StartNew()
-    # runProgramInGuest -activeWindow -interactive is the closest to a normal launch.
-    # vmrun reports the guest program's own exit status, so a nonzero value is
-    # evidence, not a harness failure.
-    $run = Invoke-Vmrun ($guest + @('runProgramInGuest', $vmxPath, '-activeWindow', '-interactive', $guestArtifact)) -AllowFailure
-    $launchSw.Stop()
-    $launchExitCode = $run.ExitCode
-
-    # Pull a minimal evidence bundle back via a guest-side harness script written
-    # inline. This mirrors the Hyper-V Invoke-Command block.
+    # A guest-side harness (written inline) launches the artifact, so the launch
+    # timeout is enforced inside the guest (vmrun itself has none) and only crash
+    # dumps written after this launch are reported. It then collects the same
+    # Defender / Authenticode / version evidence as the Hyper-V block. vmrun
+    # runs it -activeWindow -interactive, the closest to a normal user launch.
     $harness = @'
 $ErrorActionPreference = "SilentlyContinue"
 $ga = "__LETHE_GUEST_ARTIFACT__"
+$timeoutSec = __LETHE_TIMEOUT_SEC__
+$launchStart = Get-Date
+$launchSw = [System.Diagnostics.Stopwatch]::StartNew()
+$launchExit = -1
+try {
+    $proc = Start-Process -FilePath $ga -PassThru -ErrorAction Stop
+    if ($proc.WaitForExit($timeoutSec * 1000)) { $launchExit = $proc.ExitCode }
+    else { try { $proc.Kill() } catch {}; $launchExit = -2 }
+} catch { $launchExit = -3 }
+$launchSw.Stop()
 $mpCmd = Get-ChildItem "C:\ProgramData\Microsoft\Windows Defender\Platform" -Recurse -Filter MpCmdRun.exe | Sort-Object FullName -Descending | Select-Object -First 1
 $scanOutput = ""
 $scanExit = -1
@@ -343,10 +380,12 @@ $winVer = (Get-CimInstance -ClassName Win32_OperatingSystem).Version
 $werDir = Join-Path $env:LOCALAPPDATA "CrashDumps"
 $crash = $null
 if (Test-Path $werDir) {
-    $d = Get-ChildItem $werDir -Filter "*.dmp" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $d = Get-ChildItem $werDir -Filter "*.dmp" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $launchStart } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($d) { $crash = $d.FullName }
 }
 @{
+    launch_exit_code = $launchExit
+    launch_duration_ms = [int]$launchSw.ElapsedMilliseconds
     launch_crash_dump_path = $crash
     defender_signature_date = $sigDate
     defender_signature_age_hours = $sigAge
@@ -362,7 +401,8 @@ if (Test-Path $werDir) {
     $harnessGuest = Join-Path $GuestStaging 'harness.ps1'
     # The guest has no environment from the host, so the artifact path is
     # written into the harness text itself.
-    $harness = $harness.Replace('__LETHE_GUEST_ARTIFACT__', $guestArtifact)
+    $harness = $harness.Replace('__LETHE_GUEST_ARTIFACT__', $guestArtifact).Replace(
+        '__LETHE_TIMEOUT_SEC__', [string][int]$TimeoutSec)
     Set-Content -Path $harnessHost -Value $harness -Encoding utf8
     Invoke-Vmrun ($guest + @('copyFileFromHostToGuest', $vmxPath, $harnessHost, $harnessGuest)) | Out-Null
     Invoke-Vmrun ($guest + @('runProgramInGuest', $vmxPath, '-activeWindow', '-interactive', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $harnessGuest)) | Out-Null
@@ -373,33 +413,41 @@ if (Test-Path $werDir) {
     $raw = Get-Content -Raw -Path $evidenceHost
     Remove-Item $evidenceHost -ErrorAction SilentlyContinue
     Remove-Item $harnessHost -ErrorAction SilentlyContinue
-    $parsed = $raw | ConvertFrom-Json
-    $parsed | Add-Member -NotePropertyName launch_exit_code -NotePropertyValue $launchExitCode -Force
-    $parsed | Add-Member -NotePropertyName launch_duration_ms -NotePropertyValue ([int]$launchSw.ElapsedMilliseconds) -Force
-    return $parsed
+    return ($raw | ConvertFrom-Json)
 }
 
 # --- main ---
 
 if (-not (Test-Path $Artifact)) { throw "Artifact not found: $Artifact" }
+if (-not (Test-Path $StubPath)) { throw "Stub not found: $StubPath" }
+$vmLabel = if ($VmName) { $VmName }
+           elseif ($TargetVm -match '\.vmx$') { [IO.Path]::GetFileNameWithoutExtension($TargetVm) }
+           else { $TargetVm }
+# Same pattern as scripts/vm_matrix_validate.py; fail before touching the VM.
+if ($vmLabel -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
+    throw "vm_name '$vmLabel' is not a valid evidence name; pass -VmName (e.g. W11-24H2)."
+}
 if (-not (Test-Path $EvidenceOut)) { New-Item -ItemType Directory -Path $EvidenceOut -Force | Out-Null }
 
 $hv = Resolve-Hypervisor -Requested $Hypervisor
 $artifactHash = Get-ArtifactSha256 -Path $Artifact
+$stubHash = Get-ArtifactSha256 -Path $StubPath
 $capturedAt = Get-UtcNow
 
 Write-Verbose "[vm-matrix] hypervisor=$hv vm=$TargetVm snapshot=$VmSnapshot artifact_sha256=$artifactHash"
 
 $capture = switch ($hv) {
-    'hyperv' { Capture-ViaHyperV -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec }
+    'hyperv' { Capture-ViaHyperV -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec -Cred $Credential }
     'vmware' { Capture-ViaVmware -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec -NoRevert:$SkipRevert }
 }
 
 $entry = [ordered]@{
     schema = 1
-    vm_name = $TargetVm
+    vm_name = $vmLabel
     vm_snapshot = $VmSnapshot
     artifact_sha256 = $artifactHash
+    stub_sha256 = $stubHash
+    source_commit = $SourceCommit
     windows_version = [string]$capture.windows_version
     defender_signature_date = [string]$capture.defender_signature_date
     defender_signature_age_hours = [int]$capture.defender_signature_age_hours
@@ -414,6 +462,6 @@ $entry = [ordered]@{
     evidence_captured_at = $capturedAt
 }
 
-$outFile = Join-Path $EvidenceOut ("{0}.json" -f $TargetVm)
+$outFile = Join-Path $EvidenceOut ("{0}.json" -f $vmLabel)
 $entry | ConvertTo-Json -Depth 6 | Out-File -FilePath $outFile -Encoding utf8
 Write-Output $outFile

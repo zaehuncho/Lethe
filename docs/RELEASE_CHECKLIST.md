@@ -49,13 +49,17 @@ uv run python tools/release_check.py
 ## 3. Preflight the native candidate
 
 Choose and record a hexadecimal opcode-shuffle seed so the candidate can be
-reproduced during investigation. The preflight is read-only.
+reproduced during investigation. Use exactly 64 hex digits (32 bytes):
+`promote_stub.py` accepts any even-length seed, but packing with
+`--virtualize-function` refuses a stub whose seed is not 32 bytes. The
+preflight is read-only.
 
 ```powershell
 $commit = (git rev-parse HEAD).Trim()
+$seed   = '<recorded 64-hex-digit seed>'
 .\.venv\Scripts\python.exe .\tools\promote_stub.py `
   --source-commit $commit `
-  --shuffle-seed <recorded-even-length-hex-seed> `
+  --shuffle-seed $seed `
   --dry-run
 ```
 
@@ -68,9 +72,15 @@ SHA-256, and evaluates the `all` production matrix.
 ```powershell
 .\.venv\Scripts\python.exe .\tools\promote_stub.py `
   --source-commit $commit `
-  --shuffle-seed <same-recorded-even-length-hex-seed> `
+  --shuffle-seed $seed `
   --stage-dir .test-release-candidate
 ```
+
+The staging run reads `release-evidence/vm_matrix.json` from the clean tree,
+so the clean-VM capture and its evidence commit come first. Follow
+[`RELEASE_SCAN_RUNBOOK.md`](RELEASE_SCAN_RUNBOOK.md) top to bottom: it builds
+the scan stub with the same flags and seed, captures the three VMs, commits
+the evidence, and then runs this staging step from the evidence commit.
 
 Each command result is stored under `evidence/` with the source commit and
 artifact SHA-256. The candidate manifest is written atomically only after every
@@ -118,7 +128,10 @@ but no approved candidate manifest.
   any matrix row is blocked, partial, experimental, failing, or unverified.
 - Pack the application, then Authenticode-sign the packed output and launcher.
 - Verify signatures and timestamp chains on a clean machine.
-- Run current Windows Defender scans and launch/runtime smoke tests on a clean VM.
+- Run current Windows Defender scans and launch/runtime smoke tests on a clean VM
+  (`RELEASE_SCAN_RUNBOOK.md`). The gate accepts that evidence only for the stub
+  it judges, an unchanged source tree, at most 14 days old, and, with
+  `--release-artifact`, only for the exact signed artifact.
 - Canary the exact signed hashes before wider distribution.
 
 ## 7. Release record

@@ -5,6 +5,64 @@ All notable changes to Lethe are documented here. The project follows
 
 ## [Unreleased]
 
+### Changed
+
+Performance. Measurements are from the development machine (Ryzen, Windows 11
+26200, ~8,600 system threads); medians of interleaved runs, from
+`tools/bench`.
+
+- Startup: AES-256-GCM and SHA-256 in the stub use AES-NI with PCLMULQDQ,
+  and SHA-NI, when CPUID reports them. A faster portable path covers the
+  rest. A native known-answer test pins both engines to the `cryptography`
+  library.
+- Startup: sections are inflated with the vendored libdeflate 1.26
+  decompressor (MIT, unmodified, `stub/src/libdeflate`) instead of miniz.
+  Section inflate is about 1.8x faster: node.exe 218.9 to 120.2 ms, gh.exe
+  96.7 to 52.4 ms. miniz remains for memory guard and CRC-32.
+- Startup: TLS for threads that already exist is seeded from a
+  process-local snapshot (`PssCaptureSnapshot`, a documented kernel32 API
+  since Windows 8.1). The system-wide toolhelp walk is now only the
+  fallback. For node.exe this phase fell from 52.7 to 0.14 ms; the toolhelp
+  walk costs about 6 us per thread on the whole machine.
+- Combined startup overhead versus the unpacked program, from before these
+  changes to now: node.exe +4.1 s to +0.20 s, gh.exe +1.5 s to +85 ms, a
+  64 MiB probe +3.3 s to +156 ms.
+- Import resolution looks names up in a sorted export index instead of a
+  linear scan.
+- Virtualized functions: the VM reads instructions in place from the
+  authenticated page and no longer reports false page crossings.
+  Bytecode pages are now 1 KiB (were 256 B). That cuts a lifted
+  5-instruction loop from 4,018 to 472 ns per iteration and a
+  17-instruction body from 18.2 to 9.8 us. One decrypted page stays
+  resident per running VM call, so the plaintext window grows from 256 B to
+  1 KiB. The largest sealable program grows from 1 MiB to 4 MiB.
+- Packing compresses sections in parallel (byte-identical output) and
+  computes the PE checksum faster. `--level` defaults to 6 (was 9). On
+  node.exe's sections, level 9 is 0.4-0.5% smaller and 1.9-3.2x slower to
+  compress, and it does not inflate faster.
+
+### Fixed (release tooling)
+
+- The clean-VM matrix could prove `release.clean_vm_matrix` for any
+  artifact, stub or age. Evidence now records `stub_sha256` and
+  `source_commit`, and all VMs must agree on them. The gate accepts the
+  matrix only when all of these hold:
+  - it names the stub being judged;
+  - its commit is an ancestor of HEAD, with no source changes since
+    outside `release-evidence/`, `docs/` and `stub/prebuilt/`;
+  - it is at most 14 days old;
+  - each guest's build matches its W10/W11 name;
+  - with `--release-artifact`, it covers that exact file.
+- `scripts/vm_matrix_run.ps1` (VMware) ignored `-LaunchTimeoutSec` and
+  reported crash dumps older than the launch. A `.vmx` path given as
+  `-TargetVm` produced an evidence name the validator rejected. The launch
+  now runs inside the guest harness with the timeout enforced, only dumps
+  written after the launch count, and `-VmName` or the `.vmx` base name
+  names the evidence. Hyper-V capture accepts `-Credential`.
+- The Hyper-V capture recorded "clean" when Defender was not running.
+- `docs/RELEASE_SCAN_RUNBOOK.md` now runs top to bottom, ending with the
+  evidence commit and then promotion.
+
 ### Fixed
 
 - Ordinary MSVC/Rust/Node executables were rejected as "malformed Guard CF":
@@ -68,6 +126,17 @@ All notable changes to Lethe are documented here. The project follows
 ### Added
 
 - Both GUIs have a "Keep appended data" toggle for `--keep-overlay`.
+- `tools/bench/`: repeatable benchmarks for startup (per-phase stub timing
+  with `-DLETHE_BENCH_TIMING=ON`), VM dispatch and page size, memory-guard
+  first touch, and packing. `promote_stub.py` refuses a timing build.
+- CTest runs every native harness in `stub/tests` (anti-dump fault
+  injection, key-scatter concurrency, bytecode pages, paged VM, crypto KAT on
+  both engines, inflate differential), with vectors from the pytest
+  generators.
+- Opt-in native proofs: DLL forwarded, ordinal-only and 600 named exports
+  through static and dynamic consumers, plus virtualized functions inside a
+  packed DLL (`LETHE_RUN_NATIVE_DLL_EXPORTS=1`). Also a relocation delta
+  above 32 bits and a sorted export index (`LETHE_RUN_NATIVE_EXPORT_INDEX=1`).
 - Diagnostic stub builds (`-DLETHE_ENABLE_DIAG=ON`) record the source line and
   last error of the check that rejected the image (`S=99` in `lethe_diag.txt`).
 - `tools/dev_shard_gate.py` and `tools/dev_shard_broker.py`: a loopback-only

@@ -36,7 +36,7 @@ _DATA_SECTION_NAME = ".lvtd"
 _RUNTIME_FUNCTION_SIZE = 12
 _DIR64 = 10
 _HASH_RE = re.compile(r"[0-9a-f]{64}")
-_PAGED_PROGRAM_SIZE = 256
+_PAGED_PROGRAM_SIZE = 1024
 
 
 class VirtualizationMaterializationError(ValueError):
