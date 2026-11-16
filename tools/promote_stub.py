@@ -643,6 +643,10 @@ def execute(args: argparse.Namespace) -> Path | None:
     gate_args: list[str | os.PathLike[str]] = [
         host["python"], ROOT / "tools" / "production_gate.py",
         "--scope", "all", "--format", "json",
+        # The tracked prebuilt cannot be clean until this run succeeds, so the
+        # stub-provenance row is judged against the candidate and the corpus
+        # evidence it just produced. Every other row is still required.
+        "--candidate-stub", built_stub,
     ]
     if corpus_evidence_path.is_file():
         gate_args.extend(("--evidence", corpus_evidence_path))

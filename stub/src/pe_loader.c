@@ -1365,12 +1365,6 @@ typedef LONG (NTAPI *LetheNtQueryInformationThreadFn)(
     HANDLE thread, ULONG information_class, PVOID information,
     ULONG information_length, PULONG return_length);
 
-/* NtGetNextThread (ntdll, Vista+) iterates the threads of one process handle;
- * resolved at run time like NtQueryInformationThread. */
-typedef LONG (NTAPI *LetheNtGetNextThreadFn)(
-    HANDLE process, HANDLE thread, ACCESS_MASK desired_access,
-    ULONG handle_attributes, ULONG flags, PHANDLE next_thread);
-
 #define TLS_THREAD_STATE_MAGIC 0x534C544Cu
 #define LETHE_TEB_THREAD_LOCAL_STORAGE_POINTER_OFFSET 0x58u
 
@@ -1459,7 +1453,6 @@ static void tls_initialize_existing_threads(void)
     HANDLE process = GetCurrentProcess();
     HMODULE ntdll;
     LetheNtQueryInformationThreadFn nt_query;
-    LetheNtGetNextThreadFn nt_next;
     THREADENTRY32 entry;
     const DWORD process_id = GetCurrentProcessId();
     const DWORD current_thread_id = GetCurrentThreadId();
@@ -1478,32 +1471,11 @@ static void tls_initialize_existing_threads(void)
         ntdll, "NtQueryInformationThread");
     if (!nt_query)
         return;
-    nt_next = (LetheNtGetNextThreadFn)(void *)GetProcAddress(
-        ntdll, "NtGetNextThread");
 
-    if (nt_next) {
-        /* Walk only this process's threads. The system-wide toolhelp snapshot
-         * below costs time proportional to every thread on the machine
-         * (measured 55 ms at ~9,150 threads); NtGetNextThread does not. */
-        HANDLE thread = NULL;
-        HANDLE next = NULL;
-        tls_copy_template_to_storage(staged, recipe);
-        while (nt_next(process, thread, THREAD_QUERY_INFORMATION, 0, 0,
-                       &next) == 0) {
-            if (thread)
-                CloseHandle(thread);
-            thread = next;
-            next = NULL;
-            if (GetThreadId(thread) != current_thread_id)
-                tls_seed_existing_thread(process, thread, nt_query, staged);
-        }
-        if (thread)
-            CloseHandle(thread);
-        pl_zero(staged, sizeof(staged));
-        return;
-    }
-
-    /* Fallback when ntdll does not export NtGetNextThread. */
+    /* The toolhelp snapshot is system-wide, so this costs time proportional
+     * to every thread on the machine (measured 55 ms at ~9,150 threads).
+     * NtGetNextThread would walk only this process, but it is undocumented
+     * and the stub keeps to documented thread enumeration. */
     snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot == INVALID_HANDLE_VALUE)
         return;

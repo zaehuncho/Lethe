@@ -156,7 +156,7 @@ class PayloadOptions:
     tamper_monitor: bool = False
     memory_guard_evict: bool = False
     memory_guard_bind: bool = False
-    compression_level: int = 9
+    compression_level: int = 6
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +429,7 @@ def build_payload(
     tamper_monitor = bool(getattr(options, "tamper_monitor", False))
     memory_guard_evict = bool(getattr(options, "memory_guard_evict", False))
     memory_guard_bind = bool(getattr(options, "memory_guard_bind", False))
-    level = int(getattr(options, "compression_level", 9))
+    level = int(getattr(options, "compression_level", 6))
     if not isinstance(paged_vm, bool):
         raise TypeError("paged_vm must be a boolean")
     requires_paged_vm = bool(getattr(parsed, "requires_paged_vm", False))

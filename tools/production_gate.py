@@ -25,6 +25,12 @@ ID_PATTERN = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 # and scripts/vm_matrix_validate.py for the contract.
 CLEAN_VM_FEATURE_ID = "release.clean_vm_matrix"
 
+# Feature id whose status is derived from the native stub itself rather than
+# declared: the tracked prebuilt's manifest, or, during a promotion run, the
+# candidate stub together with the native evidence it produced.
+STUB_PROVENANCE_FEATURE_ID = "provenance.fresh_native_stub"
+DEFAULT_PREBUILT_STUB = ROOT / "stub" / "prebuilt" / "lethe_stub_x64.dll"
+
 
 class MatrixError(ValueError):
     """The compatibility declaration is malformed or internally dishonest."""
@@ -268,6 +274,88 @@ def apply_vm_matrix_promotion(
     return matrix
 
 
+def _tracked_stub_problem(stub: Path) -> str:
+    """Return why the tracked prebuilt is not clean-source evidence, or ''."""
+    manifest_path = stub.with_name(stub.stem + ".manifest.json")
+    try:
+        blob = stub.read_bytes()
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return f"tracked prebuilt or its manifest cannot be read: {exc}"
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1:
+        return "tracked prebuilt manifest has an unsupported schema"
+    if manifest.get("artifact") != stub.name:
+        return "tracked prebuilt manifest names a different artifact"
+    if manifest.get("size_bytes") != len(blob):
+        return "tracked prebuilt size does not match its manifest"
+    if manifest.get("sha256") != hashlib.sha256(blob).hexdigest():
+        return "tracked prebuilt SHA-256 does not match its manifest"
+    status = manifest.get("provenance_status")
+    if status != "clean" or manifest.get("source_dirty") is not False:
+        return (
+            f"tracked prebuilt manifest is {status or 'unlabelled'} and cannot "
+            "be used for a release artifact"
+        )
+    commit = manifest.get("source_commit")
+    if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        return "tracked prebuilt manifest does not record a full source commit"
+    return ""
+
+
+def _candidate_stub_problem(stub: Path, evidence: dict[str, Any] | None) -> str:
+    """Return why a promotion candidate is not clean-source evidence, or ''."""
+    try:
+        digest = hashlib.sha256(stub.read_bytes()).hexdigest()
+    except OSError as exc:
+        return f"candidate stub cannot be read: {exc}"
+    if evidence is None:
+        return "candidate stub was supplied without the native evidence it produced"
+    if evidence["stub_sha256"] != digest:
+        return "native evidence was produced by a different stub than the candidate"
+    if evidence["tracked_source_dirty"]:
+        return "candidate stub evidence came from a tracked-dirty source tree"
+    if evidence.get("ready") is not True:
+        return "candidate stub did not pass its native evidence run"
+    return ""
+
+
+def apply_stub_provenance(
+    matrix: dict[str, Any],
+    evidence: dict[str, Any] | None = None,
+    *,
+    prebuilt_stub: Path = DEFAULT_PREBUILT_STUB,
+    candidate_stub: Path | None = None,
+) -> dict[str, Any]:
+    """Derive ``provenance.fresh_native_stub`` from the stub it describes.
+
+    The declared status of this row cannot be trusted in either direction, so
+    it is always recomputed:
+
+    * Without ``candidate_stub``, the row is ``proven`` only when the tracked
+      prebuilt's manifest records a clean-source build of exactly those bytes,
+      and ``blocked`` otherwise.
+    * With ``candidate_stub`` (a promotion run, before anything is published),
+      the row is ``proven`` only when the supplied native evidence was produced
+      by exactly that stub from a clean source tree and passed. This is what
+      lets a fresh stub be promoted at all: the tracked prebuilt cannot become
+      clean until promotion succeeds.
+
+    Every other row is unaffected. The ``matrix`` argument is mutated in place
+    and also returned.
+    """
+    if candidate_stub is not None:
+        problem = _candidate_stub_problem(candidate_stub, evidence)
+    else:
+        problem = _tracked_stub_problem(prebuilt_stub)
+    _apply_feature_status(
+        matrix,
+        STUB_PROVENANCE_FEATURE_ID,
+        status="blocked" if problem else "proven",
+        blocker=problem,
+    )
+    return matrix
+
+
 def _apply_feature_status(
     matrix: dict[str, Any],
     feature_id: str,
@@ -393,6 +481,15 @@ def _parser() -> argparse.ArgumentParser:
         help="Defender signature age ceiling used when validating --vm-matrix.",
     )
     parser.add_argument(
+        "--candidate-stub",
+        type=Path,
+        help=(
+            "Promotion run only: judge "
+            f"{STUB_PROVENANCE_FEATURE_ID} against this freshly built stub "
+            "and the --evidence it produced, instead of the tracked prebuilt."
+        ),
+    )
+    parser.add_argument(
         "--validate-only",
         action="store_true",
         help="validate schema/evidence paths without claiming production readiness",
@@ -414,6 +511,11 @@ def main(argv: list[str] | None = None) -> int:
             vm_matrix_path if vm_matrix_path and vm_matrix_path.is_file() else None,
             required_vms=required_vms,
             max_signature_age_hours=args.vm_matrix_max_signature_age_hours,
+        )
+        apply_stub_provenance(
+            matrix,
+            evidence,
+            candidate_stub=args.candidate_stub.resolve() if args.candidate_stub else None,
         )
         result = evaluate(matrix, args.scope, evidence)
     except MatrixError as exc:

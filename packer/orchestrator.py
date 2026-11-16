@@ -94,7 +94,7 @@ class PackOptions:
     tamper_monitor: bool = False        # opt-in EXE-only runtime tamper monitor
     memory_guard_evict: bool = False    # experimental: memguard background eviction
     memory_guard_bind: bool = False     # experimental: integrity-bound memguard keys
-    compression_level: int = 9
+    compression_level: int = 6
     output_path: Optional[str] = None   # default: <input>.packed<ext>
     is_dll: Optional[bool] = None       # None => auto-detect from the PE header
     server_shard: bool = False          # Tier 3: XOR a server-held shard into the key

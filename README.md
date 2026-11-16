@@ -103,7 +103,7 @@ python lethe.py INPUT [OUTPUT] [--anti-debug {on,off}]
 | `--keep-overlay` | off | append the input's overlay (data after its last section: appended archives, launcher scripts, installer payloads) unchanged to the output. Without it, an input with an overlay is refused instead of silently broken. Overlay bytes are not encrypted, and only programs that find them relative to end-of-file keep working |
 | `--virtualize-function NAME:RVA:SIZE` | none | select one exact first-party function extent; repeatable |
 | `--enable-experimental-virtualization` | off | acknowledge the selected-function path; requires an explicit fresh `--stub-path` |
-| `--level N` | `9` | deflate compression level (0–9) |
+| `--level N` | `6` | deflate compression level (0–9); 9 is about 0.5% smaller and much slower to pack |
 | `--stub-path PATH` | tracked prebuilt | use a fresh stub without promoting it |
 | `--verbose` | off | stream builder/stub progress |
 

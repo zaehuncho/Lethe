@@ -372,7 +372,7 @@ class PackWorker(QThread):
                 process_hardening=bool(
                     self._options.get("process_hardening", False)),
                 keep_overlay=bool(self._options.get("keep_overlay", False)),
-                compression_level=int(self._options.get("compression_level", 9)),
+                compression_level=int(self._options.get("compression_level", 6)),
                 output_path=self._output_for(input_path),
                 is_dll=None,  # auto-detect authoritatively in the core
             )
@@ -401,15 +401,15 @@ _MAX_LOG_LINES = 5000
 _BUILTIN_PRESETS = {
     "Balanced (recommended)": {
         "anti_debug": False, "memory_guard": False, "process_hardening": False,
-        "compression_level": 9, "validate_after_pack": True,
+        "compression_level": 6, "validate_after_pack": True,
     },
     "Memory guard (experimental)": {
         "anti_debug": False, "memory_guard": True, "process_hardening": False,
-        "compression_level": 9, "validate_after_pack": True,
+        "compression_level": 6, "validate_after_pack": True,
     },
     "Process hardening (experimental)": {
         "anti_debug": False, "memory_guard": False, "process_hardening": True,
-        "compression_level": 9, "validate_after_pack": True,
+        "compression_level": 6, "validate_after_pack": True,
     },
     "Fast (dev)": {
         "anti_debug": False, "memory_guard": False, "process_hardening": False,
@@ -476,7 +476,7 @@ class VeniceBackend(QObject):
         self._memory_guard = False
         self._process_hardening = False
         self._keep_overlay = False
-        self._compression_level = 9
+        self._compression_level = 6
         self._output_directory = ""
         self._is_packing = False
         self._validate_after_pack = True

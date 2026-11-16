@@ -111,7 +111,10 @@ def test_first_touch_split_streams_and_never_inflates_a_whole_section() -> None:
 def test_gcm_stream_verifies_before_decrypting() -> None:
     crypto = _read("crypto.c")
     begin = _body(crypto, "int crypto_aes256gcm_stream_begin(")
-    assert "ghash_block(S, H, ct + i)" in begin
+    # Both GHASH engines authenticate the complete ciphertext in begin(); the
+    # behaviour itself is pinned natively by stub/tests/crypto_kat_test.c.
+    assert "ghash_hw_update(acc, hp, ct, ct_len)" in begin
+    assert "ghash_update(S, &table, ct, ct_len)" in begin
     assert "crypto_aes256gcm_stream_end(st);" in begin    # wiped on tag mismatch
     assert "out[" not in begin                            # no plaintext produced
     header = _read("crypto.h")

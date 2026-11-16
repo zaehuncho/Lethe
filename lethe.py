@@ -421,7 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--level",
         type=_level_type,
-        default=9,
+        default=6,
         metavar="N",
         help="zlib/deflate compression level, 0-9",
     )
