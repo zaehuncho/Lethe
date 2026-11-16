@@ -214,12 +214,13 @@ $seed   = '<64 hex digits>'                      # virtualization needs a 32-byt
 ```
 
 Step 3 writes the candidate manifest only when the all-scope gate is green.
-That gate includes this very row, which stays `blocked` until a promoted
-candidate is published (perf/release lane finding, 2026-11-16). Promotion
-therefore needs an owner decision: either the gate check inside the
-promotion run tolerates exactly `provenance.fresh_native_stub`, or the gate
-derives this row from the tracked manifest, the way it handles the clean-VM
-matrix.
+The gate derives this row instead of reading a declared status
+(`tools/production_gate.py:apply_stub_provenance`). An ordinary run judges
+the tracked prebuilt's manifest. The promotion run passes `--candidate-stub`
+and the corpus evidence it produced, and the row is then judged on that
+fresh stub alone. No other row is relaxed. The same run also requires the
+clean-VM matrix (§3.5), so the clean-VM capture comes first:
+`docs/RELEASE_SCAN_RUNBOOK.md` gives the full order.
 
 PR template for the promotion:
 
@@ -242,8 +243,24 @@ PR template for the promotion:
 
 **State:** no recorded matrix.
 
-**Closure recipe:** §2 of this document is the design; execution is
-the first scan.
+**Closure recipe:** §2 of this document is the design.
+`docs/RELEASE_SCAN_RUNBOOK.md` is the procedure, written to run top to
+bottom. It covers:
+- building the scan stub with promotion's flags;
+- signing the artifact;
+- capturing W10-22H2, W11-23H2 and W11-24H2;
+- aggregating and validating the evidence;
+- committing the evidence;
+- promoting from that commit.
+
+The gate accepts the matrix only when all of these hold:
+- `stub_sha256` is the stub being judged (the promotion candidate, else the
+  tracked prebuilt);
+- `source_commit` is an ancestor of HEAD, with no changes since outside
+  `release-evidence/`, `docs/` and `stub/prebuilt/`;
+- the evidence is at most 14 days old;
+- each guest's build matches its W10/W11 name;
+- when `--release-artifact` is passed, `artifact_sha256` is that file.
 
 ---
 
@@ -390,58 +407,14 @@ Harness pieces (all idle until Isaiah runs them against real VMs):
 | Piece | Path | Role |
 |---|---|---|
 | Schema | `scripts/vm_matrix_schema.json` | Per-VM evidence and aggregated matrix structure |
-| Per-VM runner | `scripts/vm_matrix_run.ps1` | Rolls VM back, uploads artifact, runs it, captures Defender + Authenticode + launch evidence; Hyper-V default, VMware via `-Hypervisor vmware` |
-| Aggregator | `scripts/vm_matrix_aggregate.py` | Collates per-VM JSONs into `release-evidence/vm_matrix.json` |
-| Validator | `scripts/vm_matrix_validate.py` | Exit 0 valid / 1 criteria failed / 2 file missing / 3 malformed |
-| Gate wire-up | `tools/production_gate.py:apply_vm_matrix_promotion` | Reads `--vm-matrix` (default `release-evidence/vm_matrix.json`) and mutates the row |
+| Per-VM runner | `scripts/vm_matrix_run.ps1` | Rolls the VM back, uploads the artifact and runs it under `-LaunchTimeoutSec`. Captures Defender, Authenticode and launch evidence, plus the `-StubPath` hash and `-SourceCommit`. Hyper-V is the default (`-Credential` for PowerShell Direct); VMware via `-Hypervisor vmware`, taking a VM name or a `.vmx` path |
+| Aggregator | `scripts/vm_matrix_aggregate.py` | Collates the per-VM JSONs into `release-evidence/vm_matrix.json`. All VMs must agree on artifact, stub and commit |
+| Validator | `scripts/vm_matrix_validate.py` | Exit codes: 0 valid, 1 criteria failed, 2 file missing, 3 malformed. Checks freshness, Windows family, and the optional expected stub and artifact hashes |
+| Gate wire-up | `tools/production_gate.py:apply_vm_matrix_promotion` | Reads `--vm-matrix` (default `release-evidence/vm_matrix.json`), binds it to the judged stub, HEAD and `--release-artifact`, and sets the row |
 
-Workflow (Hyper-V, three VMs named per §2.1):
-
-```powershell
-# One-time: snapshot each clean VM
-Checkpoint-VM -Name W10-22H2 -SnapshotName clean-2026-11-03
-Checkpoint-VM -Name W11-23H2 -SnapshotName clean-2026-11-03
-Checkpoint-VM -Name W11-24H2 -SnapshotName clean-2026-11-03
-
-# Per release candidate: capture each VM
-$artifact = "C:\src\Lethe\release\MyApp.packed.exe"
-$evidenceDir = "C:\src\Lethe\release-evidence\per-vm"
-foreach ($vm in @('W10-22H2','W11-23H2','W11-24H2')) {
-    pwsh scripts/vm_matrix_run.ps1 `
-        -TargetVm $vm `
-        -VmSnapshot clean-2026-11-03 `
-        -Artifact $artifact `
-        -EvidenceOut $evidenceDir
-}
-
-# Aggregate
-python scripts/vm_matrix_aggregate.py `
-    --inputs release-evidence/per-vm `
-    --output release-evidence/vm_matrix.json
-
-# Validate (optional preview; the gate runs this internally too)
-python scripts/vm_matrix_validate.py `
-    --matrix release-evidence/vm_matrix.json `
-    --required w10-22h2,w11-23h2,w11-24h2
-
-# The production gate now promotes the row:
-python tools/production_gate.py --scope all --format json
-```
-
-Workflow (VMware Workstation, same aggregation / validation steps):
-
-```powershell
-$env:LETHE_VMWARE_GUEST_USER = 'Administrator'
-$env:LETHE_VMWARE_GUEST_PASS = '<guest-password>'
-foreach ($vm in @('W10-22H2','W11-23H2','W11-24H2')) {
-    pwsh scripts/vm_matrix_run.ps1 `
-        -TargetVm $vm `
-        -VmSnapshot clean-2026-11-03 `
-        -Artifact $artifact `
-        -EvidenceOut $evidenceDir `
-        -Hypervisor vmware
-}
-```
+The capture commands, with the mandatory `-StubPath` and `-SourceCommit`
+arguments and the evidence-commit ordering, are in
+`docs/RELEASE_SCAN_RUNBOOK.md`.
 
 Validator exit codes map to:
 
@@ -452,9 +425,10 @@ Validator exit codes map to:
 | `2` | row stays at declared `unverified` (treated as "no matrix recorded") |
 | `3` | row -> `blocked` with the malformation named in `blocker` |
 
-The validator is contract-pinned by `tests/test_vm_matrix_validate.py`
-(21 cases) and the gate wire-up by `tests/test_production_gate_vm_matrix.py`
-(all four transition arms + absence).
+The validator is contract-pinned by `tests/test_vm_matrix_validate.py`, the
+gate wire-up by `tests/test_production_gate_vm_matrix.py` (all four
+transition arms, absence, and the stub, artifact and commit bindings), and
+the runner's argument contract by `tests/test_vm_matrix_run_args.py`.
 
 ---
 

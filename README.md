@@ -150,7 +150,7 @@ after signing.
 ```
 lethe.py            CLI front-end
 packer/             the packer core (container ABI, PE analysis, payload, assemble, orchestrator)
-stub/               native no-CRT C stub (manual PE loader + crypto + anti-* + Daedalus VM)
+stub/               native no-CRT C stub (manual PE loader + crypto + inflate + anti-* + Daedalus VM)
 cipher/             Kalypso (kalypso.py/.c/.h) + the red-team crackme generators
 daedalus/           the Daedalus VM: assembler, disassembler, reference interpreter, MBA, rolling, shuffle
 lifter/             x64 -> Daedalus lifter + the Unicorn differential oracle
