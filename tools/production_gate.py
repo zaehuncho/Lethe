@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -191,14 +192,52 @@ def load_evidence(path: Path) -> dict[str, Any]:
     return {**evidence, "by_id": by_id}
 
 
+# Paths that cannot change a packed artifact: the evidence itself, docs, and the
+# published prebuilt (the matrix already pins its bytes through stub_sha256).
+VM_MATRIX_COMMIT_IGNORED_PATHS = ("release-evidence", "docs", "stub/prebuilt")
+
+
+def vm_matrix_commit_problem(commit: str, root: Path = ROOT) -> str:
+    """'' when ``commit`` is an ancestor of HEAD and the tree differs from it
+    only under release-evidence/, docs/ or stub/prebuilt/; otherwise why not."""
+    git = ["git", "-c", f"safe.directory={root.as_posix()}", "-C", str(root)]
+    try:
+        ancestor = subprocess.run(
+            git + ["merge-base", "--is-ancestor", commit, "HEAD"],
+            capture_output=True, text=True, check=False, timeout=60)
+        if ancestor.returncode != 0:
+            return f"source commit {commit[:12]} is not an ancestor of HEAD"
+        diff = subprocess.run(
+            git + ["diff", "--quiet", commit, "HEAD", "--", "."]
+            + [f":(exclude){path}" for path in VM_MATRIX_COMMIT_IGNORED_PATHS],
+            capture_output=True, text=True, check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"cannot verify the matrix source commit with git: {exc}"
+    if diff.returncode == 1:
+        return (f"source tree changed since the matrix commit {commit[:12]} "
+                "(outside release-evidence/, docs/ and stub/prebuilt/)")
+    if diff.returncode != 0:
+        return f"cannot compare the matrix source commit {commit[:12]} with HEAD"
+    return ""
+
+
 def apply_vm_matrix_promotion(
     matrix: dict[str, Any],
     vm_matrix_path: Path | None,
     *,
     required_vms: tuple[str, ...] = ("w10-22h2", "w11-23h2", "w11-24h2"),
     max_signature_age_hours: int = 48,
+    max_evidence_age_hours: int | None = None,
+    expected_stub_sha256: str | None = None,
+    expected_artifact_sha256: str | None = None,
+    source_commit_check: Any = None,
 ) -> dict[str, Any]:
     """Mutate ``release.clean_vm_matrix`` status based on a vm_matrix.json file.
+
+    ``expected_stub_sha256`` / ``expected_artifact_sha256`` bind the matrix to
+    the stub and release artifact being judged, and ``source_commit_check``
+    (``commit -> problem or ''``) to the checked-out tree; the command-line
+    gate always supplies the stub and commit checks.
 
     Transitions:
 
@@ -239,11 +278,20 @@ def apply_vm_matrix_promotion(
         return matrix
 
     try:
+        limits = {} if max_evidence_age_hours is None else {
+            "max_evidence_age_hours": max_evidence_age_hours}
         validate_module.validate(
             payload,
             required_vms=required_vms,
             max_sig_age_hours=max_signature_age_hours,
+            expected_stub_sha256=expected_stub_sha256,
+            expected_artifact_sha256=expected_artifact_sha256,
+            **limits,
         )
+        if source_commit_check is not None:
+            problem = source_commit_check(payload["source_commit"])
+            if problem:
+                raise validate_module.MatrixInvalid([problem])
     except validate_module.MatrixMalformed as exc:
         _apply_feature_status(
             matrix,
@@ -481,6 +529,18 @@ def _parser() -> argparse.ArgumentParser:
         help="Defender signature age ceiling used when validating --vm-matrix.",
     )
     parser.add_argument(
+        "--vm-matrix-max-evidence-age-hours",
+        type=int,
+        default=14 * 24,
+        help="Reject clean-VM evidence captured longer ago than this.",
+    )
+    parser.add_argument(
+        "--release-artifact",
+        type=Path,
+        help="The exact (signed) artifact being released; the clean-VM matrix "
+        "must have been captured for these bytes.",
+    )
+    parser.add_argument(
         "--candidate-stub",
         type=Path,
         help=(
@@ -506,11 +566,31 @@ def main(argv: list[str] | None = None) -> int:
         required_vms = tuple(
             sorted({token.strip() for token in args.vm_matrix_required.split(",") if token.strip()})
         )
+        # The clean-VM matrix must describe the stub this run judges (the
+        # promotion candidate, else the tracked prebuilt), the checked-out
+        # source, and -- when named -- the release artifact itself.
+        judged_stub = (args.candidate_stub.resolve() if args.candidate_stub
+                       else DEFAULT_PREBUILT_STUB)
+        try:
+            judged_stub_sha256 = hashlib.sha256(judged_stub.read_bytes()).hexdigest()
+        except OSError:
+            judged_stub_sha256 = "0" * 64
+        release_artifact_sha256 = None
+        if args.release_artifact:
+            try:
+                release_artifact_sha256 = hashlib.sha256(
+                    args.release_artifact.resolve().read_bytes()).hexdigest()
+            except OSError as exc:
+                raise MatrixError(f"cannot read --release-artifact: {exc}") from exc
         apply_vm_matrix_promotion(
             matrix,
             vm_matrix_path if vm_matrix_path and vm_matrix_path.is_file() else None,
             required_vms=required_vms,
             max_signature_age_hours=args.vm_matrix_max_signature_age_hours,
+            max_evidence_age_hours=args.vm_matrix_max_evidence_age_hours,
+            expected_stub_sha256=judged_stub_sha256,
+            expected_artifact_sha256=release_artifact_sha256,
+            source_commit_check=vm_matrix_commit_problem,
         )
         apply_stub_provenance(
             matrix,

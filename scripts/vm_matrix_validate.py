@@ -16,6 +16,14 @@ CLI::
     python scripts/vm_matrix_validate.py --matrix release-evidence/vm_matrix.json
     python scripts/vm_matrix_validate.py --required w10-22h2,w11-23h2,w11-24h2
     python scripts/vm_matrix_validate.py --max-signature-age-hours 48
+    python scripts/vm_matrix_validate.py --max-evidence-age-hours 336 \
+        --expected-stub-sha256 <hex> --expected-artifact-sha256 <hex>
+
+Binding: every entry records the stub it was packed with (stub_sha256) and the
+source commit (source_commit); all entries must agree, the evidence must be
+fresh, and the VM name's W10/W11 family must match the reported build. The
+production gate additionally checks the stub hash against the stub it judges
+and the commit against the checked-out tree.
 """
 from __future__ import annotations
 
@@ -32,8 +40,12 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MATRIX = ROOT / "release-evidence" / "vm_matrix.json"
 DEFAULT_REQUIRED = "w10-22h2,w11-23h2,w11-24h2"
 DEFAULT_MAX_SIG_AGE_HOURS = 48
+DEFAULT_MAX_EVIDENCE_AGE_HOURS = 14 * 24
+CLOCK_SKEW_HOURS = 1
+WINDOWS_11_FIRST_BUILD = 22000
 
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 VM_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 WIN_VER_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?\Z")
 
@@ -42,6 +54,8 @@ PER_VM_REQUIRED_FIELDS: tuple[str, ...] = (
     "vm_name",
     "vm_snapshot",
     "artifact_sha256",
+    "stub_sha256",
+    "source_commit",
     "windows_version",
     "defender_signature_date",
     "defender_signature_age_hours",
@@ -59,6 +73,8 @@ PER_VM_REQUIRED_FIELDS: tuple[str, ...] = (
 TOP_LEVEL_REQUIRED_FIELDS: tuple[str, ...] = (
     "schema",
     "artifact_sha256",
+    "stub_sha256",
+    "source_commit",
     "aggregated_at",
     "vms",
     "pass_count",
@@ -101,6 +117,10 @@ def _check_schema(matrix: dict[str, Any]) -> None:
         raise MatrixMalformed(f"top-level schema must be 1, got {matrix['schema']!r}")
     if not isinstance(matrix["artifact_sha256"], str) or not SHA256_RE.fullmatch(matrix["artifact_sha256"]):
         raise MatrixMalformed("top-level artifact_sha256 must be lowercase SHA-256")
+    if not isinstance(matrix["stub_sha256"], str) or not SHA256_RE.fullmatch(matrix["stub_sha256"]):
+        raise MatrixMalformed("top-level stub_sha256 must be lowercase SHA-256")
+    if not isinstance(matrix["source_commit"], str) or not COMMIT_RE.fullmatch(matrix["source_commit"]):
+        raise MatrixMalformed("top-level source_commit must be a full lowercase git commit")
     _parse_iso8601(matrix["aggregated_at"], "aggregated_at")
     if not isinstance(matrix["vms"], list) or not matrix["vms"]:
         raise MatrixMalformed("vms must be a non-empty list")
@@ -121,6 +141,8 @@ def _check_per_vm_shape(entry: dict[str, Any], index: int) -> None:
         raise MatrixMalformed(f"{label}.schema must be 1, got {entry['schema']!r}")
     for key, pattern, desc in (
         ("artifact_sha256", SHA256_RE, "lowercase SHA-256"),
+        ("stub_sha256", SHA256_RE, "lowercase SHA-256"),
+        ("source_commit", COMMIT_RE, "full lowercase git commit"),
         ("vm_name", VM_NAME_RE, "VM identifier"),
         ("windows_version", WIN_VER_RE, "Windows build string"),
     ):
@@ -143,11 +165,26 @@ def _check_per_vm_shape(entry: dict[str, Any], index: int) -> None:
     _parse_iso8601(entry["evidence_captured_at"], f"{label}.evidence_captured_at")
 
 
+def _windows_family_problem(name: str, version: str) -> str:
+    """'' when the VM name's W10/W11 prefix matches the reported build."""
+    build = int(version.split(".")[2])
+    lowered = name.lower()
+    if lowered.startswith("w10") and build >= WINDOWS_11_FIRST_BUILD:
+        return f"{name}: reports Windows 11 build {version}, not Windows 10"
+    if lowered.startswith("w11") and build < WINDOWS_11_FIRST_BUILD:
+        return f"{name}: reports Windows 10 build {version}, not Windows 11"
+    return ""
+
+
 def validate(
     matrix: dict[str, Any],
     *,
     required_vms: tuple[str, ...],
     max_sig_age_hours: int,
+    max_evidence_age_hours: int = DEFAULT_MAX_EVIDENCE_AGE_HOURS,
+    now: datetime | None = None,
+    expected_stub_sha256: str | None = None,
+    expected_artifact_sha256: str | None = None,
 ) -> None:
     """Raise MatrixMalformed (exit 3) or MatrixInvalid (exit 1); return None on pass."""
     _check_schema(matrix)
@@ -155,6 +192,38 @@ def validate(
         _check_per_vm_shape(entry, index)
 
     failures: list[str] = []
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+    # Binding: one stub and one source commit for the whole matrix, optionally
+    # pinned to the stub / artifact the caller is judging.
+    for field in ("stub_sha256", "source_commit"):
+        for entry in matrix["vms"]:
+            if entry[field] != matrix[field]:
+                failures.append(f"{entry['vm_name']}: {field} differs from the matrix")
+    if expected_stub_sha256 is not None and matrix["stub_sha256"] != expected_stub_sha256:
+        failures.append(
+            f"matrix was captured with stub {matrix['stub_sha256'][:12]}..., "
+            f"not the stub being judged ({expected_stub_sha256[:12]}...)")
+    if (expected_artifact_sha256 is not None
+            and matrix["artifact_sha256"] != expected_artifact_sha256):
+        failures.append(
+            f"matrix covers artifact {matrix['artifact_sha256'][:12]}..., "
+            f"not the release artifact ({expected_artifact_sha256[:12]}...)")
+
+    # Freshness and VM identity.
+    for entry in matrix["vms"]:
+        captured = _parse_iso8601(entry["evidence_captured_at"],
+                                  f"{entry['vm_name']}.evidence_captured_at")
+        age_hours = (current - captured).total_seconds() / 3600.0
+        if age_hours < -CLOCK_SKEW_HOURS:
+            failures.append(f"{entry['vm_name']}: evidence is dated in the future")
+        elif age_hours > max_evidence_age_hours:
+            failures.append(
+                f"{entry['vm_name']}: evidence is {int(age_hours)}h old "
+                f"(limit {max_evidence_age_hours}h)")
+        problem = _windows_family_problem(entry["vm_name"], entry["windows_version"])
+        if problem:
+            failures.append(problem)
 
     # Required VM coverage (case-insensitive compare).
     present = {entry["vm_name"].lower() for entry in matrix["vms"]}
@@ -239,6 +308,15 @@ def _parser() -> argparse.ArgumentParser:
         f"(default {DEFAULT_MAX_SIG_AGE_HOURS}).",
     )
     parser.add_argument(
+        "--max-evidence-age-hours",
+        type=int,
+        default=DEFAULT_MAX_EVIDENCE_AGE_HOURS,
+        help="Reject per-VM evidence older than this "
+        f"(default {DEFAULT_MAX_EVIDENCE_AGE_HOURS}).",
+    )
+    parser.add_argument("--expected-stub-sha256", type=str, default=None)
+    parser.add_argument("--expected-artifact-sha256", type=str, default=None)
+    parser.add_argument(
         "--format",
         choices=("text", "json"),
         default="text",
@@ -274,7 +352,10 @@ def main(argv: list[str] | None = None) -> int:
 
     required = _resolve_required(args.required)
     try:
-        validate(matrix, required_vms=required, max_sig_age_hours=args.max_signature_age_hours)
+        validate(matrix, required_vms=required, max_sig_age_hours=args.max_signature_age_hours,
+                 max_evidence_age_hours=args.max_evidence_age_hours,
+                 expected_stub_sha256=args.expected_stub_sha256,
+                 expected_artifact_sha256=args.expected_artifact_sha256)
     except MatrixMalformed as exc:
         if args.format == "json":
             print(json.dumps({"schema": 1, "ready": False, "error": str(exc)}, sort_keys=True))

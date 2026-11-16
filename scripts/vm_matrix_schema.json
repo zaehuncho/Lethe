@@ -1,17 +1,38 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://lethe.local/schemas/vm_matrix.json",
-  "title": "Clean-VM Windows Compatibility Matrix (release-engineering v2 §6.4)",
+  "title": "Clean-VM Windows Compatibility Matrix (release-engineering v2 \u00a76.4)",
   "description": "Per-VM evidence captured by scripts/vm_matrix_run.ps1, aggregated by scripts/vm_matrix_aggregate.py, validated by scripts/vm_matrix_validate.py and consumed by tools/production_gate.py to flip release.clean_vm_matrix from unverified -> proven.",
   "type": "object",
-  "required": ["schema", "artifact_sha256", "aggregated_at", "vms", "pass_count", "fail_count"],
+  "required": [
+    "schema",
+    "artifact_sha256",
+    "stub_sha256",
+    "source_commit",
+    "aggregated_at",
+    "vms",
+    "pass_count",
+    "fail_count"
+  ],
   "additionalProperties": false,
   "properties": {
-    "schema": { "const": 1 },
+    "schema": {
+      "const": 1
+    },
     "artifact_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
       "description": "The packed artifact's SHA-256. Every per-VM entry must agree."
+    },
+    "stub_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 of the native stub DLL the artifact was packed with. Every per-VM entry must agree; the gate requires it to equal the stub being judged (the promotion candidate, or the tracked prebuilt)."
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Git commit the stub and artifact were built from. The gate requires it to be an ancestor of HEAD with no differences outside release-evidence/, docs/ and stub/prebuilt/."
     },
     "aggregated_at": {
       "type": "string",
@@ -21,10 +42,18 @@
     "vms": {
       "type": "array",
       "minItems": 1,
-      "items": { "$ref": "#/$defs/per_vm_evidence" }
+      "items": {
+        "$ref": "#/$defs/per_vm_evidence"
+      }
     },
-    "pass_count": { "type": "integer", "minimum": 0 },
-    "fail_count": { "type": "integer", "minimum": 0 }
+    "pass_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "fail_count": {
+      "type": "integer",
+      "minimum": 0
+    }
   },
   "$defs": {
     "per_vm_evidence": {
@@ -34,6 +63,8 @@
         "vm_name",
         "vm_snapshot",
         "artifact_sha256",
+        "stub_sha256",
+        "source_commit",
         "windows_version",
         "defender_signature_date",
         "defender_signature_age_hours",
@@ -49,10 +80,12 @@
       ],
       "additionalProperties": false,
       "properties": {
-        "schema": { "const": 1 },
+        "schema": {
+          "const": 1
+        },
         "vm_name": {
           "type": "string",
-          "description": "Logical VM identifier, e.g. W10-22H2 / W11-23H2 / W11-24H2.",
+          "description": "Release VM name, e.g. W10-22H2 / W11-23H2 / W11-24H2 (vm_matrix_run.ps1 -VmName, or the .vmx base name). The W10/W11 prefix must match windows_version.",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
         },
         "vm_snapshot": {
@@ -63,6 +96,16 @@
         "artifact_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "stub_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 of vm_matrix_run.ps1 -StubPath."
+        },
+        "source_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "vm_matrix_run.ps1 -SourceCommit (git rev-parse HEAD at build time)."
         },
         "windows_version": {
           "type": "string",
@@ -80,7 +123,11 @@
           "description": "Hours between defender_signature_date and evidence_captured_at. Must be < 48 to pass."
         },
         "defender_scan_verdict": {
-          "enum": ["clean", "found", "error"],
+          "enum": [
+            "clean",
+            "found",
+            "error"
+          ],
           "description": "clean = 0 detections. found = any detection. error = MpCmdRun non-zero without a detection list."
         },
         "defender_scan_output": {
@@ -88,7 +135,12 @@
           "description": "Raw stdout from MpCmdRun.exe (truncated to 64 KiB). Preserved verbatim."
         },
         "authenticode_status": {
-          "enum": ["Valid", "HashMismatch", "NotSigned", "UnknownError"],
+          "enum": [
+            "Valid",
+            "HashMismatch",
+            "NotSigned",
+            "UnknownError"
+          ],
           "description": "Get-AuthenticodeSignature.Status value."
         },
         "authenticode_signer": {
@@ -101,14 +153,18 @@
         },
         "launch_exit_code": {
           "type": "integer",
-          "description": "Process exit code after the artifact ran. 0 required to pass."
+          "description": "Process exit code after the artifact ran. 0 required to pass. -2 = killed at the launch timeout, -3 = could not start."
         },
         "launch_crash_dump_path": {
           "oneOf": [
-            { "type": "null" },
-            { "type": "string" }
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
           ],
-          "description": "Path to a WER minidump on the VM, null when no crash occurred."
+          "description": "Path to a WER minidump written after this launch started, null when none."
         },
         "launch_duration_ms": {
           "type": "integer",
@@ -118,7 +174,7 @@
         "evidence_captured_at": {
           "type": "string",
           "format": "date-time",
-          "description": "ISO-8601 UTC timestamp when this VM's evidence was written."
+          "description": "ISO-8601 UTC timestamp when this VM's evidence was written. Must be no older than the validator's evidence-age limit (default 336 h)."
         }
       }
     }

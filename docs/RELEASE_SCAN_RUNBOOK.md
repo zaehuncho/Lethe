@@ -2,37 +2,59 @@
 
 This runbook is the one `RELEASE_ENGINEERING_V2.md` §2.4 option C refers to.
 It produces the evidence that moves `release.clean_vm_matrix` from
-`unverified` to `proven`. It cannot be automated from the development
-machine: it needs three clean VMs, your signing certificate, and Defender
-running inside each guest.
+`unverified` to `proven`, then stages the release stub. Run it top to bottom.
+It needs three clean VMs, your signing certificate, and Defender running in
+each guest, so it cannot run on the development machine.
+
+The production gate accepts the matrix only if all of these hold:
+- it covers the stub being judged (`stub_sha256`);
+- the source has not changed since capture (`source_commit`; changes under
+  `release-evidence/`, `docs/` and `stub/prebuilt/` are allowed);
+- the evidence is at most 14 days old;
+- every guest reports a Windows build matching its W10/W11 name;
+- when you pass `--release-artifact`, it covers exactly that signed file.
 
 ## 1. Prerequisites (once)
 
 | Item | Requirement |
 |---|---|
-| VMs | `W10-22H2` (build 10.0.19045), `W11-23H2` (10.0.22631), `W11-24H2` (10.0.26100). Each is a fresh install with no third-party AV, Defender real-time and cloud protection on, and VMware Tools installed. |
-| Guest account | An administrator account that logs on automatically. `vmrun runProgramInGuest -interactive` needs a logged-on desktop. |
-| Snapshot | Take one snapshot per VM in that state, using the same name on all three (for example `clean-2026-11-16`). Refresh the Defender signatures before taking it, because evidence fails when the signatures are more than 48 h old at capture time. |
-| VM location | Keep `<name>.vmx` under `%USERPROFILE%\Documents\Virtual Machines` or `C:\Virtual Machines`. Pass the bare name (`W10-22H2`), never the .vmx path: the name is recorded as `vm_name`, and a path fails the schema, which marks the row `blocked`. |
-| Hyper-V instead | Enable the "Guest Service Interface" integration service. Expect one credential prompt per `Invoke-Command`, because the script has no `-Credential` parameter. |
+| VMs | `W10-22H2` (build 10.0.19045), `W11-23H2` (10.0.22631), `W11-24H2` (10.0.26100 or 26200). Each is a fresh install with no third-party AV, Defender real-time and cloud protection on, and VMware Tools installed. |
+| Guest account | An administrator that logs on automatically. `vmrun runProgramInGuest -interactive` needs a logged-on desktop. |
+| Snapshot | Refresh the Defender signatures, then take one snapshot per VM in that state, with the same name on all three (for example `clean-2026-11-16`). Evidence fails when the signatures are more than 48 h old at capture time. |
+| VM location | Put `<name>.vmx` under `%USERPROFILE%\Documents\Virtual Machines` or `C:\Virtual Machines` and pass the bare name. Alternatively pass the full `.vmx` path; the evidence then records the file's base name, or the value of `-VmName`. |
+| Hyper-V instead | Enable the "Guest Service Interface" integration service and pass `-Credential (Get-Credential)`. |
+| Host tools | VS 2022 x64, CMake, `uv` 0.11.29, `signtool` (Windows SDK). |
 
-## 2. Artifact
+## 2. Release commit, stub and signed artifact
 
-The matrix covers exactly one artifact, identified by SHA-256: the signed
-binary you will ship. It must exit with code 0 on its own when launched with
-no arguments. The VMware path waits without a timeout; the Hyper-V path kills
-the process after 300 s and records exit code -2.
+Use a clean checkout of the release commit. Build the stub with exactly the
+flags `tools/promote_stub.py` uses, so the stub you scan is byte-identical to
+the one promotion stages later. `build_stub.ps1` uses different flags and
+produces a different hash, so do not use it for this step.
 
 ```powershell
-$py = '.venv\Scripts\python.exe'                      # clean checkout, repo root
-$seed = '<64 hex digits; record it>'                  # virtualization needs 32 bytes
-.\stub\build_stub.ps1 -Clean -ShuffleSeed $seed
-& $py lethe.py --stub-path stub\build\Release\lethe_stub_x64.dll <App.exe> release\App.packed.exe
+git worktree add ..\lethe-release <release-commit>; cd ..\lethe-release
+uv sync --frozen --group dev
+$py     = '.venv\Scripts\python.exe'
+$commit = (git rev-parse HEAD).Trim()
+$seed   = '<64 hex digits; record it>'          # virtualization needs a 32-byte seed
+cmake -S stub -B .test-vm-stub -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON `
+  "-DPython3_EXECUTABLE=$((Resolve-Path $py).Path)" "-DDVM_SHUFFLE_SEED=$seed" `
+  "-DCMAKE_C_FLAGS=/W4 /WX /Brepro" "-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /Brepro" `
+  "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /Brepro" `
+  "-DCMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /Brepro"
+cmake --build .test-vm-stub --config Release --parallel 2
+$stub = (Resolve-Path .test-vm-stub\Release\lethe_stub_x64.dll).Path
+& $py lethe.py --stub-path $stub <App.exe> release\App.packed.exe
 signtool sign /fd SHA256 /tr <RFC3161 timestamp URL> /td SHA256 /a release\App.packed.exe
 signtool verify /pa /v release\App.packed.exe
 ```
 
-## 3. Capture, aggregate, validate
+The artifact must exit with code 0 on its own when launched with no
+arguments. Both capture paths kill it after `-LaunchTimeoutSec` (default 300)
+and record exit code -2.
+
+## 3. Capture each VM
 
 ```powershell
 $env:LETHE_VMWARE_VM_PASS    = '<VM encryption password>'  # only for encrypted VMs (W11 + vTPM)
@@ -43,45 +65,78 @@ $perVm    = Join-Path $PWD 'release-evidence\per-vm'
 foreach ($vm in 'W10-22H2','W11-23H2','W11-24H2') {
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\vm_matrix_run.ps1 `
         -TargetVm $vm -VmSnapshot clean-2026-11-16 -Artifact $artifact `
-        -EvidenceOut $perVm -Hypervisor vmware
+        -StubPath $stub -SourceCommit $commit -EvidenceOut $perVm -Hypervisor vmware
 }
-& $py scripts\vm_matrix_aggregate.py --inputs release-evidence\per-vm --output release-evidence\vm_matrix.json
-& $py scripts\vm_matrix_validate.py --matrix release-evidence\vm_matrix.json --required w10-22h2,w11-23h2,w11-24h2
-& $py tools\production_gate.py --scope all --format json
 Remove-Item Env:LETHE_VMWARE_VM_PASS, Env:LETHE_VMWARE_GUEST_USER, Env:LETHE_VMWARE_GUEST_PASS
 ```
 
-Run the aggregator from the repository root, or pass `--output`; its default
-output path is relative to the current directory.
+For Hyper-V, use `-Hypervisor hyperv -Credential (Get-Credential)` instead of
+the three environment variables.
 
-## 4. What "pass" looks like
+## 4. Aggregate and validate
 
-- Every `release-evidence\per-vm\<VM>.json` has `defender_scan_verdict: "clean"`,
+Run these from the repository root.
+
+```powershell
+& $py scripts\vm_matrix_aggregate.py --inputs release-evidence\per-vm --output release-evidence\vm_matrix.json
+& $py scripts\vm_matrix_validate.py --matrix release-evidence\vm_matrix.json `
+    --required w10-22h2,w11-23h2,w11-24h2 `
+    --expected-stub-sha256 (Get-FileHash $stub -Algorithm SHA256).Hash.ToLower() `
+    --expected-artifact-sha256 (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLower()
+```
+
+Pass looks like this:
+- The validator prints `vm_matrix_validate: PASS (artifact=<12 hex>..., vms=[W10-22H2, W11-23H2, W11-24H2])` and exits 0.
+- Each `per-vm\<VM>.json` has `defender_scan_verdict: "clean"`,
   `authenticode_status: "Valid"`, `authenticode_timestamp_valid: true`,
-  `launch_exit_code: 0`, `defender_signature_age_hours` from 0 to 48, and one
-  shared `artifact_sha256` equal to `Get-FileHash release\App.packed.exe`.
-- The validator prints `vm_matrix_validate: PASS (artifact=<12 hex>..., vms=[W10-22H2, W11-23H2, W11-24H2])`
-  and exits 0. Exit 1 lists failed criteria (the gate shows the row as `partial`),
-  2 means no file (`unverified`), and 3 means malformed (`blocked`).
-- `production_gate.py --scope all` no longer lists `release.clean_vm_matrix`.
-- If Defender is stopped in a guest, the verdict is `error` rather than
-  `clean`. Both capture paths now enforce this.
+  `launch_exit_code: 0`, `defender_signature_age_hours` from 0 to 48, and the
+  same `artifact_sha256`, `stub_sha256` and `source_commit`.
+- Exit 1 lists the failed criteria (the gate shows the row as `partial`), 2
+  means no file (`unverified`), and 3 means malformed (`blocked`). If Defender
+  is stopped in a guest, the verdict is `error`.
 
-## 5. Before stub promotion
+## 5. Commit the evidence (before promotion)
 
 `tools/promote_stub.py` requires a tree with no tracked or untracked changes,
-and it reads `release-evidence/vm_matrix.json` from that tree. Commit
-`release-evidence/` first, or the promotion run fails as "source tree is not
-clean" and never sees the matrix.
+and it reads `release-evidence/vm_matrix.json` from that tree. Commit only the
+evidence, on top of the release commit:
 
-## 6. Known limits of this evidence (not yet enforced by the gate)
+```powershell
+git add release-evidence
+git commit -m "release: clean-VM evidence for <version>"
+```
 
-- The matrix is bound to one artifact hash only. It records no stub hash and
-  no source commit, and the gate does not compare it with the release being
-  promoted. Any valid matrix, including a stale one, makes the row proven.
-- There is no freshness limit on `aggregated_at` or `evidence_captured_at`.
-  The 48 h limit applies to the Defender signatures at capture time.
-- `vm_name` is not checked against `windows_version` (for example, that `W11-24H2`
-  really reports build 26100).
-- The VMware path ignores `-LaunchTimeoutSec`, and it picks the newest crash dump
-  without filtering by time.
+The gate accepts this commit because only `release-evidence/` changed since
+`$commit`. Any other change after the capture, apart from `docs/` and the
+published `stub/prebuilt/`, requires a new capture.
+
+## 6. Stage the stub and check the gate
+
+From the same clean checkout, now at the evidence commit, use the same seed.
+The fresh build reproduces `$stub` byte for byte, which the gate checks
+against the matrix.
+
+```powershell
+$evidenceCommit = (git rev-parse HEAD).Trim()
+& $py tools\promote_stub.py --source-commit $evidenceCommit --shuffle-seed $seed --dry-run
+& $py tools\promote_stub.py --source-commit $evidenceCommit --shuffle-seed $seed --stage-dir .test-release-candidate
+```
+
+Staging succeeds only when every other row in the matrix is also proven (as
+of this round, `virtualization.selected_functions` and
+`hardening.runtime_layers` are still open). Review
+`.test-release-candidate\lethe_stub_x64.dll`, its `.manifest.json` and
+`evidence\`. Then publish both files into `stub\prebuilt\` in a reviewed
+commit. After publishing, this command should list neither
+`provenance.fresh_native_stub` nor `release.clean_vm_matrix`:
+
+```powershell
+& $py tools\production_gate.py --scope all --release-artifact release\App.packed.exe
+```
+
+## 7. Limits of this evidence
+
+- The 14-day freshness limit (`--vm-matrix-max-evidence-age-hours`) applies to
+  the capture time. The 48 h limit applies only to the Defender signatures.
+- Exit code 0 shows the artifact ran on each Windows build. It is not a
+  functional test of the application.
