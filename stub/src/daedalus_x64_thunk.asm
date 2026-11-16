@@ -6,6 +6,11 @@
 ;   call daedalus_x64_enter_common
 ;   jmp  SHORT resume            ; exact two-byte instruction
 ;   dq   OFFSET descriptor       ; read through return_address + 2
+; resume: status 0 = return (add rsp,40; ret); 1 = fail fast; 2 = tail jump:
+;   the bridge left the target VA in the function's own home slot
+;   [entry RSP + 8]; the shim tears its frame down and, outside its unwind
+;   range, executes `jmp qword ptr [rsp + 8]` with every register and the
+;   stack exactly as the original `jmp` would leave them.
 ;
 ; At common entry the original target-function RSP is 48 bytes above RSP:
 ; return-to-shim (8) + shadow (32) + saved RFLAGS (8). The bridge captures all
@@ -84,9 +89,10 @@ CTX_R15             EQU CTX + 120
 CTX_RFLAGS          EQU CTX + 128
 CTX_XMM             EQU CTX + 136       ; XMM0..XMM5, 16 bytes each
 CTX_VM_STATE        EQU CTX + 232
-CTX_UNWIND_SLOTS    EQU CTX + 240       ; DaedalusX64Context is 248 bytes
+CTX_UNWIND_SLOTS    EQU CTX + 240
+CTX_TAIL_TARGET     EQU CTX + 248       ; DaedalusX64Context is 256 bytes
 
-SAVE_RBX            EQU CTX + 248
+SAVE_RBX            EQU CTX + 256
 SAVE_RBP            EQU SAVE_RBX + 8
 SAVE_RSI            EQU SAVE_RBX + 16
 SAVE_RDI            EQU SAVE_RBX + 24
@@ -104,7 +110,7 @@ U_R13               EQU U_RBX + 40
 U_R14               EQU U_RBX + 48
 U_R15               EQU U_RBX + 56
 MACHFRAME           EQU U_RBX + 64      ; RIP, CS, EFLAGS, RSP, SS
-PRIVATE_SIZE        EQU MACHFRAME + 40 + 8
+PRIVATE_SIZE        EQU MACHFRAME + 40 + 16
 FRAME_SIZE          EQU PRIVATE_SIZE + GUEST_RESERVE
 
 IF (FRAME_SIZE MOD 16) NE 8
@@ -121,6 +127,7 @@ COMMON_RETURN       EQU FRAME_SIZE
 SHIM_STATUS         EQU FRAME_SIZE + 8
 SHIM_SAVED_RFLAGS   EQU FRAME_SIZE + 40
 ORIGINAL_ENTRY_RSP  EQU FRAME_SIZE + 48
+CALLER_HOME_SLOT    EQU FRAME_SIZE + 56 ; the function's own rcx home slot
 
 GUARD_FRAME         EQU 56              ; run_guarded: shadow, arg5, context
 GUARD_CONTEXT       EQU 40              ; == DVM_X64_GUARD_CONTEXT_OFFSET
@@ -222,6 +229,16 @@ dvm_check_result:
     jne     dvm_enter_failed
 
     mov     DWORD PTR [rsp + SHIM_STATUS], 0
+    ; A tail jump: the frame is torn down (guest RSP == entry RSP), so the
+    ; target goes into the function's own home slot -- caller-allocated space
+    ; the function and its tail callee own, whose contents are undefined at a
+    ; callee's entry -- and status 2 tells the shim to `jmp [rsp+8]` once its
+    ; frame is gone. Every register is restored exactly as for a return.
+    mov     rax, [rsp + CTX_TAIL_TARGET]
+    test    rax, rax
+    jz      dvm_restore_context
+    mov     [rsp + CALLER_HOME_SLOT], rax
+    mov     DWORD PTR [rsp + SHIM_STATUS], 2
     jmp     dvm_restore_context
 
 dvm_enter_failed:

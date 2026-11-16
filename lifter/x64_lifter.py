@@ -89,7 +89,10 @@ GUEST_RIP = IMAGE_BASE + 8
 # `gs:[disp]` operands (TLS pointer, thread-safe statics) address exactly what
 # the CPU would.
 GS_BASE = GUEST_RIP + 8
-LOCALS_NEEDED = GS_BASE + 8
+# VA a top-level tail jump leaves to (0 = ordinary return). The bridge hands it
+# to the entry shim, which performs the real `jmp` after the frame is gone.
+TAIL_TARGET = GS_BASE + 8
+LOCALS_NEEDED = TAIL_TARGET + 8
 
 MASK64 = (1 << 64) - 1
 SIGN64 = 63
@@ -181,6 +184,10 @@ class InternalCallAnalysis:
     published_fault_rvas: tuple[int, ...] = ()
     # Instructions unreachable from the entry; lifted as a fail-fast HALT.
     dead_rvas: tuple[int, ...] = ()
+    # Top-level tail jumps leaving the extent: (jmp RVA, kind, target RVA) with
+    # kind "direct" (target is the callee) or "rip_memory" (target is the
+    # 64-bit pointer slot read at execution time, e.g. an IAT entry).
+    tail_exits: tuple[tuple[int, str, int], ...] = ()
 
 
 class _Asm:
@@ -1688,6 +1695,21 @@ class _Lifter:
         self.rd_local(IMAGE_BASE); self.push_imm(site.return_rva); self.a("add")
         self.a(f"call_import {site.window_qwords}")
 
+    def _tail_exit(self, kind: str, target_rva: int) -> None:
+        """Leave through a top-level tail jump: publish the target VA in
+        TAIL_TARGET and HALT like a top-level RET. The analysis proved the
+        frame is torn down (guest RSP == entry RSP) and no internal call is
+        active; the entry shim performs the `jmp` with every register and the
+        stack exactly as the native jump would see them."""
+        self.a(f"local_addr {TAIL_TARGET}")
+        self.rd_local(IMAGE_BASE); self.push_imm(target_rva); self.a("add")
+        if kind == "rip_memory":
+            self.a("load64")
+        elif kind != "direct":
+            raise LiftUnsupported(f"unknown tail-exit kind {kind!r}")
+        self.a("store64")
+        self._top_level_ret()
+
     def _top_level_ret(self) -> None:
         """Leave the physical caller return for the generated native thunk."""
         depth_ok = self._new_label()
@@ -1710,6 +1732,7 @@ class _Lifter:
         external_by_ip = {site.rva: site for site in call_analysis.external_calls}
         fault_padding = frozenset(call_analysis.fault_padding_rvas)
         dead = frozenset(call_analysis.dead_rvas)
+        tail_exits = {ip: (kind, target) for ip, kind, target in call_analysis.tail_exits}
         for instr in instructions:
             self.a.label(_lbl(instr.ip))
             m = instr.mnemonic
@@ -1816,6 +1839,8 @@ class _Lifter:
                 # The analysis rejected every reachable INT3 that is not
                 # no-return call padding; the rest are never executed.
                 self._emit_fault()
+            elif m == Mnemonic.JMP and instr.ip in tail_exits:
+                self._tail_exit(*tail_exits[instr.ip])
             elif m == Mnemonic.JMP:
                 self.a(f"jmp {_lbl(self._branch_target(instr))}")
             elif m in _CC:
@@ -1964,8 +1989,19 @@ def _compute_flag_liveness(instructions, base: int, end: int) -> dict[int, set[s
     live_in = {instr.ip: set() for instr in instructions}
     live_out = {instr.ip: set() for instr in instructions}
 
-    for instr in instructions:
+    def leaves(instr) -> bool:
+        # RET, a tail jump out of the extent, or the last instruction: the
+        # flags are observable afterwards (the oracle compares them).
         if instr.mnemonic == Mnemonic.RET or instr.ip + instr.len == end:
+            return True
+        if instr.mnemonic == Mnemonic.JMP:
+            if instr.op_kind(0) != OpKind.NEAR_BRANCH64:
+                return True
+            return not base <= instr.near_branch_target < end
+        return False
+
+    for instr in instructions:
+        if leaves(instr):
             live_out[instr.ip] = set(ALL_FLAGS)
 
     changed = True
@@ -1976,7 +2012,7 @@ def _compute_flag_liveness(instructions, base: int, end: int) -> dict[int, set[s
             new_out = set()
             for s in succs[ip]:
                 new_out |= live_in[s]
-            if instr.mnemonic == Mnemonic.RET or instr.ip + instr.len == end:
+            if leaves(instr):
                 new_out |= ALL_FLAGS
             new_in = (new_out - kill[ip]) | gen[ip]
             if new_out != live_out[ip] or new_in != live_in[ip]:
@@ -2055,6 +2091,14 @@ def is_closed_terminator(instruction, previous=None) -> bool:
                      and previous.flow_control == FlowControl.UNCONDITIONAL_BRANCH))):
         # Alignment INT3 after a terminator: unreachable by fall-through. The
         # lift rejects it if any branch reaches it.
+        return True
+    if (instruction.mnemonic == Mnemonic.JMP
+            and instruction.op_count == 1
+            and instruction.op_kind(0) == OpKind.MEMORY
+            and instruction.memory_base == Register.RIP
+            and instruction.memory_index == Register.NONE):
+        # `jmp qword ptr [rip+slot]`: a tail call through an image pointer
+        # slot (IAT); the analysis validates the slot.
         return True
     return (
         instruction.mnemonic == Mnemonic.JMP
@@ -2300,6 +2344,38 @@ def _external_call_kind(instruction, base: int, end: int):
     raise LiftUnsupported(f"indirect / non-near call at 0x{instruction.ip:X}")
 
 
+def _tail_exit_kind(instruction, base: int, end: int):
+    """(kind, target_rva) for a JMP that leaves the extent -- a direct `jmp
+    rel` to another function ("direct") or `jmp qword ptr [rip+disp]` through
+    an image pointer slot ("rip_memory") -- else None (an in-extent jump, or a
+    form the analysis rejects as indirect)."""
+    if instruction.mnemonic != Mnemonic.JMP:
+        return None
+    kind0 = instruction.op_kind(0)
+    if kind0 == OpKind.NEAR_BRANCH64:
+        target = instruction.near_branch_target
+        if base <= target < end:
+            return None
+        if not 0 < target < (1 << 32):
+            raise LiftUnsupported(
+                f"jump target 0x{target:X} at 0x{instruction.ip:X} is not an image RVA"
+            )
+        return "direct", target
+    if (kind0 == OpKind.MEMORY
+            and instruction.memory_base == Register.RIP
+            and instruction.memory_index == Register.NONE
+            and instruction.segment_prefix == Register.NONE
+            and int(MemorySizeExt.size(instruction.memory_size)) == 8):
+        slot = instruction.memory_displacement & MASK64
+        if base <= slot < end or not 0 < slot < (1 << 32):
+            raise LiftUnsupported(
+                f"jump pointer slot 0x{slot:X} at 0x{instruction.ip:X} is not an "
+                "image RVA outside the extent"
+            )
+        return "rip_memory", slot
+    return None
+
+
 def _analyze_internal_calls(
     instructions, base: int, end: int, *, strict_frame: bool = False,
     stack_limit: int = GUEST_STACK_BYTES,
@@ -2352,6 +2428,7 @@ def _analyze_internal_calls(
     visited = set()
     return_modes: dict[int, set[str]] = {}
     windows: dict[int, int] = {}
+    tails: dict[int, tuple[str, int]] = {}
     fault_padding = set()
     max_depth = 0
     deepest_seen = 0
@@ -2446,6 +2523,17 @@ def _analyze_internal_calls(
                     f"int3 at 0x{ip:X} is reachable and is not no-return call padding"
                 )
             fault_padding.add(ip)
+        elif mnemonic == Mnemonic.JMP and _tail_exit_kind(instruction, base, end):
+            kind, target = _tail_exit_kind(instruction, base, end)
+            if return_stack:
+                raise LiftUnsupported(
+                    f"tail jump at 0x{ip:X} inside an internal call is not modeled"
+                )
+            if rsp is None or (strict_frame and rsp != 0):
+                raise LiftUnsupported(
+                    f"tail jump at 0x{ip:X} sees an unbalanced stack frame"
+                )
+            tails[ip] = (kind, target)
         elif mnemonic == Mnemonic.JMP:
             pending.append(
                 (direct_target(instruction, "branch"), return_stack, call_entries, rsp, aliases)
@@ -2522,6 +2610,7 @@ def _analyze_internal_calls(
             if _may_fault(instruction) and instruction.ip not in dead
         ),
         dead_rvas=tuple(sorted(dead)),
+        tail_exits=tuple((ip, *tails[ip]) for ip in sorted(tails)),
     )
 
 

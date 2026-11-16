@@ -888,6 +888,15 @@ def _decode_exact(spec: FunctionSpec, code: bytes):
             f"decoder consumed 0x{cursor - spec.rva:X} bytes, expected 0x{spec.size:X}",
         )
     for instruction in instructions:
+        if instruction.mnemonic == Mnemonic.JMP:
+            # Top-level tail exit (validated by the lift and by the
+            # direct-control proof's tail-exit approvals).
+            try:
+                if x64_lifter._tail_exit_kind(
+                        instruction, spec.rva, spec.rva + spec.size):
+                    continue
+            except x64_lifter.LiftUnsupported as exc:
+                raise FunctionRejected(spec, str(exc)) from exc
         if instruction.mnemonic == Mnemonic.JMP or instruction.mnemonic in x64_lifter._CC:
             if instruction.op_kind(0) != OpKind.NEAR_BRANCH64:
                 raise FunctionRejected(spec, "indirect or non-near branch")
@@ -1295,8 +1304,10 @@ def compile_virtualization_manifest(
             image_base_field_offset = 16
         data_cursor = descriptor_offset + len(descriptor_data)
 
-        end_rva = thunk_rva + win64_thunk.THUNK_CODE_SIZE
-        if end_rva > _RVA_LIMIT:
+        # The record stops before the shim's final tail `jmp [rsp+8]`, which
+        # must unwind as a leaf (win64_thunk.THUNK_UNWIND_END_OFFSET).
+        end_rva = thunk_rva + win64_thunk.THUNK_UNWIND_END_OFFSET
+        if thunk_rva + win64_thunk.THUNK_CODE_SIZE > _RVA_LIMIT:
             raise VirtualizationPlanError(
                 "generated text output has an invalid RVA range"
             )

@@ -564,6 +564,18 @@ def _strict_decode(
             None,
         )
     for instruction in instructions:
+        if instruction.mnemonic == Mnemonic.JMP:
+            # A top-level tail jump to another function (direct, or through
+            # an image pointer slot): the lift proves the frame is torn down
+            # and the direct-control proof requires an approved target.
+            try:
+                if x64_lifter._tail_exit_kind(instruction, rva, rva + len(code)):
+                    continue
+            except x64_lifter.LiftUnsupported as exc:
+                return (
+                    instructions, str(exc),
+                    UnsupportedInstruction(instruction.ip, str(instruction)),
+                )
         if instruction.mnemonic == Mnemonic.JMP or instruction.mnemonic in x64_lifter._CC:
             if instruction.op_kind(0) != OpKind.NEAR_BRANCH64:
                 return (

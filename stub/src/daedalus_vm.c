@@ -1342,6 +1342,7 @@ static void dvm_x64_import(DaedalusVM *vm,
     /* Windows x64 user mode: the GS segment base is the thread's TEB. */
     dvm_x64_local_write(vm, DVM_X64_LOCAL_GS_BASE,
                         (uint64_t)(uintptr_t)NtCurrentTeb());
+    dvm_x64_local_write(vm, DVM_X64_LOCAL_TAIL_TARGET, 0);
     for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
         vm->x64_xmm[i] = context->xmm[i];
     vm->x64_callouts = 1;
@@ -1480,6 +1481,7 @@ static void dvm_x64_export(const DaedalusVM *vm,
     context->rflags = flags;
     for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
         context->xmm[i] = vm->x64_xmm[i];
+    context->tail_target = dvm_x64_local_read(vm, DVM_X64_LOCAL_TAIL_TARGET);
 }
 
 int daedalus_vm_exec_x64(const uint8_t *program, uint32_t program_size,

@@ -84,7 +84,10 @@ extern "C" {
  * the lifted code before that access; 0 = none yet) and the GS base (TEB). */
 #define DVM_X64_LOCAL_GUEST_RIP 512
 #define DVM_X64_LOCAL_GS_BASE  520
-#define DVM_X64_LOCALS_REQUIRED 528
+/* VA a top-level tail jump leaves to (0 = ordinary return); exported into
+ * DaedalusX64Context.tail_target for the entry shim to jump to. */
+#define DVM_X64_LOCAL_TAIL_TARGET 528
+#define DVM_X64_LOCALS_REQUIRED 536
 
 #define DVM_X64_RFLAGS_CF (UINT64_C(1) << 0)
 #define DVM_X64_RFLAGS_PF (UINT64_C(1) << 2)
@@ -125,6 +128,9 @@ typedef struct DaedalusX64Context {
      * unwinder continues in the original function frame at the faulting IP. */
     uint64_t vm_state;
     uint64_t unwind_slots;
+    /* Out: nonzero when the function left through a tail jump; the common
+     * bridge stores it in the caller's home slot and the entry shim jumps. */
+    uint64_t tail_target;
 } DaedalusX64Context;
 
 #define DVM_X64_UNWIND_SLOT_COUNT 13u      /* 8 nonvolatiles + 5-qword machine frame */
@@ -169,7 +175,7 @@ int daedalus_x64_callout(DaedalusX64Callout *frame);
 #define DVM_X64_DESCRIPTOR_SIZE    24u
 #define DVM_X64_PAGED_DESCRIPTOR_VERSION 4u
 #define DVM_X64_PAGED_DESCRIPTOR_SIZE    40u
-#define DVM_X64_CONTEXT_SIZE       248u
+#define DVM_X64_CONTEXT_SIZE       256u
 
 typedef struct DaedalusX64Descriptor {
     uint32_t version;

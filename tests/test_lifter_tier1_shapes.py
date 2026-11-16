@@ -303,7 +303,7 @@ def test_code_address_inside_the_extent_is_rejected_in_production(source) -> Non
 def test_locals_layout_matches_runtime_header() -> None:
     header = (ROOT / "stub/src/daedalus_vm.h").read_text(encoding="utf-8")
     assert lifter.GUEST_RIP == 512 and lifter.GS_BASE == 520
-    assert lifter.LOCALS_NEEDED == 528
+    assert lifter.LOCALS_NEEDED == 536
     assert "#define DVM_X64_LOCAL_GUEST_RIP 512" in header
     assert "#define DVM_X64_LOCAL_GS_BASE  520" in header
-    assert "#define DVM_X64_LOCALS_REQUIRED 528" in header
+    assert "#define DVM_X64_LOCALS_REQUIRED 536" in header

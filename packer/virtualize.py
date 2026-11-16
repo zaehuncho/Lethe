@@ -606,7 +606,11 @@ def _validate_function_artifacts(
             raise _fail(f"function {function.name!r} descriptor ABI is invalid")
     if function.unwind.unwind_info != win64_thunk.THUNK_UNWIND_INFO:
         raise _fail(f"function {function.name!r} unwind ABI is invalid")
-    if function.unwind.begin_rva != generated.rva or function.unwind.end_rva != generated.rva + generated.size:
+    if (
+        function.unwind.begin_rva != generated.rva
+        or function.unwind.end_rva
+        != generated.rva + win64_thunk.THUNK_UNWIND_END_OFFSET
+    ):
         raise _fail(f"function {function.name!r} unwind range is invalid")
 
     patch = function.target_entry_patch

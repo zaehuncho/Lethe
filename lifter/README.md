@@ -143,10 +143,22 @@ else + a **differential oracle** that proves every lift correct.
   - **Handler-bearing functions** pass `lifter/exception_policy.py` (resume-free
     handlers only; EXCEPTION_FRAME_DESIGN.md §11.4). In production a
     RIP-relative operand pointing into the selected extent is rejected.
+  - **Tail jumps.** A top-level `jmp rel` out of the extent or `jmp qword ptr
+    [rip+slot]` (IAT tail call) with the frame torn down (proven RSP == entry
+    RSP, no internal call active) lifts to: TAIL_TARGET (local 528) = target
+    VA, then HALT 0. The bridge stores the target in the function's own home
+    slot and returns status 2; the entry shim (now 56 bytes) does `add rsp,40`
+    and `jmp qword ptr [rsp+8]`, the latter outside its RUNTIME_FUNCTION so it
+    unwinds as a leaf. Production packing requires an approved edge for a
+    direct tail exit whose target is a decoded runtime entry or a pdata-less
+    forwarding stub (`jmp rel` chain or import thunk). Oracle:
+    `oracle.check_function_exits`; native: call-out harness cases fg-fj and the
+    packed EH corpus (`vm_tail`, `vm_tail_import`).
 
 Still **bails** (left native — correctness over coverage): indirect
 (`call reg`, `call [reg]`), recursive, over-depth, or context-ambiguous
-`call`/`ret` graphs; any JMP leaving the extent (tail calls); `ret imm16`;
+`call`/`ret` graphs; conditional jumps leaving the extent (chained
+fragments) and tail jumps from inside an internal call; `ret imm16`;
 64-bit `div`/`idiv`; LOCK/atomic memory forms; segment memory other than
 `gs:[disp32]`; SIMD/x87; string ops; stack frames deeper than 0x800 bytes or
 with dynamic RSP; handlers that can resume inside the function (catch,

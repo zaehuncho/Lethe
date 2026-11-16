@@ -40,10 +40,13 @@ def _c_bytes(blob: bytes) -> str:
 
 def test_native_local_capacity_guard_matches_lifter_scratch_extent() -> None:
     header = (ROOT / "stub/src/daedalus_vm.h").read_text(encoding="utf-8")
-    # 512 + GUEST_RIP (512) + GS_BASE (520): the published faulting-IP and the
-    # TEB base used by gs:-relative operands.
-    assert lifter.LOCALS_NEEDED == 528
-    assert "#define DVM_X64_LOCALS_REQUIRED 528" in header
+    # 512 + GUEST_RIP (512) + GS_BASE (520) + TAIL_TARGET (528): the published
+    # faulting IP, the TEB base used by gs:-relative operands, and the VA a
+    # top-level tail jump leaves to.
+    assert lifter.LOCALS_NEEDED == 536
+    assert lifter.TAIL_TARGET == 528
+    assert "#define DVM_X64_LOCALS_REQUIRED 536" in header
+    assert "#define DVM_X64_LOCAL_TAIL_TARGET 528" in header
     assert "#define DVM_X64_LOCAL_PF       232" in header
     assert "#define DVM_X64_LOCAL_IMAGE_BASE 504" in header
 

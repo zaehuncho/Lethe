@@ -152,11 +152,14 @@ def test_valid_local_branch_leaf_emits_complete_manifest() -> None:
     assert generated.size == win64_thunk.THUNK_CODE_SIZE
     assert function.cfg_target_rvas == (generated.rva,)
     assert function.unwind.unwind_info == win64_thunk.THUNK_UNWIND_INFO
+    # The record stops before the shim's final tail `jmp [rsp+8]`, which
+    # unwinds as a leaf (the frame is gone there).
     assert struct.unpack("<III", function.unwind.runtime_function) == (
         generated.rva,
-        generated.rva + generated.size,
+        generated.rva + win64_thunk.THUNK_UNWIND_END_OFFSET,
         function.unwind.unwind_info_rva,
     )
+    assert win64_thunk.THUNK_UNWIND_END_OFFSET < generated.size
     assert function.unwind.runtime_function_rva == (
         manifest.exception_table.generated[0].record_rva
     )

@@ -791,11 +791,48 @@ def _validate_acknowledgements(
     return tuple(sorted(normalized))
 
 
+def _forwarding_stub_checker(sections, decoded_entries: frozenset[int]):
+    """A tail target without its own runtime record is accepted only when it
+    is a pdata-less forwarding stub: a single `jmp rel` (chains of up to four)
+    ending at a decoded runtime-range entry, or `jmp qword ptr [rip+disp]`
+    (an import thunk). Linker-generated `operator delete` / CRT forwarders
+    have exactly this shape."""
+
+    def instruction_at(rva: int):
+        for size in (6, 5, 2):
+            try:
+                code = _read_executable(sections, rva, size, f"tail target 0x{rva:X}")
+            except DirectControlFlowError:
+                continue
+            instruction = next(iter(Decoder(64, code, ip=rva)))
+            if instruction.code != 0 and instruction.len <= len(code):
+                return instruction
+        return None
+
+    def check(target: int) -> bool:
+        for _ in range(4):
+            if target in decoded_entries:
+                return True
+            instruction = instruction_at(target)
+            if instruction is None or instruction.mnemonic != Mnemonic.JMP:
+                return False
+            if instruction.op_kind(0) in _NEAR_BRANCH_KINDS:
+                target = instruction.near_branch_target
+                continue
+            return (instruction.op_kind(0) == OpKind.MEMORY
+                    and instruction.memory_base == Register.RIP
+                    and instruction.memory_index == Register.NONE)
+        return False
+
+    return check
+
+
 def _reachable_selected(
     spec: SelectedFunctionRange,
     decoded: _RuntimeDecode,
     policy: TailExitPolicy,
     decoded_entries: frozenset[int],
+    forwarding_stub=None,
 ) -> tuple[frozenset[int], tuple[TailExitApproval, ...]]:
     instruction_by_rva = {instruction.ip: instruction for instruction in decoded.instructions}
     previous_by_rva = {
@@ -847,7 +884,8 @@ def _reachable_selected(
                     f"selected function {spec.name!r} has unapproved direct tail exit "
                     f"at RVA 0x{instruction.ip:X} to RVA 0x{target:X}"
                 )
-            if target not in decoded_entries:
+            if target not in decoded_entries and not (
+                    forwarding_stub is not None and forwarding_stub(target)):
                 raise DirectControlFlowError(
                     f"approved tail exit for {spec.name!r} does not target a known "
                     "decoded range entry"
@@ -992,9 +1030,11 @@ def analyze_direct_control_flow(
     selected_reachable = {}
     selected_flows = []
     used_approvals = set()
+    forwarding_stub = _forwarding_stub_checker(sections, decoded_entries)
     for spec in selected:
         reachable, approvals = _reachable_selected(
-            spec, decoded_by_begin[spec.rva], tail_exit_policy, decoded_entries
+            spec, decoded_by_begin[spec.rva], tail_exit_policy, decoded_entries,
+            forwarding_stub,
         )
         selected_reachable[spec.rva] = reachable
         used_approvals.update(approvals)

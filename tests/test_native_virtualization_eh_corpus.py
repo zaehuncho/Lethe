@@ -37,6 +37,7 @@ import test_native_virtualization_corpus as corpus  # noqa: E402
 from daedalus import shuffle_opcodes  # noqa: E402
 from lifter import (  # noqa: E402
     direct_control_flow, exception_policy, function_discovery, virtualization_plan,
+    x64_lifter,
 )
 from packer import orchestrator, pe_analyze, virtualize  # noqa: E402
 
@@ -47,7 +48,8 @@ _EXPECTED_STDOUT = (
     b"104,43,204,43,104,204,900,-1,"
     b"10,11,12,41,10,13,14,-1,"
     b"20,4,21,22,20,20,23,24,-2,"
-    b"1,1,77,2,end\r\n"
+    b"1,1,77,2,"
+    b"9,12,94,116,11,end\r\n"
 )
 
 # Selected function -> the language handler the policy must identify.
@@ -60,6 +62,9 @@ _SELECTED = {
     "vm_finally_raise": "__C_specific_handler",
 }
 _REJECTED = {"?vm_try_catch@@YAHH@Z": "try-block map"}
+# Tail calls (no language handler): a direct `jmp` to another function, which
+# production packing accepts only with an approved edge, and `jmp [__imp_..]`.
+_TAIL_CALLS = {"vm_tail": "direct", "vm_tail_import": "rip_memory"}
 
 _FIXTURE_CPP = r"""
 // /EHsc: synchronous C++ exceptions through virtualized frames.
@@ -190,6 +195,25 @@ __declspec(dllexport, noinline) int vm_try_catch(int value)
     }
 }
 
+__declspec(noinline) int tail_target(int a, int b)
+{
+    note(a);
+    return a * 7 + b;
+}
+
+// Tail calls: a direct `jmp` to another function and `jmp [__imp_...]`.
+extern "C" __declspec(dllexport, noinline) int vm_tail(int a, int b)
+{
+    note(b);
+    return tail_target(a * 3, b + 1);
+}
+
+extern "C" __declspec(dllexport, noinline) int vm_tail_import(const char *text)
+{
+    note(text[0]);
+    return lstrlenA(text);
+}
+
 static int call_gs_plain(const char *text, int value)
 {
     __try {
@@ -237,6 +261,8 @@ int main(void)
     note(call_finally_raise(0));
     note(vm_try_catch(1));
     note(vm_try_catch(0));
+    note(vm_tail(4, 9));
+    note(vm_tail_import("tail-import"));
     for (int index = 0; index < g_count; ++index) {
         printf("%d,", g_log[index]);
     }
@@ -396,7 +422,23 @@ def _select(parsed: pe_analyze.ParsedPE):
         specs.append(
             virtualization_plan.FunctionSpec(name, candidate.rva, candidate.size)
         )
-    return tuple(specs)
+    approvals = []
+    for name, kind in _TAIL_CALLS.items():
+        candidate = by_name[name]
+        assert candidate.liftable, (name, candidate.rejection_reason)
+        code = function_discovery._read_executable(
+            sections, candidate.rva, candidate.size, name)
+        analysis = x64_lifter.analyze_internal_calls(code, base=candidate.rva)
+        (jmp_rva, tail_kind, target), = analysis.tail_exits
+        assert tail_kind == kind
+        if kind == "direct":
+            approvals.append(orchestrator.VirtualizationTailExitApproval(
+                candidate.rva, jmp_rva, target,
+                "first-party corpus: tail call to tail_target"))
+        specs.append(
+            virtualization_plan.FunctionSpec(name, candidate.rva, candidate.size)
+        )
+    return tuple(specs), tuple(approvals)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native loader is Windows-only")
@@ -419,9 +461,15 @@ def test_exceptions_through_virtualized_frames_match_original(monkeypatch) -> No
         assert original_run.stdout == _EXPECTED_STDOUT
 
         parsed = pe_analyze.analyze_pe(str(source))
-        specs = _select(parsed)
+        specs, tail_approvals = _select(parsed)
         proof = direct_control_flow.analyze_direct_control_flow(
-            parsed, specs, production=False
+            parsed, specs, production=False,
+            tail_exit_policy=direct_control_flow.TailExitPolicy(tuple(
+                direct_control_flow.TailExitApproval(
+                    item.function_rva, item.instruction_rva, item.target_rva,
+                    item.rationale)
+                for item in tail_approvals
+            )),
         )
         gap_acknowledgements = tuple(
             orchestrator.VirtualizationGapAcknowledgement(
@@ -465,6 +513,7 @@ def test_exceptions_through_virtualized_frames_match_original(monkeypatch) -> No
                     for spec in specs
                 ),
                 virtualization_gap_acknowledgements=gap_acknowledgements,
+                virtualization_tail_exit_approvals=tail_approvals,
                 acknowledge_unproven_indirect_targets=True,
             ),
             progress.append,

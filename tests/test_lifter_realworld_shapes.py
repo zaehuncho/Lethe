@@ -138,10 +138,22 @@ def test_alignment_int3_after_final_ret_closes_the_extent() -> None:
         )
 
 
-def test_terminal_jmp_leaving_the_extent_still_rejected() -> None:
-    # A tail jump to another function: target is outside this extent.
-    _validators_reject(_asm("xor eax, eax; nop; jmp 0x9000"),
+def test_terminal_jmp_leaving_the_extent_is_a_proven_tail_exit() -> None:
+    # A tail jump to another function closes the extent; the lift proves it is
+    # top-level with the frame torn down (tests/test_lifter_tail_exits.py),
+    # and production packing additionally needs an approved, decoded target.
+    code = _asm("xor eax, eax; nop; jmp 0x9000")
+    _validators_accept(code)
+    L.lift_function(code, base=_CODE_RVA, strict_frame=True)
+    with pytest.raises(L.LiftUnsupported, match="unbalanced"):
+        L.lift_function(_asm("push rbx; jmp 0x9000"), base=_CODE_RVA,
+                        strict_frame=True)
+    # A conditional jump leaving the extent is still not modeled.
+    _validators_reject(_asm("test ecx, ecx; jz 0x9000; ret"),
                        "not an instruction boundary")
+
+
+def test_terminal_jmp_into_an_instruction_still_rejected() -> None:
     # A terminal jump into the middle of an instruction.
     _validators_reject(bytes.fromhex("48B80102030405060708" "EBF6"),
                        "not an instruction boundary")
