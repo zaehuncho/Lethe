@@ -2,9 +2,9 @@
 """Write the input files for the CTest-registered native stub harnesses.
 
 CTest runs this as a setup fixture (see stub/CMakeLists.txt). The vectors come
-from the same generators the pytest suite uses (tests/test_bytecode_pages.py and
-tests/test_stub_crypto_native.py), so CTest and pytest exercise identical
-inputs. Needs the locked dev environment (cryptography, pytest importable).
+from the same generators the pytest suite uses (tests/test_bytecode_pages.py,
+tests/test_stub_crypto_native.py and tests/test_stub_inflate_native.py), so
+CTest and pytest exercise identical inputs. Needs the locked dev environment (cryptography, pytest importable).
 
     python stub/tests/gen_ctest_vectors.py --out <dir>
 """
@@ -31,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import test_bytecode_pages as pages_tests
         import test_stub_crypto_native as crypto_tests
+        import test_stub_inflate_native as inflate_tests
         from packer import bytecode_pages
     except ImportError as exc:
         print(f"gen_ctest_vectors: the locked dev environment is required: {exc}",
@@ -53,7 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         salt=pages_tests.SALT,
     ))
     (out / "crypto.kat").write_bytes(crypto_tests._vectors())
-    print(f"gen_ctest_vectors: wrote 4 vector files to {out}")
+    (out / "inflate.vec").write_bytes(inflate_tests._inflate_vectors())
+    print(f"gen_ctest_vectors: wrote 5 vector files to {out}")
     return 0
 
 

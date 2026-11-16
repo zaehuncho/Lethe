@@ -34,6 +34,13 @@ target_include_directories(lethe_stub_x64 PRIVATE src)
 target_link_libraries(lethe_stub_x64 PRIVATE kernel32 bcrypt)
 target_compile_definitions(lethe_stub_x64 PRIVATE DVM_PAGED_RUNTIME)
 
+# Vendored libdeflate decompressor sources (used by the stub below and a test).
+set(_lethe_libdeflate_sources
+    src/libdeflate/lib/deflate_decompress.c
+    src/libdeflate/lib/zlib_decompress.c
+    src/libdeflate/lib/adler32.c
+    src/libdeflate/lib/x86/cpu_features.c)
+
 if(BUILD_TESTING)
     add_executable(LetheMetadataAADTest
         tests/metadata_aad_test.c
@@ -118,6 +125,19 @@ if(BUILD_TESTING)
         endforeach()
         target_compile_definitions(LetheCryptoKat_portable PRIVATE
             LETHE_CRYPTO_FORCE_PORTABLE)
+
+        # Loader inflate (libdeflate) vs miniz, differential (tests/test_stub_inflate_native.py).
+        add_executable(LetheInflateDiffTest tests/inflate_diff_test.c src/lethe_inflate.c
+            src/miniz.c ${_lethe_libdeflate_sources})
+        target_include_directories(LetheInflateDiffTest PRIVATE src)
+        target_compile_definitions(LetheInflateDiffTest PRIVATE ${_lethe_test_defs}
+            _CRT_SECURE_NO_WARNINGS MINIZ_NO_STDIO MINIZ_NO_TIME MINIZ_NO_DEFLATE_APIS
+            MINIZ_NO_ARCHIVE_APIS MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
+        add_test(NAME LetheInflateDiff COMMAND LetheInflateDiffTest
+            "${_lethe_vectors}/inflate.vec")
+        set_tests_properties(LetheInflateDiff PROPERTIES TIMEOUT 300
+            FIXTURES_REQUIRED LetheVectors
+            PASS_REGULAR_EXPRESSION "inflate differential: PASS")
     else()
         message(STATUS "Python 3 not found: vector-driven native stub tests are not registered")
     endif()
@@ -167,6 +187,19 @@ set_source_files_properties(src/miniz.c PROPERTIES
 if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     set_property(SOURCE src/miniz.c APPEND PROPERTY
         COMPILE_DEFINITIONS "MINIZ_USE_UNALIGNED_LOADS_AND_STORES=1")
+endif()
+
+# Vendored libdeflate, decompressor only (src/libdeflate/VENDORED.md): the
+# loader's per-section zlib inflate, ~2x miniz on real sections. Unmodified
+# upstream code: lower warning level, never /WX, no /GS (no CRT cookie).
+# miniz stays for memguard's streaming inflate and CRC-32.
+target_sources(lethe_stub_x64 PRIVATE src/lethe_inflate.c ${_lethe_libdeflate_sources})
+if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    set_source_files_properties(${_lethe_libdeflate_sources} PROPERTIES
+        COMPILE_OPTIONS "/W3;/GS-;/Oi;/O2")
+else()
+    set_source_files_properties(${_lethe_libdeflate_sources} PROPERTIES
+        COMPILE_OPTIONS "/W3;/WX-;/GS-;/Oi;/O2")
 endif()
 
 # Key-binding integrity: the builder hashes .text to derive the AES key.

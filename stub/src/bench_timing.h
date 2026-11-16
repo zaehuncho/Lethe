@@ -49,7 +49,7 @@ enum {
     LBT_SEC_KEY = 0,        /* key_scatter_get + HKDF section key           */
     LBT_SEC_SCRATCH,        /* VirtualProtect + VirtualAlloc + VirtualLock  */
     LBT_SEC_GCM,            /* AES-256-GCM authenticate + decrypt           */
-    LBT_SEC_INFLATE,        /* mz_uncompress into the target section        */
+    LBT_SEC_INFLATE,        /* zlib inflate into the target section         */
     LBT_SEC_WIPE,           /* scratch wipe + unlock + free                 */
     LBT_SEC_MIGRATE,        /* key_scatter_migrate                          */
     LBT_SEC_WIPE_STORED,    /* wipe consumed ciphertext                     */

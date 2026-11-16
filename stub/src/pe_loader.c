@@ -17,6 +17,7 @@
 #include "key_scatter.h"
 #include "tls_anchor.h"
 #include "miniz.h"
+#include "lethe_inflate.h"
 #include "daedalus_vm.h"
 #include "daedalus_programs.h"
 #include "load_config_binding.h"
@@ -152,7 +153,6 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
                            uint32_t stored_bound)
 {
     uint8_t *scratch;
-    mz_ulong dlen;
     DWORD target_old = 0;
     DWORD ignored = 0;
     int target_writable = 0;
@@ -211,9 +211,9 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
         return 1;
     }
 
-    dlen = (mz_ulong)sd->uncompressed_size;
-    rc = mz_uncompress((unsigned char *)(base + sd->rva), &dlen,
-                       (const unsigned char *)scratch, (mz_ulong)sd->stored_size);
+    /* Exact-size zlib inflate with Adler-32 check (vendored libdeflate). */
+    rc = lethe_zlib_inflate(base + sd->rva, sd->uncompressed_size,
+                            scratch, sd->stored_size);
     LBT_ACC_RESTART(LBT_SEC_INFLATE, lbt_t);
 
     pl_zero(scratch, sd->stored_size);
@@ -222,7 +222,7 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
     VirtualFree(scratch, 0, MEM_RELEASE);
     LBT_ACC_END(LBT_SEC_WIPE, lbt_t);
 
-    if (rc != MZ_OK || dlen != (mz_ulong)sd->uncompressed_size) {
+    if (rc != 0) {
         if (target_writable)
             VirtualProtect(base + sd->rva, sd->virtual_size,
                            target_old, &ignored);
