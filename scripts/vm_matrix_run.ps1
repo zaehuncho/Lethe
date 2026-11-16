@@ -174,9 +174,13 @@ function Capture-ViaHyperV {
 
         $detections = @(Get-MpThreatDetection -ErrorAction SilentlyContinue |
             Where-Object { $_.Resources -like "*$GuestArtifact*" })
-        $verdict = if ($detections.Count -gt 0) { 'found' } elseif ($scanExitCode -eq 0) { 'clean' } else { 'error' }
-
         $mpStatus = Get-MpComputerStatus -ErrorAction SilentlyContinue
+        # Same rule as the VMware harness: MpCmdRun can exit 0 without scanning
+        # when the Defender service is stopped, which must not count as clean.
+        $avOn = [bool]($mpStatus -and $mpStatus.AMServiceEnabled -and $mpStatus.AntivirusEnabled)
+        if (-not $avOn) { $scanOutput = "Defender is not running in this guest; no scan was performed.`n" + $scanOutput }
+        $verdict = if (-not $avOn) { 'error' } elseif ($detections.Count -gt 0) { 'found' } elseif ($scanExitCode -eq 0) { 'clean' } else { 'error' }
+
         $sigDate = if ($mpStatus) { $mpStatus.AntivirusSignatureLastUpdated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null }
         $sigAgeHours = if ($mpStatus) { [int]([math]::Floor(((Get-Date).ToUniversalTime() - $mpStatus.AntivirusSignatureLastUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
 

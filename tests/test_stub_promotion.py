@@ -165,6 +165,33 @@ def test_all_scope_gate_must_be_green() -> None:
         })
 
 
+def _fake_release_cache(build: Path, extra: str = "") -> None:
+    (build / "CMakeFiles" / "4.4.0").mkdir(parents=True)
+    (build / "CMakeFiles" / "4.4.0" / "CMakeCCompiler.cmake").write_text(
+        'set(CMAKE_C_COMPILER_ID "MSVC")\n'
+        'set(CMAKE_C_COMPILER_VERSION "19.44.35219.0")\n', encoding="utf-8")
+    (build / "CMakeCache.txt").write_text(
+        "CMAKE_GENERATOR:INTERNAL=Visual Studio 17 2022\n"
+        "CMAKE_GENERATOR_PLATFORM:INTERNAL=x64\n"
+        "CMAKE_C_FLAGS:STRING=/W4 /WX /Brepro\n"
+        "CMAKE_C_FLAGS_RELEASE:STRING=/O2 /DNDEBUG /Brepro\n"
+        "CMAKE_SHARED_LINKER_FLAGS_RELEASE:STRING=/INCREMENTAL:NO /Brepro\n"
+        + extra, encoding="utf-8")
+
+
+def test_benchmark_timing_build_is_never_staged(tmp_path: Path) -> None:
+    clean = tmp_path / "clean"
+    _fake_release_cache(clean, "LETHE_BENCH_TIMING:BOOL=OFF\n")
+    assert promote_stub.inspect_cmake_toolchain(clean)["compiler_id"] == "MSVC"
+    legacy = tmp_path / "legacy"          # source revisions predating the option
+    _fake_release_cache(legacy)
+    assert promote_stub.inspect_cmake_toolchain(legacy)["compiler_id"] == "MSVC"
+    timing = tmp_path / "timing"
+    _fake_release_cache(timing, "LETHE_BENCH_TIMING:BOOL=ON\n")
+    with pytest.raises(promote_stub.PromotionError, match="LETHE_BENCH_TIMING"):
+        promote_stub.inspect_cmake_toolchain(timing)
+
+
 def test_manifest_keeps_legacy_field_but_records_actual_hashed_evidence(
     tmp_path: Path,
 ) -> None:

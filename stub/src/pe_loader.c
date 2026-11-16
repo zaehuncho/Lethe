@@ -22,6 +22,7 @@
 #include "load_config_binding.h"
 
 #include "stub_intrin.h"
+#include "bench_timing.h"   /* no-op unless -DLETHE_BENCH_TIMING=ON */
 
 /* Compile-time-only fault seams used by the native hardening stress harness.
  * Ordinary builds have the exact Win32 calls and no test state or ABI. */
@@ -160,6 +161,8 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
 
     if (validate_section_desc(sd, target_bound, stored_bound) != 0)
         return 1;
+    LBT_ACC_BEGIN(lbt_t);
+    LBT_SECTION_BYTES(sd->stored_size, sd->uncompressed_size);
 
     if (sd->characteristics & IMAGE_SCN_MEM_EXECUTE) {
         if (!VirtualProtect(base + sd->rva, sd->virtual_size,
@@ -187,6 +190,7 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
         return 1;
     }
     scratch_locked = 1;
+    LBT_ACC_RESTART(LBT_SEC_SCRATCH, lbt_t);
 
     {
         uint32_t rva_aad = sd->rva;
@@ -195,6 +199,7 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
                                       sd->gcm_tag, scratch,
                                       &rva_aad, sizeof(rva_aad));
     }
+    LBT_ACC_RESTART(LBT_SEC_GCM, lbt_t);
     if (rc != 0) {
         pl_zero(scratch, sd->stored_size);
         if (scratch_locked)
@@ -209,11 +214,13 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
     dlen = (mz_ulong)sd->uncompressed_size;
     rc = mz_uncompress((unsigned char *)(base + sd->rva), &dlen,
                        (const unsigned char *)scratch, (mz_ulong)sd->stored_size);
+    LBT_ACC_RESTART(LBT_SEC_INFLATE, lbt_t);
 
     pl_zero(scratch, sd->stored_size);
     if (scratch_locked)
         VirtualUnlock(scratch, sd->stored_size);
     VirtualFree(scratch, 0, MEM_RELEASE);
+    LBT_ACC_END(LBT_SEC_WIPE, lbt_t);
 
     if (rc != MZ_OK || dlen != (mz_ulong)sd->uncompressed_size) {
         if (target_writable)
@@ -534,6 +541,178 @@ static FARPROC resolve_export(void *mod_base, uint32_t func_hash,
     return (FARPROC)(base + func_rva);
 }
 
+/* ---- per-module export-name index -------------------------------------- *
+ * resolve_export() hashes every export name until the first match, so a module
+ * with E exports and I by-hash imports costs O(I * E) string hashes (10.8 ms
+ * for a large application). The index hashes each name once and sorts the
+ * (hash << 32 | name_index) keys; the lower bound for a hash is therefore the
+ * lowest matching name index, i.e. exactly the entry the linear scan returns,
+ * including on 32-bit hash collisions. Export names of already-loaded OS
+ * modules are public, so the scratch array needs no wipe. Any allocation
+ * failure falls back to the linear scan. */
+typedef struct ExportNameIndex {
+    uint64_t *keys;
+    uint32_t  count;
+} ExportNameIndex;
+
+static void export_index_sift(uint64_t *keys, uint32_t root, uint32_t count)
+{
+    for (;;) {
+        uint32_t child = 2u * root + 1u;
+        uint64_t swap;
+        if (child >= count)
+            return;
+        if (child + 1u < count && keys[child + 1u] > keys[child])
+            child++;
+        if (keys[root] >= keys[child])
+            return;
+        swap = keys[root];
+        keys[root] = keys[child];
+        keys[child] = swap;
+        root = child;
+    }
+}
+
+static int export_index_build(void *mod_base, ExportNameIndex *index)
+{
+    uint8_t *base = (uint8_t *)mod_base;
+    uint32_t e_lfanew, export_rva, i;
+    IMAGE_EXPORT_DIRECTORY *exp;
+    uint32_t *names;
+
+    index->keys = NULL;
+    index->count = 0;
+    if (!base || *(uint16_t *)base != 0x5A4D)
+        return 1;
+    e_lfanew = *(uint32_t *)(base + 0x3C);
+    if (*(uint32_t *)(base + e_lfanew) != 0x00004550)
+        return 1;
+    export_rva = *(uint32_t *)(base + e_lfanew + 0x88);
+    if (export_rva == 0)
+        return 1;
+    exp = (IMAGE_EXPORT_DIRECTORY *)(base + export_rva);
+    if (exp->NumberOfNames == 0 || exp->NumberOfNames > 0x100000u)
+        return 1;
+    index->keys = (uint64_t *)VirtualAlloc(
+        NULL, (SIZE_T)exp->NumberOfNames * sizeof(uint64_t),
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!index->keys)
+        return 1;
+    names = (uint32_t *)(base + exp->AddressOfNames);
+    for (i = 0; i < exp->NumberOfNames; i++)
+        index->keys[i] =
+            ((uint64_t)import_hash((const char *)(base + names[i])) << 32) | i;
+    index->count = exp->NumberOfNames;
+    /* In-place heapsort: no recursion, no CRT. */
+    for (i = index->count / 2u; i-- > 0;)
+        export_index_sift(index->keys, i, index->count);
+    for (i = index->count; i-- > 1;) {
+        uint64_t swap = index->keys[0];
+        index->keys[0] = index->keys[i];
+        index->keys[i] = swap;
+        export_index_sift(index->keys, 0, i);
+    }
+    return 0;
+}
+
+static void export_index_release(ExportNameIndex *index)
+{
+    if (index->keys)
+        VirtualFree(index->keys, 0, MEM_RELEASE);
+    index->keys = NULL;
+    index->count = 0;
+}
+
+/* Same result as resolve_export(mod_base, func_hash, 0, 1, 0). */
+static FARPROC resolve_export_indexed(void *mod_base,
+                                      const ExportNameIndex *index,
+                                      uint32_t func_hash)
+{
+    uint8_t *base = (uint8_t *)mod_base;
+    uint32_t e_lfanew = *(uint32_t *)(base + 0x3C);
+    uint32_t export_rva = *(uint32_t *)(base + e_lfanew + 0x88);
+    uint32_t export_size = *(uint32_t *)(base + e_lfanew + 0x8C);
+    IMAGE_EXPORT_DIRECTORY *exp = (IMAGE_EXPORT_DIRECTORY *)(base + export_rva);
+    uint16_t *ords = (uint16_t *)(base + exp->AddressOfNameOrdinals);
+    uint32_t *funcs = (uint32_t *)(base + exp->AddressOfFunctions);
+    uint64_t wanted = (uint64_t)func_hash << 32;
+    uint32_t low = 0, high = index->count, idx, func_rva;
+
+    while (low < high) {                       /* lower bound */
+        uint32_t mid = low + (high - low) / 2u;
+        if (index->keys[mid] < wanted)
+            low = mid + 1u;
+        else
+            high = mid;
+    }
+    if (low >= index->count || (uint32_t)(index->keys[low] >> 32) != func_hash)
+        return NULL;
+    idx = ords[(uint32_t)index->keys[low]];
+    if (idx >= exp->NumberOfFunctions)
+        return NULL;
+    func_rva = funcs[idx];
+    if (func_rva == 0)
+        return NULL;
+    if (func_rva >= export_rva && func_rva < export_rva + export_size)
+        return resolve_forwarder((const char *)(base + func_rva), 1);
+    return (FARPROC)(base + func_rva);
+}
+
+#define EXPORT_INDEX_MIN_IMPORTS 4u
+
+#ifdef LETHE_PE_LOADER_TEST_EXPORT_INDEX
+/* Native test seam only (tests/test_export_index_native.py; never defined for
+ * a shipped stub): before unpacking, prove that the sorted index returns the
+ * linear scan's result for every export name of every module already loaded
+ * in the process. Any mismatch, or too few names checked, fails startup. */
+static int export_index_selftest(void)
+{
+    uint8_t *peb = (uint8_t *)__readgsqword(0x60);
+    LIST_ENTRY *head, *cur;
+    uint32_t checked = 0;
+
+    if (!peb || !*(uint8_t **)(peb + 0x18))
+        return 1;
+    head = (LIST_ENTRY *)(*(uint8_t **)(peb + 0x18) + 0x20);
+    for (cur = head->Flink; cur != head; cur = cur->Flink) {
+        uint8_t *entry = (uint8_t *)cur - 0x10;
+        uint8_t *mod = *(uint8_t **)(entry + 0x30);
+        ExportNameIndex index;
+        IMAGE_EXPORT_DIRECTORY *exp;
+        uint32_t *names, i;
+
+        if (!mod || export_index_build(mod, &index) != 0)
+            continue;
+        exp = (IMAGE_EXPORT_DIRECTORY *)(mod +
+              *(uint32_t *)(mod + *(uint32_t *)(mod + 0x3C) + 0x88));
+        names = (uint32_t *)(mod + exp->AddressOfNames);
+        for (i = 0; i < exp->NumberOfNames; i++) {
+            uint32_t hash = import_hash((const char *)(mod + names[i]));
+            if (resolve_export(mod, hash, 0, 1, 0) !=
+                resolve_export_indexed(mod, &index, hash)) {
+                export_index_release(&index);
+                return 1;
+            }
+            ++checked;
+        }
+        export_index_release(&index);
+    }
+    if (checked < 1000u)
+        return 1;
+    {
+        /* Positive signal for the harness: names compared, in decimal. */
+        char digits[16];
+        char text[16];
+        uint32_t n = 0, k = 0;
+        do { digits[n++] = (char)('0' + checked % 10u); checked /= 10u; } while (checked);
+        while (n) text[k++] = digits[--n];
+        text[k] = '\0';
+        SetEnvironmentVariableA("LETHE_EXPORT_INDEX_CHECKED", text);
+    }
+    return 0;
+}
+#endif
+
 /* ---- import resolution (public entry) ----------------------------------- */
 
 /* Set before import resolution when the image is memory-guarded. */
@@ -608,34 +787,50 @@ static int resolve_imports(uint8_t *base, const uint8_t *blob, uint32_t blob_siz
                 return 1;
         }
 
-        /* 3. Resolve each function via export-directory walk */
-        for (f = 0; f < func_count; f++) {
-            uint32_t iat_rva, func_name_hash;
-            uint16_t hint_or_ordinal;
-            FARPROC  proc;
+        /* 3. Resolve each function via export-directory walk (through the
+              sorted name index when this module supplies several imports) */
+        {
+            ExportNameIndex index;
+            int indexed = func_count >= EXPORT_INDEX_MIN_IMPORTS &&
+                          export_index_build(hmod, &index) == 0;
+            for (f = 0; f < func_count; f++) {
+                uint32_t iat_rva, func_name_hash;
+                uint16_t hint_or_ordinal;
+                FARPROC  proc;
 
-            if (pos + 14 > blob_size)      /* u32 + u16 + u32 + u32 */
-                return 1;
-            iat_rva         = *(const uint32_t *)(blob + pos);  pos += 4;
-            hint_or_ordinal = *(const uint16_t *)(blob + pos);  pos += 2;
-            func_name_hash  = *(const uint32_t *)(blob + pos);  pos += 4;
-            pos += 4; /* preload_iat_rva: DLL pre-entry path only */
+                if (pos + 14 > blob_size) {    /* u32 + u16 + u32 + u32 */
+                    if (indexed) export_index_release(&index);
+                    return 1;
+                }
+                iat_rva         = *(const uint32_t *)(blob + pos);  pos += 4;
+                hint_or_ordinal = *(const uint16_t *)(blob + pos);  pos += 2;
+                func_name_hash  = *(const uint32_t *)(blob + pos);  pos += 4;
+                pos += 4; /* preload_iat_rva: DLL pre-entry path only */
 
-            if ((uint64_t)iat_rva + 8 > image_size)
-                return 1;
+                if ((uint64_t)iat_rva + 8 > image_size) {
+                    if (indexed) export_index_release(&index);
+                    return 1;
+                }
 
-            if (hint_or_ordinal == LETHE_IMPORT_BY_HASH) {
-                proc = resolve_export(hmod, func_name_hash, 0, 1, 0);
-            } else {
-                proc = resolve_export(hmod, 0, hint_or_ordinal, 0, 0);
+                if (hint_or_ordinal == LETHE_IMPORT_BY_HASH) {
+                    proc = indexed
+                         ? resolve_export_indexed(hmod, &index, func_name_hash)
+                         : resolve_export(hmod, func_name_hash, 0, 1, 0);
+                } else {
+                    proc = resolve_export(hmod, 0, hint_or_ordinal, 0, 0);
+                }
+
+                if (!proc) {
+                    if (indexed) export_index_release(&index);
+                    return 1;
+                }
+                if (s_guard_filters_imports)
+                    proc = (FARPROC)memguard_filter_import((void *)proc);
+
+                *(uint64_t *)(base + iat_rva) = (uint64_t)(uintptr_t)proc;
             }
-
-            if (!proc)
-                return 1;
-            if (s_guard_filters_imports)
-                proc = (FARPROC)memguard_filter_import((void *)proc);
-
-            *(uint64_t *)(base + iat_rva) = (uint64_t)(uintptr_t)proc;
+            if (indexed)
+                export_index_release(&index);
         }
     }
     return 0;
@@ -1170,6 +1365,12 @@ typedef LONG (NTAPI *LetheNtQueryInformationThreadFn)(
     HANDLE thread, ULONG information_class, PVOID information,
     ULONG information_length, PULONG return_length);
 
+/* NtGetNextThread (ntdll, Vista+) iterates the threads of one process handle;
+ * resolved at run time like NtQueryInformationThread. */
+typedef LONG (NTAPI *LetheNtGetNextThreadFn)(
+    HANDLE process, HANDLE thread, ACCESS_MASK desired_access,
+    ULONG handle_attributes, ULONG flags, PHANDLE next_thread);
+
 #define TLS_THREAD_STATE_MAGIC 0x534C544Cu
 #define LETHE_TEB_THREAD_LOCAL_STORAGE_POINTER_OFFSET 0x58u
 
@@ -1248,12 +1449,17 @@ static int tls_initialize_current(void)
  * best-effort: a thread that exits, is protected, or cannot be queried simply
  * retains the OS-default zeroed anchor.  The current thread is already
  * initialized by tls_initialize_current(). */
+static void tls_seed_existing_thread(HANDLE process, HANDLE thread,
+                                     LetheNtQueryInformationThreadFn nt_query,
+                                     const uint8_t *staged);
+
 static void tls_initialize_existing_threads(void)
 {
     HANDLE snapshot = INVALID_HANDLE_VALUE;
     HANDLE process = GetCurrentProcess();
     HMODULE ntdll;
     LetheNtQueryInformationThreadFn nt_query;
+    LetheNtGetNextThreadFn nt_next;
     THREADENTRY32 entry;
     const DWORD process_id = GetCurrentProcessId();
     const DWORD current_thread_id = GetCurrentThreadId();
@@ -1272,7 +1478,32 @@ static void tls_initialize_existing_threads(void)
         ntdll, "NtQueryInformationThread");
     if (!nt_query)
         return;
+    nt_next = (LetheNtGetNextThreadFn)(void *)GetProcAddress(
+        ntdll, "NtGetNextThread");
 
+    if (nt_next) {
+        /* Walk only this process's threads. The system-wide toolhelp snapshot
+         * below costs time proportional to every thread on the machine
+         * (measured 55 ms at ~9,150 threads); NtGetNextThread does not. */
+        HANDLE thread = NULL;
+        HANDLE next = NULL;
+        tls_copy_template_to_storage(staged, recipe);
+        while (nt_next(process, thread, THREAD_QUERY_INFORMATION, 0, 0,
+                       &next) == 0) {
+            if (thread)
+                CloseHandle(thread);
+            thread = next;
+            next = NULL;
+            if (GetThreadId(thread) != current_thread_id)
+                tls_seed_existing_thread(process, thread, nt_query, staged);
+        }
+        if (thread)
+            CloseHandle(thread);
+        pl_zero(staged, sizeof(staged));
+        return;
+    }
+
+    /* Fallback when ntdll does not export NtGetNextThread. */
     snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot == INVALID_HANDLE_VALUE)
         return;
@@ -1281,17 +1512,13 @@ static void tls_initialize_existing_threads(void)
     pl_zero(&entry, sizeof(entry));
     entry.dwSize = sizeof(entry);
     if (!Thread32First(snapshot, &entry)) {
+        pl_zero(staged, sizeof(staged));
         CloseHandle(snapshot);
         return;
     }
 
     do {
-        HANDLE thread = NULL;
-        LetheThreadBasicInformation thread_info;
-        uintptr_t tls_array = 0;
-        uintptr_t storage = 0;
-        TlsThreadState existing_state;
-        SIZE_T transferred = 0;
+        HANDLE thread;
 
         if (entry.th32OwnerProcessID != process_id ||
             entry.th32ThreadID == current_thread_id)
@@ -1301,41 +1528,7 @@ static void tls_initialize_existing_threads(void)
                             entry.th32ThreadID);
         if (!thread)
             goto next_thread;
-        pl_zero(&thread_info, sizeof(thread_info));
-        if (nt_query(thread, 0, &thread_info, sizeof(thread_info), NULL) != 0 ||
-            !thread_info.teb_base_address)
-            goto close_thread;
-
-        if (!ReadProcessMemory(process,
-                (const uint8_t *)thread_info.teb_base_address +
-                    LETHE_TEB_THREAD_LOCAL_STORAGE_POINTER_OFFSET,
-                &tls_array, sizeof(tls_array), &transferred) ||
-            transferred != sizeof(tls_array) || !tls_array)
-            goto close_thread;
-        transferred = 0;
-        if (!ReadProcessMemory(process,
-                (const void *)(tls_array + (uintptr_t)s_tls_slot *
-                    sizeof(void *)),
-                &storage, sizeof(storage), &transferred) ||
-            transferred != sizeof(storage) || !storage)
-            goto close_thread;
-
-        /* Do not clobber a thread that has already received a normal anchor
-         * dispatch while this snapshot is being processed. */
-        transferred = 0;
-        if (ReadProcessMemory(process,
-                (const uint8_t *)storage + ORION_STUB_TLS_CAPACITY,
-                &existing_state, sizeof(existing_state), &transferred) &&
-            transferred == sizeof(existing_state) &&
-            existing_state.magic == TLS_THREAD_STATE_MAGIC &&
-            existing_state.initialized)
-            goto close_thread;
-
-        transferred = 0;
-        (void)WriteProcessMemory(process, (void *)storage, staged,
-                                 sizeof(staged), &transferred);
-
-close_thread:
+        tls_seed_existing_thread(process, thread, nt_query, staged);
         CloseHandle(thread);
 next_thread:
         entry.dwSize = sizeof(entry);
@@ -1343,6 +1536,55 @@ next_thread:
 
     pl_zero(staged, sizeof(staged));
     CloseHandle(snapshot);
+}
+
+/* Copy the staged template into one sibling thread's static-TLS anchor,
+ * located via NtQueryInformationThread -> TEB -> ThreadLocalStoragePointer,
+ * with ReadProcessMemory/WriteProcessMemory so an exiting thread is a miss
+ * rather than a fault. Best-effort, and never invokes a callback. */
+static void tls_seed_existing_thread(HANDLE process, HANDLE thread,
+                                     LetheNtQueryInformationThreadFn nt_query,
+                                     const uint8_t *staged)
+{
+    LetheThreadBasicInformation thread_info;
+    uintptr_t tls_array = 0;
+    uintptr_t storage = 0;
+    TlsThreadState existing_state;
+    SIZE_T transferred = 0;
+
+    pl_zero(&thread_info, sizeof(thread_info));
+    if (nt_query(thread, 0, &thread_info, sizeof(thread_info), NULL) != 0 ||
+        !thread_info.teb_base_address)
+        return;
+
+    if (!ReadProcessMemory(process,
+            (const uint8_t *)thread_info.teb_base_address +
+                LETHE_TEB_THREAD_LOCAL_STORAGE_POINTER_OFFSET,
+            &tls_array, sizeof(tls_array), &transferred) ||
+        transferred != sizeof(tls_array) || !tls_array)
+        return;
+    transferred = 0;
+    if (!ReadProcessMemory(process,
+            (const void *)(tls_array + (uintptr_t)s_tls_slot *
+                sizeof(void *)),
+            &storage, sizeof(storage), &transferred) ||
+        transferred != sizeof(storage) || !storage)
+        return;
+
+    /* Do not clobber a thread that has already received a normal anchor
+     * dispatch while this enumeration is being processed. */
+    transferred = 0;
+    if (ReadProcessMemory(process,
+            (const uint8_t *)storage + ORION_STUB_TLS_CAPACITY,
+            &existing_state, sizeof(existing_state), &transferred) &&
+        transferred == sizeof(existing_state) &&
+        existing_state.magic == TLS_THREAD_STATE_MAGIC &&
+        existing_state.initialized)
+        return;
+
+    transferred = 0;
+    (void)WriteProcessMemory(process, (void *)storage, staged,
+                             ORION_STUB_TLS_ALLOCATION_SIZE, &transferred);
 }
 
 static void tls_invoke_callbacks(DWORD reason)
@@ -1389,8 +1631,13 @@ static int tls_process_attach(void)
     if (tls_initialize_current() != 0)
         return 1;
     s_tls_process_attached = 1;
-    tls_initialize_existing_threads();
-    tls_invoke_callbacks(DLL_PROCESS_ATTACH);
+    {
+        LBT_ACC_BEGIN(lbt_t);
+        tls_initialize_existing_threads();
+        LBT_ACC_RESTART(LBT_TLS_THREADS, lbt_t);
+        tls_invoke_callbacks(DLL_PROCESS_ATTACH);
+        LBT_ACC_END(LBT_TLS_CALLBACKS, lbt_t);
+    }
     return 0;
 }
 
@@ -1649,6 +1896,11 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
     if (!image_base || !pi || !out_oep)
         return 1;
     *out_oep = NULL;
+    LBT_MARK(LBT_ENTRY);
+#ifdef LETHE_PE_LOADER_TEST_EXPORT_INDEX
+    if (export_index_selftest() != 0)
+        return 1;
+#endif
     if (cpi->magic[0] != 'L' || cpi->magic[1] != 'E' ||
         cpi->magic[2] != 'T' || cpi->magic[3] != 'H' ||
         cpi->magic[4] != 'E' || cpi->magic[5] != '0' ||
@@ -1716,11 +1968,13 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
             key[shard_index] ^= shard[shard_index];
         pl_zero(shard, sizeof(shard));
     }
+    LBT_MARK(LBT_DERIVE_KEY);
 
     /* Scatter the key across random pages and zero the contiguous copy. */
     if (key_scatter_init(key))   /* zeros `key` on success */
         goto fail;
     DIAG(2);
+    LBT_MARK(LBT_KEY_SCATTER);
 
     /* 2. decrypt the metadata envelope (lives in the grafted payload section) */
     if (cpi->meta_stored_size == 0 || cpi->meta_uncompressed_size == 0)
@@ -1770,6 +2024,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
     if (verify_dll_export_snapshot(base, packed_image_size, cpi) != 0)
         goto fail;
     DIAG(3);
+    LBT_MARK(LBT_META_DECRYPT);
 
     /* 3. decompress metadata */
     meta_buf = (uint8_t *)VirtualAlloc(NULL, cpi->meta_uncompressed_size,
@@ -1795,6 +2050,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
     if (rc != MZ_OK || dlen != (mz_ulong)cpi->meta_uncompressed_size)
         goto fail;
     DIAG(4);
+    LBT_MARK(LBT_META_INFLATE);
 
     /* 4. locate the sub-blobs inside the decompressed metadata */
     {
@@ -1845,6 +2101,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         }
     }
     DIAG3(47, preloaded_iat_count, 0, 0);
+    LBT_MARK(LBT_META_VALIDATE);
 
     /* 5. decrypt + decompress each protected section. The AES key lives only as
        scattered fragments now: reassemble it into a short-lived local for each
@@ -1862,6 +2119,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         if (mg_want && (secs[i].characteristics & IMAGE_SCN_MEM_EXECUTE))
             continue;   /* memguard owns executable sections */
 
+        LBT_ACC_BEGIN(lbt_s);
         if (key_scatter_get(master) != 0) {
             DIAG3(42, i, 0, 0);
             pl_zero(master, sizeof(master));
@@ -1874,11 +2132,14 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
             goto fail;
         }
         pl_zero(master, sizeof(master));
+        LBT_ACC_END(LBT_SEC_KEY, lbt_s);
         drc = decrypt_section(skey, base, &secs[i],
                               cpi->original_size_of_image, packed_image_size);
         DIAG3(44, i, (uint32_t)drc, secs[i].rva);
         pl_zero(skey, sizeof(skey));
+        LBT_ACC_BEGIN(lbt_m);
         key_scatter_migrate();   /* move fragments between sections */
+        LBT_ACC_END(LBT_SEC_MIGRATE, lbt_m);
 
         if (drc != 0) {
             uint32_t j;
@@ -1889,10 +2150,13 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
             }
             goto fail;
         }
+        LBT_ACC_BEGIN(lbt_w);
         if (wipe_stored(base, &secs[i]) != 0)
             goto fail;
+        LBT_ACC_END(LBT_SEC_WIPE_STORED, lbt_w);
     }
     DIAG(5);
+    LBT_MARK(LBT_SECTIONS);
 
     if (cpi->flags & LETHE_FLAG_DLL_PRELOAD_IAT)
         restore_preloaded_iat(base, &preloaded_iat, &preloaded_iat_count);
@@ -1915,6 +2179,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
                                    cpi->stub_text_size))
             goto fail;
     }
+    LBT_MARK(LBT_HEADERS);
 
     /* 6. resolve imports */
     if (cpi->imports_size > 0 &&
@@ -1925,6 +2190,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
             goto fail;
     }
     DIAG(6);
+    LBT_MARK(LBT_IMPORTS);
 
     /* Apply authenticated host-wide mitigations only after EXE fallback
        imports are loaded. DLL inputs are rejected above. */
@@ -1951,6 +2217,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
                                RELOC_FILTER_ALL) != 0)
         goto fail;
     DIAG(7);
+    LBT_MARK(LBT_RELOCS);
 
     /* Windows initialized the immutable outer load-config slots before entry.
        Section restoration overwrote the original compiler slots, so copy the
@@ -1960,6 +2227,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
                                   cpi->meta_uncompressed_size) != 0)
         goto fail;
     DIAG(71);
+    LBT_MARK(LBT_LCFG_RESTORE);
 
     /* Tripwire: scattered HW breakpoint check after relocation */
     if ((cpi->flags & LETHE_FLAG_ANTIDEBUG) && antidbg_tripwire_hwbp())
@@ -1978,6 +2246,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         }
     }
     DIAG(8);
+    LBT_MARK(LBT_TLS);
 
     /* 9. x64 exception table (.pdata) */
     if (cpi->flags & LETHE_FLAG_HAS_EXCEPTIONS) {
@@ -1994,6 +2263,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         goto fail;
     }
     DIAG(9);
+    LBT_MARK(LBT_PDATA);
 
     /* 10. Mandatory authenticated memguard install. On success memguard owns
        the scattered key because its VEH reassembles it on demand. A requested
@@ -2014,6 +2284,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         }
         mg_ok = 1;
     }
+    LBT_MARK(LBT_MEMGUARD);
 
     /* Memguard and authenticated VM pages both reconstruct the same pack
        master key after loader return. Keep fragments only when either feature
@@ -2041,6 +2312,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
                                   base + secs[i].rva, secs[i].virtual_size);
     }
     DIAG(10);
+    LBT_MARK(LBT_PROTECT);
 
     /* PAGE_TARGETS_NO_UPDATE preserves any loader GFID state that survives the
        transient restore. Reassert the exact authenticated target inventory for
@@ -2052,6 +2324,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         goto fail;
     }
     DIAG(101);
+    LBT_MARK(LBT_LCFG_TARGETS);
 
     /* 11b. Wipe the authenticated metadata recipe before invoking protected
        code. If page-protection acquisition/restoration fails, reject startup
@@ -2059,6 +2332,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
     if (antidump_harden(image_base, cpi) != 0)
         goto fail;
     DIAG(12);
+    LBT_MARK(LBT_ANTIDUMP);
 
     /* 12. TLS process attach: invoked exactly once AFTER final page
        protections so callback code is RX and the persisted recipe no longer
@@ -2068,6 +2342,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
             goto fail;
     }
     DIAG(11);
+    LBT_MARK(LBT_TLS_ATTACH);
 
     /* 12b. Opt-in runtime tamper monitor (EXE-only). Installed at the same late
        phase as TLS process-attach: every final page protection is set, the
@@ -2093,6 +2368,8 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
         *out_oep = base + cpi->oep_rva;
     }
     DIAG(13);
+    LBT_MARK(LBT_DONE);
+    LBT_EMIT();
     /* The registration now belongs to the successful module lifecycle.
        Packed DLL detach removes it; EXE teardown releases it with the process. */
     return 0;

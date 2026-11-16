@@ -270,6 +270,12 @@ def inspect_cmake_toolchain(build_dir: Path) -> dict[str, str]:
             f"{compiler_version or 'unknown'}"
         )
 
+    # The benchmark-only startup timing option writes to stderr on every start;
+    # a candidate built with it must never be staged. Older source revisions
+    # predate the option, so only an explicit ON is rejected.
+    if re.search(r"(?m)^LETHE_BENCH_TIMING:BOOL=ON\r?$", cache):
+        raise PromotionError("fresh stub build enables the benchmark-only LETHE_BENCH_TIMING option")
+
     c_flags = _cache_value(cache, "CMAKE_C_FLAGS")
     release_flags = _cache_value(cache, "CMAKE_C_FLAGS_RELEASE")
     shared_link_flags = _cache_value(cache, "CMAKE_SHARED_LINKER_FLAGS_RELEASE")

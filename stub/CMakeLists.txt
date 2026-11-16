@@ -82,6 +82,14 @@ set_source_files_properties(src/miniz.c PROPERTIES
     COMPILE_OPTIONS "/W3;/WX-"
     COMPILE_DEFINITIONS "LETHE_FREESTANDING_ALLOC;MINIZ_NO_STDIO;MINIZ_NO_TIME;MINIZ_NO_DEFLATE_APIS;MINIZ_NO_ARCHIVE_APIS;MINIZ_NO_ZLIB_COMPATIBLE_NAMES"
 )
+# Inflate speed: x64 permits unaligned loads, and MSVC does not exploit the
+# cast's alignment assumption, so let tinfl copy long matches 8 bytes at a time
+# (upstream default on x86/x64 is the memcpy variant, which the freestanding
+# stub cannot use). Clang builds keep the portable byte-copy path.
+if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    set_property(SOURCE src/miniz.c APPEND PROPERTY
+        COMPILE_DEFINITIONS "MINIZ_USE_UNALIGNED_LOADS_AND_STORES=1")
+endif()
 
 # Key-binding integrity: the builder hashes .text to derive the AES key.
 # /guard:cf inserts extra call-site checks that change .text content and
@@ -295,6 +303,16 @@ endif()
 option(LETHE_ENABLE_DIAG "Emit lethe_diag.txt trace from pe_loader (debug only)" OFF)
 if(LETHE_ENABLE_DIAG)
     target_compile_definitions(lethe_stub_x64 PRIVATE LETHE_DIAG)
+endif()
+
+# Startup phase timing for tools/bench (src/bench_timing.h). OFF by default:
+# ON writes one "LETHE_STUB_TIMING" line to stderr on every successful start,
+# so a timing build is a measurement instrument only and must never be
+# promoted. tools/promote_stub.py configures fresh with the default (OFF).
+option(LETHE_BENCH_TIMING "Emit stub startup phase timing to stderr (benchmark builds only)" OFF)
+if(LETHE_BENCH_TIMING)
+    message(WARNING "LETHE_BENCH_TIMING=ON: benchmark-only stub; never promote or ship this build")
+    target_compile_definitions(lethe_stub_x64 PRIVATE LETHE_BENCH_TIMING)
 endif()
 
 # Ordinary builds stay hermetic. Release promotion is owned by build_stub.ps1,

@@ -46,10 +46,10 @@ updated rollup. Remaining high-signal design work:
 | EXE with no `AddressOfEntryPoint` | **REFUSED** | invariant: packed EXE needs an OEP to redirect | `tests/test_pe_analyze.py` |
 | Overlapping sections | **REFUSED** | geometry invariants in `pe_analyze` | add explicit refuse-path test |
 | Section characteristics W+X (RWX) | **REFUSED** | packer never emits RWX; refuses RWX input | add refuse test |
-| Non-zero `BaseOfData` (legacy 32-bit field) | **UNVERIFIED** | x64 PE32+ sets this to zero; nonzero is a malformed/legacy edge | add refuse-path test or document pass-through |
+| Non-zero `BaseOfData` (legacy 32-bit field) | **N/A** | PE32+ has no BaseOfData; those four bytes are the upper half of the 64-bit ImageBase | `tests/test_pe_readiness_debts.py::test_pe32_plus_has_no_base_of_data_field` (2026-11-16) |
 | Rich header (benign MSVC metadata) | **OK** | preserved as part of DOS stub bytes | implicit via roundtrip |
-| Non-standard DOS stub (PE pointer at non-standard offset) | **UNVERIFIED** | `pe_analyze` honors `e_lfanew` | add fixture |
-| Overlay data past last section | **UNVERIFIED** | likely truncated at pack; needs explicit test to confirm or document | add refuse-path test |
+| Non-standard DOS stub (PE pointer at non-standard offset) | **OK (structural)** | `pe_analyze` honors `e_lfanew`; NT headers at 0x40 and 0xC0 parse identically to 0x80 | `tests/test_pe_readiness_debts.py::test_nonstandard_e_lfanew_parses_identically` (2026-11-16) |
+| Overlay data past last section | **OK** | refused by default; `--keep-overlay` appends it unencrypted; certificate table reported separately | `tests/test_overlay.py` (8 cases) |
 | Section alignment ≠ 0x1000 | **REFUSED** | invariant: output uses `_OUTPUT_SECTION_ALIGNMENT` (4096) | existing refuse test |
 
 ---
@@ -62,8 +62,8 @@ updated rollup. Remaining high-signal design work:
 | Bound imports | **OK (structural)** | section bytes preserved; INT/IAT re-resolve via stub loader | `tests/test_pe_universal_readiness.py::test_bound_import_*` (3 cases) |
 | Delay-load imports | **OK** | RVA-based descriptor + IAT/INT/name string survives serializer round-trip | `tests/test_pe_universal_readiness.py::test_delay_load_fixture_*` (3 cases) + existing `tests/test_delay_import_preservation.py` |
 | API-set imports (`api-ms-win-*`) | **OK** | treated as normal imports; name string survives DLL-preload image builder | `tests/test_pe_universal_readiness.py::test_api_set_import_*` (2 cases) |
-| 500+ imports | **UNVERIFIED** | `build_import_blob` has no explicit cap | add stress fixture |
-| Forwarded imports (A.dll re-exports B.dll's symbol) | **UNVERIFIED** | consumer transparent; needs explicit round-trip | add fixture |
+| 500+ imports | **OK (structural)** | hash blob round-trips 2,100 imports (by-hash + by-ordinal, 3 DLLs); natively, packed node.exe (424 imports, 11 DLLs, 32 by ordinal) runs identically | `tests/test_pe_readiness_debts.py::test_import_blob_round_trips_2100_imports`; `tools/bench/bench_startup.py` node run (2026-11-16) |
+| Forwarded imports (A.dll re-exports B.dll's symbol) | **OK (native)** | `resolve_forwarder` path; a packed fixture calls kernel32!HeapAlloc (forwarded to ntdll) and packed node.exe resolves 33 forwarded kernel32 imports | `tests/test_export_index_native.py` (opt-in `LETHE_RUN_NATIVE_EXPORT_INDEX=1`) (2026-11-16) |
 | Imports from a module Lethe refuses (managed) | **UNVERIFIED** | import rows reference binaries by name only; no coupling | document |
 
 ---
@@ -77,7 +77,7 @@ updated rollup. Remaining high-signal design work:
 | Forwarded exports (`DllA.func -> DllB.func`) | **EXPERIMENTAL** | runtime resolution exists; static consumers can't resolve the encrypted export table pre-DllMain | **P1: pre-DllMain forwarded-export resolution design doc** |
 | 500+ exports | **OK** | export directory with 500 named entries survives serializer round-trip; data-directory entry preserved verbatim | `tests/test_pe_universal_readiness.py::test_500_exports_*` (2 cases) |
 | Ordinal-only exports (no name) | **OK** | export directory with `NumberOfNames == 0` survives serializer round-trip | `tests/test_pe_universal_readiness.py::test_ordinal_only_*` (2 cases) |
-| Mixed named + ordinal exports | **UNVERIFIED** | same | add fixture |
+| Mixed named + ordinal exports | **OK (structural)** | 40 named + 40 ordinal-only functions; section bytes and `DIR_EXPORT` survive the serializer byte-identical | `tests/test_pe_readiness_debts.py::test_mixed_named_and_ordinal_exports_round_trip` (2026-11-16) |
 
 ---
 
@@ -116,7 +116,7 @@ updated rollup. Remaining high-signal design work:
 | Mixed DIR64 + ABSOLUTE pages | **OK** | per-block processing | wide coverage |
 | Non-preferred image base + nonzero reloc delta | **OK** | force-ASLR fixtures exercise this | existing tests |
 | No `.reloc` section + ASLR off | **OK** | `_validate_aslr_contract` accepts `IMAGE_FILE_RELOCS_STRIPPED` + no `DYNAMIC_BASE` + empty reloc blob; serializer emits (0, 0) reloc data-directory | `tests/test_pe_universal_readiness.py::test_aslr_off_*` (3 cases) + existing `tests/test_pe_preflight_strict.py` |
-| Reloc delta > 32-bit boundary | **UNVERIFIED** | DIR64 handles 64-bit addends; untested on huge deltas | low priority |
+| Reloc delta > 32-bit boundary | **OK (native)** | high-entropy DYNAMICBASE EXE preferred at 0x140000000 loads near 0x7FF...; packed image calls through a relocated pointer | `tests/test_export_index_native.py::test_dir64_relocation_with_delta_above_32_bits` (opt-in) (2026-11-16) |
 
 ---
 
@@ -149,7 +149,7 @@ updated rollup. Remaining high-signal design work:
 | Hotpatch metadata | **REFUSED** | fail-closed; MS-internal | keep refused |
 | Enclave configuration | **REFUSED** | fail-closed; SGX-adjacent, not consumer | keep refused |
 | UMA function pointers | **REFUSED** | fail-closed; MS-internal | keep refused |
-| Suppressed GFIDs | **OK** (untested) | metadata byte preserved via `retained_source_targets` | **P1: add explicit round-trip test** |
+| Suppressed GFIDs | **OK (native)** | metadata byte preserved via `retained_source_targets` | `tests/production_corpus.ps1` check `dll.guardcf.suppression` (requested export succeeds, unrequested suppressed target fail-fasts) |
 | Volatile metadata | **OK** | `_parse_volatile_metadata` carries through | existing tests |
 | CastGuard / GuardMemcpy slots | **OK** | pointer slots carried onto output load-config | existing tests |
 
@@ -221,17 +221,20 @@ data-directory entry byte-identical.
 7. **Ordinal-only exports fixture** — ✓ shipped (2 cases) —
    `NumberOfNames == 0` export directory survives serializer round-trip.
 
-Remaining UNVERIFIED rows (lower priority, not in the P0 batch):
+Second pass (2026-11-16, perf/release lane), checked against the code first:
 
-- §2 Non-zero `BaseOfData` legacy field
-- §2 Non-standard DOS stub (`e_lfanew` at non-standard offset)
-- §2 Overlay data past last section
-- §3 500+ imports (import-blob stress)
-- §3 Forwarded imports (A.dll re-exports B.dll's symbol)
-- §3 Imports from a module Lethe refuses
-- §4 Mixed named + ordinal exports
-- §7 Reloc delta > 32-bit boundary (very low priority)
-- §9 Suppressed GFIDs (round-trip test)
+- §2 Non-zero `BaseOfData` — not applicable to PE32+ (no such field); pinned by a test.
+- §2 Non-standard `e_lfanew` — structural fixture added.
+- §2 Overlay — already closed by `tests/test_overlay.py` (refuse unless `--keep-overlay`).
+- §3 500+ imports — structural 2,100-import blob fixture; native evidence is
+  node.exe at 424 imports (no native fixture above 500 yet).
+- §3 Forwarded imports — native (opt-in) fixture plus packed node.exe.
+- §4 Mixed named + ordinal exports — structural fixture added.
+- §7 Reloc delta > 32-bit — native (opt-in) fixture added.
+- §9 Suppressed GFIDs — covered natively by the production corpus.
+
+Still open: §3 imports from a module Lethe refuses (a documentation item,
+not a test).
 
 ---
 
