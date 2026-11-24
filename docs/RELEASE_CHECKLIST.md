@@ -68,9 +68,10 @@ EXE round trip and native EXE corpus against one immutable stub SHA-256. The
 `v1-exe` gate requires evidence for that stub and the exact signed EXE.
 
 ```powershell
+$evidenceCommit = (git rev-parse HEAD).Trim()
 $signedExe = (Resolve-Path release\App.packed.exe).Path
 .\.venv\Scripts\python.exe .\tools\promote_stub.py `
-  --source-commit $commit `
+  --source-commit $evidenceCommit `
   --shuffle-seed $seed `
   --scope v1-exe `
   --release-artifact $signedExe `

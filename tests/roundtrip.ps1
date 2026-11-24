@@ -211,7 +211,11 @@ if ($StubPath -and -not (Test-Path -LiteralPath $StubPath)) {
     exit 1
 }
 
-Write-Host '  sample EXE/DLL plus dynamic/static hosts are present.'
+if ($ExeOnly) {
+    Write-Host '  Sample EXEs are present.'
+} else {
+    Write-Host '  Sample EXEs, DLLs and hosts are present.'
+}
 
 # ---------------------------------------------------------------------------
 # Step 1 -- EXE round-trip.
