@@ -91,7 +91,7 @@ as the stub.
 ## What a green result means
 
 A green gate proves only the declared first-party corpus at the recorded source
-and stub hashes. Release approval additionally requires the clean-VM, signing,
+and stub hashes. Release approval additionally requires the clean-VM,
 scanner, and application-workflow evidence named in the matrix. The gate must
 remain red until those records exist; changing a status without supplying its
 named evidence is not a valid release action.

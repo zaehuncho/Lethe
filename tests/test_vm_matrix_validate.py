@@ -49,7 +49,7 @@ REQUIRED_NAMES = ("W10-22H2", "W11-23H2", "W11-24H2")
 WINDOWS_BUILDS = {
     "W10-22H2": "10.0.19045",
     "W11-23H2": "10.0.22631",
-    "W11-24H2": "10.0.26200",
+    "W11-24H2": "10.0.26100",
 }
 
 
@@ -396,6 +396,30 @@ class TestBindingAndFreshness:
         self._validate(validate_module, _clean_matrix(),
                        expected_stub_sha256=STUB_HASH,
                        expected_artifact_sha256=SAMPLE_HASH)
+
+    def test_guest_hash_binds_each_vm_to_the_host_artifact(self, validate_module):
+        matrix = _clean_matrix()
+        for entry in matrix["vms"]:
+            entry["guest_artifact_sha256"] = SAMPLE_HASH
+        self._validate(validate_module, matrix, require_guest_hash=True)
+
+        matrix["vms"][1]["guest_artifact_sha256"] = "d" * 64
+        with pytest.raises(validate_module.MatrixInvalid, match="guest artifact SHA-256 differs"):
+            self._validate(validate_module, matrix, require_guest_hash=True)
+
+    @pytest.mark.parametrize(("index", "wrong_build", "expected"), [
+        (1, "10.0.26100.1", "10.0.22631"),
+        (2, "10.0.26200.1", "10.0.26100"),
+    ])
+    def test_release_labels_require_the_exact_base_build(
+        self, validate_module, index, wrong_build, expected,
+    ):
+        matrix = _clean_matrix()
+        matrix["vms"][index]["windows_version"] += ".1"
+        self._validate(validate_module, matrix)
+        matrix["vms"][index]["windows_version"] = wrong_build
+        with pytest.raises(validate_module.MatrixInvalid, match=rf"expected {expected}"):
+            self._validate(validate_module, matrix)
 
     def test_matrix_for_another_stub_is_rejected(self, validate_module):
         with pytest.raises(validate_module.MatrixInvalid, match="not the stub being judged"):

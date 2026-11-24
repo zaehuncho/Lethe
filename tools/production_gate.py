@@ -21,6 +21,7 @@ from packer.container import V1_EXE_SCOPE
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MATRIX = ROOT / "docs" / "production_compatibility.json"
 DEFAULT_VM_MATRIX = ROOT / "release-evidence" / "vm_matrix.json"
+DEFAULT_RELEASE_VMS = ("w10-22h2", "w11-23h2", "w11-24h2")
 VALID_TARGETS = frozenset(("exe", "dll"))
 V1_EXE_EXCLUDED_FEATURES = frozenset((
     "virtualization.selected_functions",
@@ -235,13 +236,14 @@ def apply_vm_matrix_promotion(
     matrix: dict[str, Any],
     vm_matrix_path: Path | None,
     *,
-    required_vms: tuple[str, ...] = ("w10-22h2", "w11-23h2", "w11-24h2"),
+    required_vms: tuple[str, ...] = DEFAULT_RELEASE_VMS,
     max_signature_age_hours: int = 48,
     max_evidence_age_hours: int | None = None,
     expected_stub_sha256: str | None = None,
     expected_artifact_sha256: str | None = None,
     source_commit_check: Any = None,
     allow_unsigned: bool = False,
+    require_guest_hash: bool = False,
 ) -> dict[str, Any]:
     """Mutate ``release.clean_vm_matrix`` status based on a vm_matrix.json file.
 
@@ -298,6 +300,7 @@ def apply_vm_matrix_promotion(
             expected_stub_sha256=expected_stub_sha256,
             expected_artifact_sha256=expected_artifact_sha256,
             allow_unsigned=allow_unsigned,
+            require_guest_hash=require_guest_hash,
             **limits,
         )
         if source_commit_check is not None:
@@ -541,8 +544,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--vm-matrix-required",
         type=str,
-        default="w10-22h2,w11-23h2,w11-24h2",
-        help="Comma-separated required VM names for --vm-matrix promotion.",
+        default=",".join(DEFAULT_RELEASE_VMS),
+        help="Comma-separated required VM names. v1 also requires the three release VMs.",
     )
     parser.add_argument(
         "--vm-matrix-max-signature-age-hours",
@@ -598,6 +601,9 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             judged_stub_sha256 = "0" * 64
         v1_exe = args.scope == V1_EXE_SCOPE
+        if v1_exe:
+            _require(set(DEFAULT_RELEASE_VMS).issubset(required_vms),
+                     "v1 requires all release VMs: " + ", ".join(DEFAULT_RELEASE_VMS))
         if v1_exe and evidence is not None:
             _require(evidence.get("scope") == V1_EXE_SCOPE,
                      "native corpus evidence does not match the v1 EXE profile")
@@ -633,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_artifact_sha256=release_artifact_sha256,
                 source_commit_check=vm_matrix_commit_problem,
                 allow_unsigned=v1_exe,
+                require_guest_hash=v1_exe,
             )
         apply_stub_provenance(
             matrix,

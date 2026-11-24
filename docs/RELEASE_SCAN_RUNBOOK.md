@@ -12,14 +12,16 @@ The production gate accepts the matrix only if all of these hold:
 - the source has not changed since capture (`source_commit`; changes under
   `release-evidence/`, `docs/` and `stub/prebuilt/` are allowed);
 - the evidence is at most 14 days old;
-- every guest reports a Windows build matching its W10/W11 name;
+- every guest reports the exact Windows base build assigned to its release label;
+- the SHA-256 computed inside each guest before launch and checked again after
+  capture matches the host artifact;
 - for v1, `--release-artifact` must name the exact packed EXE.
 
 ## 1. Prerequisites (once)
 
 | Item | Requirement |
 |---|---|
-| VMs | `W10-22H2` (build 10.0.19045), `W11-23H2` (10.0.22631), `W11-24H2` (10.0.26100 or 26200). Each is a fresh install with no third-party AV, Defender real-time and cloud protection on, and VMware Tools installed. |
+| VMs | `W10-22H2` (build 10.0.19045), `W11-23H2` (10.0.22631), `W11-24H2` (10.0.26100). Each is a fresh install with no third-party AV, Defender real-time and cloud protection on, and VMware Tools installed when using VMware. |
 | Guest account | An administrator that logs on automatically. `vmrun runProgramInGuest -interactive` needs a logged-on desktop. |
 | Snapshot | Refresh the Defender signatures, then take one snapshot per VM in that state, with the same name on all three (for example `clean-2026-11-16`). Evidence fails when the signatures are more than 48 h old at capture time. |
 | VM location | Put `<name>.vmx` under `%USERPROFILE%\Documents\Virtual Machines` or `C:\Virtual Machines` and pass the bare name. Alternatively pass the full `.vmx` path; the evidence then records the file's base name, or the value of `-VmName`. |
@@ -82,7 +84,7 @@ Run these from the repository root.
 
 ```powershell
 & $py scripts\vm_matrix_aggregate.py --allow-unsigned --inputs release-evidence\per-vm --output release-evidence\vm_matrix.json
-& $py scripts\vm_matrix_validate.py --allow-unsigned --matrix release-evidence\vm_matrix.json `
+& $py scripts\vm_matrix_validate.py --allow-unsigned --require-guest-hash --matrix release-evidence\vm_matrix.json `
     --required w10-22h2,w11-23h2,w11-24h2 `
     --expected-stub-sha256 (Get-FileHash $stub -Algorithm SHA256).Hash.ToLower() `
     --expected-artifact-sha256 (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLower()
@@ -92,7 +94,8 @@ Pass looks like this:
 - The validator prints `vm_matrix_validate: PASS (artifact=<12 hex>..., vms=[W10-22H2, W11-23H2, W11-24H2])` and exits 0.
 - Each `per-vm\<VM>.json` has `defender_scan_verdict: "clean"`,
   `launch_exit_code: 0`, `defender_signature_age_hours` from 0 to 48, and the
-  same `artifact_sha256`, `stub_sha256` and `source_commit`.
+  same `artifact_sha256`, `guest_artifact_sha256`, `stub_sha256` and
+  `source_commit`.
 - For an unsigned EXE each guest records `authenticode_status: "NotSigned"`,
   an empty signer, and `authenticode_timestamp_valid: false`. A signed
   qualification EXE requires `Valid` and a valid timestamp.

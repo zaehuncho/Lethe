@@ -117,7 +117,18 @@ function Resolve-Hypervisor {
 
 function Get-ArtifactSha256 {
     param([string]$Path)
-    (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
+    $ErrorActionPreference = 'Stop'
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try {
+            [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $sha256.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
 }
 
 function Capture-ViaHyperV {
@@ -125,6 +136,7 @@ function Capture-ViaHyperV {
         [string]$Vm,
         [string]$Snapshot,
         [string]$HostArtifact,
+        [string]$ExpectedArtifactSha256,
         [string]$GuestStaging,
         [int]$TimeoutSec,
         [System.Management.Automation.PSCredential]$Cred
@@ -154,9 +166,14 @@ function Capture-ViaHyperV {
     Copy-VMFile -Name $Vm -SourcePath $HostArtifact -DestinationPath $guestArtifact -CreateFullPath -FileSource Host -Force
 
     $launchStart = Get-Date
-    $capture = Invoke-Command -VMName $Vm @direct -ScriptBlock {
-        param($GuestArtifact, $TimeoutSec)
+    $capture = Invoke-Command -VMName $Vm @direct -ErrorAction Stop -ScriptBlock {
+        param($GuestArtifact, $TimeoutSec, $ExpectedArtifactSha256, $HashFunction)
 
+        $hashArtifact = [scriptblock]::Create($HashFunction)
+        $guestHash = & $hashArtifact $GuestArtifact
+        if ($guestHash -cne $ExpectedArtifactSha256) {
+            throw 'Guest artifact SHA-256 differs from the host artifact before launch.'
+        }
         $launchStartUtc = (Get-Date).ToUniversalTime()
         $launchSw = [System.Diagnostics.Stopwatch]::StartNew()
         $launchExitCode = -1
@@ -189,7 +206,8 @@ function Capture-ViaHyperV {
         $scanOutput = ''
         $scanExitCode = -1
         if ($mpCmd) {
-            $proc = Start-Process -FilePath $mpCmd.FullName -ArgumentList @('-Scan','-ScanType','3','-File',$GuestArtifact,'-DisableRemediation') `
+            $quotedArtifact = '"{0}"' -f $GuestArtifact
+            $proc = Start-Process -FilePath $mpCmd.FullName -ArgumentList @('-Scan','-ScanType','3','-File',$quotedArtifact,'-DisableRemediation') `
                 -NoNewWindow -Wait -PassThru -RedirectStandardOutput ([IO.Path]::GetTempFileName()) -RedirectStandardError ([IO.Path]::GetTempFileName())
             $scanExitCode = $proc.ExitCode
             $outPath = $proc.StartInfo.RedirectStandardOutput
@@ -204,8 +222,9 @@ function Capture-ViaHyperV {
             $scanExitCode = 127
         }
 
+        $artifactPattern = '*' + [WildcardPattern]::Escape($GuestArtifact) + '*'
         $detections = @(Get-MpThreatDetection -ErrorAction SilentlyContinue |
-            Where-Object { $_.Resources -like "*$GuestArtifact*" })
+            Where-Object { $_.Resources -like $artifactPattern })
         $mpStatus = Get-MpComputerStatus -ErrorAction SilentlyContinue
         # Same rule as the VMware harness: MpCmdRun can exit 0 without scanning
         # when the Defender service is stopped, which must not count as clean.
@@ -216,7 +235,7 @@ function Capture-ViaHyperV {
         $sigDate = if ($mpStatus) { $mpStatus.AntivirusSignatureLastUpdated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null }
         $sigAgeHours = if ($mpStatus) { [int]([math]::Floor(((Get-Date).ToUniversalTime() - $mpStatus.AntivirusSignatureLastUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
 
-        $sig = Get-AuthenticodeSignature -FilePath $GuestArtifact -ErrorAction SilentlyContinue
+        $sig = Get-AuthenticodeSignature -LiteralPath $GuestArtifact -ErrorAction SilentlyContinue
         $auStatus = if ($sig) { $sig.Status.ToString() } else { 'UnknownError' }
         $auSigner = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
         $auTsValid = $false
@@ -228,7 +247,13 @@ function Capture-ViaHyperV {
         $winVer = (Get-CimInstance -ClassName Win32_OperatingSystem).Version
         if ($winVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$') { $winVer = '0.0.0' }
 
+        $finalHash = & $hashArtifact $GuestArtifact
+        if ($finalHash -cne $guestHash) {
+            throw 'Guest artifact SHA-256 changed during capture.'
+        }
+
         return @{
+            guest_artifact_sha256 = $guestHash
             launch_exit_code = $launchExitCode
             launch_duration_ms = [int]$launchSw.ElapsedMilliseconds
             launch_crash_dump_path = $crashDumpPath
@@ -241,7 +266,7 @@ function Capture-ViaHyperV {
             authenticode_timestamp_valid = $auTsValid
             windows_version = $winVer
         }
-    } -ArgumentList $guestArtifact, $TimeoutSec
+    } -ArgumentList $guestArtifact, $TimeoutSec, $ExpectedArtifactSha256, (${function:Get-ArtifactSha256}.ToString())
 
     return $capture
 }
@@ -280,6 +305,7 @@ function Capture-ViaVmware {
         [string]$Vm,
         [string]$Snapshot,
         [string]$HostArtifact,
+        [string]$ExpectedArtifactSha256,
         [string]$GuestStaging,
         [int]$TimeoutSec,
         [switch]$NoRevert
@@ -337,8 +363,22 @@ function Capture-ViaVmware {
     # runs it -activeWindow -interactive, the closest to a normal user launch.
     $harness = @'
 $ErrorActionPreference = "SilentlyContinue"
-$ga = "__LETHE_GUEST_ARTIFACT__"
+$ga = '__LETHE_GUEST_ARTIFACT__'
+$evidencePath = '__LETHE_GUEST_EVIDENCE__'
+$expectedHash = '__LETHE_EXPECTED_HASH__'
 $timeoutSec = __LETHE_TIMEOUT_SEC__
+function Get-ArtifactSha256 {
+__LETHE_HASH_FUNCTION__
+}
+try { $guestHash = Get-ArtifactSha256 $ga }
+catch {
+    [Console]::Error.WriteLine("Could not hash the guest artifact: $_")
+    exit 1
+}
+if ($guestHash -cne $expectedHash) {
+    [Console]::Error.WriteLine('Guest artifact SHA-256 differs from the host artifact before launch.')
+    exit 1
+}
 $launchStart = Get-Date
 $launchSw = [System.Diagnostics.Stopwatch]::StartNew()
 $launchExit = -1
@@ -352,12 +392,16 @@ $mpCmd = Get-ChildItem "C:\ProgramData\Microsoft\Windows Defender\Platform" -Rec
 $scanOutput = ""
 $scanExit = -1
 if ($mpCmd) {
-    $p = Start-Process -FilePath $mpCmd.FullName -ArgumentList @("-Scan","-ScanType","3","-File",$ga,"-DisableRemediation") -NoNewWindow -Wait -PassThru -RedirectStandardOutput "C:\scan-staging\scan.out" -RedirectStandardError "C:\scan-staging\scan.err"
+    $scanStdout = "$evidencePath.scan.out"
+    $scanStderr = "$evidencePath.scan.err"
+    $quotedArtifact = '"{0}"' -f $ga
+    $p = Start-Process -FilePath $mpCmd.FullName -ArgumentList @("-Scan","-ScanType","3","-File",$quotedArtifact,"-DisableRemediation") -NoNewWindow -Wait -PassThru -RedirectStandardOutput $scanStdout -RedirectStandardError $scanStderr
     $scanExit = $p.ExitCode
-    $scanOutput = ((Get-Content -Raw "C:\scan-staging\scan.out" 2>$null) + "`n" + (Get-Content -Raw "C:\scan-staging\scan.err" 2>$null))
+    $scanOutput = ((Get-Content -Raw -LiteralPath $scanStdout 2>$null) + "`n" + (Get-Content -Raw -LiteralPath $scanStderr 2>$null))
 }
 if ($scanOutput.Length -gt 65536) { $scanOutput = $scanOutput.Substring(0,65536) }
-$det = @(Get-MpThreatDetection | Where-Object { $_.Resources -like "*$ga*" })
+$artifactPattern = '*' + [WildcardPattern]::Escape($ga) + '*'
+$det = @(Get-MpThreatDetection | Where-Object { $_.Resources -like $artifactPattern })
 $mp = Get-MpComputerStatus
 # A scan only counts when Defender is actually running. With the service
 # stopped MpCmdRun can still exit 0 without scanning anything, which must not
@@ -368,7 +412,7 @@ $verdict = if (-not $avOn) { "error" } elseif ($det.Count -gt 0) { "found" } els
 $sigUpdated = if ($mp) { $mp.AntivirusSignatureLastUpdated } else { $null }
 $sigDate = if ($sigUpdated) { $sigUpdated.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } else { "" }
 $sigAge = if ($sigUpdated) { [int]([math]::Floor(((Get-Date).ToUniversalTime() - $sigUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
-$sig = Get-AuthenticodeSignature -FilePath $ga
+$sig = Get-AuthenticodeSignature -LiteralPath $ga
 $auStatus = if ($sig) { $sig.Status.ToString() } else { "UnknownError" }
 $auSigner = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "" }
 $auTsValid = $false
@@ -383,7 +427,18 @@ if (Test-Path $werDir) {
     $d = Get-ChildItem $werDir -Filter "*.dmp" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $launchStart } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($d) { $crash = $d.FullName }
 }
+try { $finalHash = Get-ArtifactSha256 $ga }
+catch {
+    [Console]::Error.WriteLine("Could not hash the guest artifact after capture: $_")
+    exit 1
+}
+if ($finalHash -cne $guestHash) {
+    [Console]::Error.WriteLine('Guest artifact SHA-256 changed during capture.')
+    exit 1
+}
+
 @{
+    guest_artifact_sha256 = $guestHash
     launch_exit_code = $launchExit
     launch_duration_ms = [int]$launchSw.ElapsedMilliseconds
     launch_crash_dump_path = $crash
@@ -395,31 +450,36 @@ if (Test-Path $werDir) {
     authenticode_signer = $auSigner
     authenticode_timestamp_valid = $auTsValid
     windows_version = $winVer
-} | ConvertTo-Json -Depth 4 -Compress | Out-File -FilePath "C:\scan-staging\evidence.json" -Encoding utf8
+} | ConvertTo-Json -Depth 4 -Compress | Out-File -LiteralPath $evidencePath -Encoding utf8
 '@
-    $harnessHost = Join-Path ([IO.Path]::GetTempPath()) "lethe-vm-matrix-harness-$([Guid]::NewGuid().ToString('N')).ps1"
-    $harnessGuest = Join-Path $GuestStaging 'harness.ps1'
-    # The guest has no environment from the host, so the artifact path is
-    # written into the harness text itself.
-    $harness = $harness.Replace('__LETHE_GUEST_ARTIFACT__', $guestArtifact).Replace(
+    $captureName = "lethe-vm-matrix-$([Guid]::NewGuid().ToString('N'))"
+    $harnessHost = Join-Path ([IO.Path]::GetTempPath()) "$captureName.ps1"
+    $evidenceHost = Join-Path ([IO.Path]::GetTempPath()) "$captureName.json"
+    $harnessGuest = Join-Path $GuestStaging "$captureName.ps1"
+    $evidenceGuest = Join-Path $GuestStaging "$captureName.json"
+    # Use capture-specific paths to prevent a failed run from reusing guest evidence.
+    $harness = $harness.Replace('__LETHE_GUEST_ARTIFACT__', $guestArtifact.Replace("'", "''")).Replace(
+        '__LETHE_GUEST_EVIDENCE__', $evidenceGuest.Replace("'", "''")).Replace(
+        '__LETHE_EXPECTED_HASH__', $ExpectedArtifactSha256).Replace(
+        '__LETHE_HASH_FUNCTION__', ${function:Get-ArtifactSha256}.ToString()).Replace(
         '__LETHE_TIMEOUT_SEC__', [string][int]$TimeoutSec)
-    Set-Content -Path $harnessHost -Value $harness -Encoding utf8
-    Invoke-Vmrun ($guest + @('copyFileFromHostToGuest', $vmxPath, $harnessHost, $harnessGuest)) | Out-Null
-    Invoke-Vmrun ($guest + @('runProgramInGuest', $vmxPath, '-activeWindow', '-interactive', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $harnessGuest)) | Out-Null
-
-    $evidenceGuest = Join-Path $GuestStaging 'evidence.json'
-    $evidenceHost = Join-Path ([IO.Path]::GetTempPath()) "lethe-vm-matrix-evidence-$([Guid]::NewGuid().ToString('N')).json"
-    Invoke-Vmrun ($guest + @('copyFileFromGuestToHost', $vmxPath, $evidenceGuest, $evidenceHost)) | Out-Null
-    $raw = Get-Content -Raw -Path $evidenceHost
-    Remove-Item $evidenceHost -ErrorAction SilentlyContinue
-    Remove-Item $harnessHost -ErrorAction SilentlyContinue
-    return ($raw | ConvertFrom-Json)
+    try {
+        Set-Content -LiteralPath $harnessHost -Value $harness -Encoding utf8
+        Invoke-Vmrun ($guest + @('copyFileFromHostToGuest', $vmxPath, $harnessHost, $harnessGuest)) | Out-Null
+        Invoke-Vmrun ($guest + @('runProgramInGuest', $vmxPath, '-activeWindow', '-interactive', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $harnessGuest)) | Out-Null
+        Invoke-Vmrun ($guest + @('copyFileFromGuestToHost', $vmxPath, $evidenceGuest, $evidenceHost)) | Out-Null
+        return (Get-Content -Raw -LiteralPath $evidenceHost | ConvertFrom-Json)
+    } finally {
+        Remove-Item -LiteralPath $evidenceHost, $harnessHost -ErrorAction SilentlyContinue
+    }
 }
 
 # --- main ---
 
-if (-not (Test-Path $Artifact)) { throw "Artifact not found: $Artifact" }
-if (-not (Test-Path $StubPath)) { throw "Stub not found: $StubPath" }
+if (-not (Test-Path -LiteralPath $Artifact -PathType Leaf)) { throw "Artifact not found: $Artifact" }
+if (-not (Test-Path -LiteralPath $StubPath -PathType Leaf)) { throw "Stub not found: $StubPath" }
+$Artifact = (Resolve-Path -LiteralPath $Artifact).ProviderPath
+$StubPath = (Resolve-Path -LiteralPath $StubPath).ProviderPath
 $vmLabel = if ($VmName) { $VmName }
            elseif ($TargetVm -match '\.vmx$') { [IO.Path]::GetFileNameWithoutExtension($TargetVm) }
            else { $TargetVm }
@@ -437,8 +497,11 @@ $capturedAt = Get-UtcNow
 Write-Verbose "[vm-matrix] hypervisor=$hv vm=$TargetVm snapshot=$VmSnapshot artifact_sha256=$artifactHash"
 
 $capture = switch ($hv) {
-    'hyperv' { Capture-ViaHyperV -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec -Cred $Credential }
-    'vmware' { Capture-ViaVmware -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec -NoRevert:$SkipRevert }
+    'hyperv' { Capture-ViaHyperV -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -ExpectedArtifactSha256 $artifactHash -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec -Cred $Credential }
+    'vmware' { Capture-ViaVmware -Vm $TargetVm -Snapshot $VmSnapshot -HostArtifact $Artifact -ExpectedArtifactSha256 $artifactHash -GuestStaging $GuestStagingDir -TimeoutSec $LaunchTimeoutSec -NoRevert:$SkipRevert }
+}
+if ([string]$capture.guest_artifact_sha256 -cne $artifactHash) {
+    throw 'Capture does not verify the guest artifact SHA-256.'
 }
 
 $entry = [ordered]@{
@@ -446,6 +509,7 @@ $entry = [ordered]@{
     vm_name = $vmLabel
     vm_snapshot = $VmSnapshot
     artifact_sha256 = $artifactHash
+    guest_artifact_sha256 = [string]$capture.guest_artifact_sha256
     stub_sha256 = $stubHash
     source_commit = $SourceCommit
     windows_version = [string]$capture.windows_version

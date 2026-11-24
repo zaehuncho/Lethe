@@ -43,6 +43,12 @@ DEFAULT_MAX_SIG_AGE_HOURS = 48
 DEFAULT_MAX_EVIDENCE_AGE_HOURS = 14 * 24
 CLOCK_SKEW_HOURS = 1
 WINDOWS_11_FIRST_BUILD = 22000
+# Windows release-health base builds. Cumulative update revisions may vary.
+WINDOWS_BUILD_BY_VM = {
+    "w10-22h2": 19045,
+    "w11-23h2": 22631,
+    "w11-24h2": 26100,
+}
 
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
@@ -149,6 +155,10 @@ def _check_per_vm_shape(entry: dict[str, Any], index: int) -> None:
         value = entry.get(key)
         if not isinstance(value, str) or not pattern.fullmatch(value):
             raise MatrixMalformed(f"{label}.{key}: invalid {desc}: {value!r}")
+    if "guest_artifact_sha256" in entry:
+        guest_hash = entry["guest_artifact_sha256"]
+        if not isinstance(guest_hash, str) or not SHA256_RE.fullmatch(guest_hash):
+            raise MatrixMalformed(f"{label}.guest_artifact_sha256: invalid lowercase SHA-256")
     if entry["defender_scan_verdict"] not in {"clean", "found", "error"}:
         raise MatrixMalformed(f"{label}.defender_scan_verdict invalid: {entry['defender_scan_verdict']!r}")
     if entry["authenticode_status"] not in {"Valid", "HashMismatch", "NotSigned", "UnknownError"}:
@@ -167,14 +177,17 @@ def _check_per_vm_shape(entry: dict[str, Any], index: int) -> None:
     _parse_iso8601(entry["evidence_captured_at"], f"{label}.evidence_captured_at")
 
 
-def _windows_family_problem(name: str, version: str) -> str:
-    """'' when the VM name's W10/W11 prefix matches the reported build."""
+def _windows_build_problem(name: str, version: str) -> str:
+    """Check exact builds for the named release VMs and family for custom labels."""
     build = int(version.split(".")[2])
     lowered = name.lower()
     if lowered.startswith("w10") and build >= WINDOWS_11_FIRST_BUILD:
         return f"{name}: reports Windows 11 build {version}, not Windows 10"
     if lowered.startswith("w11") and build < WINDOWS_11_FIRST_BUILD:
         return f"{name}: reports Windows 10 build {version}, not Windows 11"
+    expected_build = WINDOWS_BUILD_BY_VM.get(lowered)
+    if expected_build is not None and (build != expected_build or not version.startswith("10.0.")):
+        return f"{name}: reports Windows build {version}, expected 10.0.{expected_build}"
     return ""
 
 
@@ -201,6 +214,7 @@ def validate(
     expected_stub_sha256: str | None = None,
     expected_artifact_sha256: str | None = None,
     allow_unsigned: bool = False,
+    require_guest_hash: bool = False,
 ) -> None:
     """Raise MatrixMalformed (exit 3) or MatrixInvalid (exit 1); return None on pass."""
     _check_schema(matrix)
@@ -237,7 +251,7 @@ def validate(
             failures.append(
                 f"{entry['vm_name']}: evidence is {int(age_hours)}h old "
                 f"(limit {max_evidence_age_hours}h)")
-        problem = _windows_family_problem(entry["vm_name"], entry["windows_version"])
+        problem = _windows_build_problem(entry["vm_name"], entry["windows_version"])
         if problem:
             failures.append(problem)
 
@@ -255,6 +269,12 @@ def validate(
                 f"{entry['vm_name']}: artifact_sha256 mismatch "
                 f"(top={expected_hash[:12]}..., vm={entry['artifact_sha256'][:12]}...)"
             )
+        guest_hash = entry.get("guest_artifact_sha256")
+        if guest_hash is None:
+            if require_guest_hash:
+                failures.append(f"{entry['vm_name']}: missing guest artifact SHA-256")
+        elif guest_hash != expected_hash:
+            failures.append(f"{entry['vm_name']}: guest artifact SHA-256 differs from the host artifact")
 
     # Per-VM release criteria.
     observed_pass = 0
@@ -326,6 +346,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-artifact-sha256", type=str, default=None)
     parser.add_argument("--allow-unsigned", action="store_true",
                         help="allow a recorded NotSigned status for the v1 EXE qualification")
+    parser.add_argument("--require-guest-hash", action="store_true",
+                        help="require each guest to have verified the artifact SHA-256")
     parser.add_argument(
         "--format",
         choices=("text", "json"),
@@ -366,7 +388,8 @@ def main(argv: list[str] | None = None) -> int:
                  max_evidence_age_hours=args.max_evidence_age_hours,
                  expected_stub_sha256=args.expected_stub_sha256,
                  expected_artifact_sha256=args.expected_artifact_sha256,
-                 allow_unsigned=args.allow_unsigned)
+                 allow_unsigned=args.allow_unsigned,
+                 require_guest_hash=args.require_guest_hash)
     except MatrixMalformed as exc:
         if args.format == "json":
             print(json.dumps({"schema": 1, "ready": False, "error": str(exc)}, sort_keys=True))
