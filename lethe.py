@@ -344,6 +344,23 @@ def _validate_cli_virtualization_specs(
     return tuple(ordered)
 
 
+def _load_virtualization_args(args: argparse.Namespace) -> None:
+    with open(args.selection_args, encoding="utf-8-sig") as stream:
+        lines = stream.read().splitlines()
+    if not lines or len(lines) % 2:
+        raise ValueError("selection arguments must contain flag/value pairs, one argument per line")
+    handlers = {
+        "--virtualize-function": (args.virtualize_function, _virtualization_spec),
+        "--virtualization-tail-exit": (args.virtualization_tail_exit, _virtualization_tail_exit),
+        "--virtualization-gap": (args.virtualization_gap, _virtualization_gap),
+    }
+    for flag, value in zip(lines[::2], lines[1::2]):
+        if flag not in handlers:
+            raise ValueError(f"unsupported flag in selection arguments: {flag!r}")
+        destination, parse = handlers[flag]
+        destination.append(parse(value))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lethe",
@@ -430,6 +447,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="zlib/deflate compression level, 0-9",
     )
     parser.add_argument(
+        "--max-output-bytes", type=_nonnegative_int, metavar="BYTES",
+        help="cap the final packed file size before signing",
+    )
+    parser.add_argument(
         "--server-shard",
         action="store_true",
         help=("request the EXPERIMENTAL server shard path; also requires "
@@ -506,6 +527,10 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME:RVA:SIZE",
         help=("explicit whole function to virtualize; repeatable, with decimal "
               "or 0x-prefixed RVA/size"),
+    )
+    parser.add_argument(
+        "--selection-args", metavar="PATH",
+        help="read experimental virtualization arguments emitted by the selection tool",
     )
     parser.add_argument(
         "--enable-experimental-virtualization",
@@ -621,6 +646,12 @@ def _print_summary(result, verbose: bool) -> None:
 
 def main(argv: "list[str] | None" = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.selection_args:
+        try:
+            _load_virtualization_args(args)
+        except (OSError, ValueError, argparse.ArgumentTypeError) as exc:
+            print(f"error: cannot use --selection-args: {exc}", file=sys.stderr)
+            return EXIT_USAGE
 
     # Friendly pre-flight: a clear message beats a stack trace from the core.
     if not os.path.isfile(args.input):
@@ -708,6 +739,7 @@ def main(argv: "list[str] | None" = None) -> int:
             VirtualizationGapAcknowledgement,
             VirtualizationSpec,
             VirtualizationTailExitApproval,
+            _same_file_or_path,
             pack_file,
         )
     except Exception as exc:  # noqa: BLE001 - report any import failure cleanly
@@ -716,6 +748,9 @@ def main(argv: "list[str] | None" = None) -> int:
         return EXIT_USAGE
 
     output_path = args.output if args.output else _default_output(args.input)
+    if args.selection_args and _same_file_or_path(args.selection_args, output_path):
+        print("error: output must not overwrite the selection arguments file", file=sys.stderr)
+        return EXIT_USAGE
 
     options = PackOptions(
         anti_debug=(args.anti_debug == "on"),
@@ -727,6 +762,7 @@ def main(argv: "list[str] | None" = None) -> int:
         keep_overlay=args.keep_overlay,
         v1_release=args.v1_release,
         compression_level=args.level,
+        max_output_bytes=args.max_output_bytes,
         output_path=output_path,
         is_dll=(True if args.dll else None),  # None => auto-detect from the header
         server_shard=args.server_shard,

@@ -226,6 +226,39 @@ def test_cli_passes_immutable_virtualization_specs(monkeypatch, tmp_path):
     assert captured["indirect"] is True
 
 
+def test_cli_accepts_selection_file_larger_than_a_windows_command_line(monkeypatch, tmp_path):
+    source = tmp_path / "input.exe"
+    source.write_bytes(b"fixture")
+    args_path = tmp_path / "selection.txt"
+    content = "".join(
+        f"--virtualize-function\nfn_{index:04d}_{'x' * 40}:0x{0x1000 + 16 * index:X}:16\n"
+        for index in range(1000)
+    )
+    args_path.write_text(content, encoding="utf-8")
+    assert args_path.stat().st_size > 32767
+    seen = []
+    monkeypatch.setattr(orchestrator, "pack_file",
+                        lambda path, options, progress=None: seen.append(options) or _result())
+
+    assert lethe.main([
+        str(source), "--selection-args", str(args_path),
+        "--enable-experimental-virtualization", "--acknowledge-unproven-indirect-targets",
+        "--stub-path", "fresh.dll", "--max-output-bytes", "500000",
+    ]) == lethe.EXIT_OK
+    assert len(seen[0].virtualization_specs) == 1000
+    assert seen[0].max_output_bytes == 500000
+
+
+def test_selection_file_accepts_only_selection_flags(tmp_path, capsys):
+    source = tmp_path / "input.exe"
+    source.write_bytes(b"fixture")
+    args_path = tmp_path / "selection.txt"
+    args_path.write_text("--stub-path\nother.dll\n", encoding="utf-8")
+
+    assert lethe.main([str(source), "--selection-args", str(args_path)]) == lethe.EXIT_USAGE
+    assert "unsupported flag in selection arguments" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "proof_args",
     [

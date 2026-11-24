@@ -167,6 +167,29 @@ def test_successful_pack_atomically_replaces_existing_output(monkeypatch, tmp_pa
     assert len(stages) == 1 and not os.path.exists(stages[0])
 
 
+@pytest.mark.parametrize("limit", [8, 9])
+def test_output_byte_limit_checks_staged_bytes_before_publication(monkeypatch, tmp_path, limit):
+    source = tmp_path / "app.exe"
+    source.write_bytes(b"source")
+    output = tmp_path / "app.packed.exe"
+    output.write_bytes(b"previous release")
+    stages = _patch_pipeline(monkeypatch, fail=False)
+
+    result = orchestrator.pack_file(str(source), orchestrator.PackOptions(
+        output_path=str(output), is_dll=False, max_output_bytes=limit,
+    ))
+
+    assert result.packed_size == 9
+    assert not os.path.exists(stages[0])
+    if limit == 9:
+        assert result.ok
+        assert output.read_bytes() == b"candidate"
+    else:
+        assert not result.ok
+        assert "exceeds the 8-byte output limit" in result.error
+        assert output.read_bytes() == b"previous release"
+
+
 def test_pack_uses_one_source_snapshot_and_removes_it(monkeypatch, tmp_path):
     source = tmp_path / "app.exe"
     output = tmp_path / "app.packed.exe"

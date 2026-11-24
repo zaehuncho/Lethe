@@ -125,6 +125,7 @@ class PackOptions:
     # refused rather than silently stripped.
     keep_overlay: bool = False
     v1_release: bool = False
+    max_output_bytes: int | None = None
 
 
 @dataclass
@@ -781,6 +782,9 @@ def pack_file(input_path: str, options: PackOptions,
         # --- input validation ------------------------------------------------
         if not os.path.isfile(input_path):
             raise FileNotFoundError(f"input not found: {input_path}")
+        max_output_bytes = getattr(options, "max_output_bytes", None)
+        if max_output_bytes is not None and (type(max_output_bytes) is not int or max_output_bytes < 0):
+            raise ValueError("max_output_bytes must be a non-negative integer")
 
         virtualization_specs = _validate_virtualization_specs(
             getattr(options, "virtualization_specs", ()))
@@ -1057,6 +1061,12 @@ def pack_file(input_path: str, options: PackOptions,
                 f"{keyed.reason or 'unspecified validation failure'}")
         _emit(progress, keyed.summary())
 
+        packed_size = os.path.getsize(stage_path)
+        if max_output_bytes is not None and packed_size > max_output_bytes:
+            raise ValueError(
+                f"packed output is {packed_size:,} bytes and exceeds the "
+                f"{max_output_bytes:,}-byte output limit")
+
         # The shard gate and bootstrap use the same signing-stable PE content
         # ID. Compute it only after the complete artifact exists but before a
         # server shard is stored. Authenticode signing later preserves this ID.
@@ -1091,7 +1101,6 @@ def pack_file(input_path: str, options: PackOptions,
 
         # Size plus structural and keyed validation happen before publication.
         # os.replace is atomic within this directory/filesystem.
-        packed_size = os.path.getsize(stage_path)
         os.replace(stage_path, output_path)
         stage_path = None
         asm_result.output_path = output_path

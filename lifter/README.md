@@ -158,17 +158,41 @@ else + a **differential oracle** that proves every lift correct.
 ## Choosing what to virtualize
 
 `tools/virtualization_select.py IN.exe --output sel.json --emit-args args.txt`
-(`lifter/selection.py`) ranks every eligible function (exact runtime range,
-liftable, no direct edge into its interior) by the work it contains, skips
-functions under `--min-size` (16) bytes and one-call wrappers (frame and
-argument plumbing around a single call or tail jump) unless
-`--include-wrappers`, leaves `--hot-list` functions native, and honours
-`--include`/`--exclude` (name globs or `0x` RVAs; exclude wins, include forces
-past the default filters). `--limit` and `--max-bytecode` cap the automatic
-selection. `--max-generated-bytes BYTES` caps the planner's combined text
-and data sizes, including explicitly included functions. The tool trims the
-lowest-ranked selections and replans until the combined size fits. The
-reported size is measured before PE section alignment and compression.
+plans a selection for an unmanaged x64 EXE. The default ranking skips small
+functions and one-call wrappers and respects the `--hot-list`.
+
+| Choice | Selector options |
+| --- | --- |
+| Exact functions or name groups | Repeat `--only PATTERN`. Use a symbol name, a glob, or a hexadecimal RVA. |
+| Executable PE sections | Repeat `--section PATTERN` with section names such as `.text`. |
+| Linker modules | Supply `--map` from the same build and repeat `--module PATTERN`. The pattern matches the MSVC `Lib:Object` label case-insensitively, such as `*rules.obj`. |
+| All eligible functions in scope | Use `--all-eligible` to consider small functions and wrappers. An explicit `--min-size` remains effective. |
+
+Within each filter type, any pattern can match. A function must match every
+filter type supplied. `--only` also considers small functions and wrappers.
+`--exclude` wins within the scope. `--include` overrides the automatic size,
+wrapper and hot-list filters within the scope.
+
+`--target-functions-percent N` aims for a percentage of all discovered
+functions in scope, including ineligible ones. `--target-code-percent N` uses
+the sum of exact discovered native function lengths in scope. The function
+report lists executable coverage gaps separately. A target rounds up to a
+whole function or byte, and whole-function choices can take the achieved
+coverage above the target. `--require-target` exits with status 1 on a
+shortfall and writes the JSON report when requested. Use the exit status
+before consuming an existing arguments file in automated builds.
+
+`--limit` and `--max-bytecode` cap automatic selection.
+`--max-generated-bytes BYTES` caps the planner's combined text and data
+sizes, including explicitly included functions, before PE section alignment
+and compression. To cap the finished file, pass `--max-output-bytes BYTES`
+to `lethe.py`. That check runs before the packed file replaces the destination.
+
+Pass the emitted arguments file to `lethe.py --selection-args args.txt`.
+Review the reported coverage gaps and record any exact
+`--virtualization-gap` acknowledgements yourself. The pack command requires
+the experimental virtualization opt-in and indirect-target acknowledgement.
+
 The final set is validated by the production planner (`packer/virtualize.py`
 configuration: DIR64, exception metadata, Tier-1 policy, lift) and the
 whole-selection direct-control proof; anything rejected is dropped with its
@@ -179,6 +203,23 @@ and the coverage gaps the owner still has to acknowledge with
 `--virtualization-gap`. End-to-end proof:
 `test_selection_tool_output_packs_and_matches_original` (the whole CRT-linked
 corpus, CRT startup included, packed from the tool's arguments).
+
+### Virtualization release roadmap
+
+1. **Bind saved selections to the input build.** Record the source EXE hash and
+   optional MAP hash in the report. Have the packer verify them against its
+   source snapshot when loading a saved plan.
+2. **Reduce bytes per selected function.** Prototype versioned compression before
+   page sealing. Keep page authentication and reject invalid decoded sizes.
+   Qualify the change on the same selected functions and compare final file
+   size, startup, and warm VM calls.
+3. **Expand proven native coverage.** Start with chained unwind ranges, then
+   common SSE moves. Add differential and native regression fixtures and
+   rerun scoped function and byte coverage on the same representative inputs.
+4. **Qualify a release profile.** Run representative packed EXEs on the supported
+   Windows matrix with the chosen coverage, size, and latency budgets.
+   Document the supported compiler and function shapes before promoting the
+   experimental profile.
 
 Still **bails** (left native — correctness over coverage): indirect
 (`call reg`, `call [reg]`), recursive, over-depth, or context-ambiguous
