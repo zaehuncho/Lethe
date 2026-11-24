@@ -353,6 +353,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("input", help="path to the unmanaged x64 PE to pack")
     parser.add_argument(
+        "--v1-release", action="store_true",
+        help="require an unmanaged x64 EXE with experimental features off",
+    )
+    parser.add_argument(
         "output",
         nargs="?",
         default=None,
@@ -622,6 +626,13 @@ def main(argv: "list[str] | None" = None) -> int:
     if not os.path.isfile(args.input):
         print(f"error: input file not found: {args.input}", file=sys.stderr)
         return EXIT_USAGE
+    if args.v1_release and any((
+        args.enable_experimental_dll, args.enable_experimental_server_shard,
+        args.enable_experimental_virtualization, args.llvm_obf_level is not None,
+        args.llvm_obf_seed is not None,
+    )):
+        print("error: --v1-release excludes experimental build options", file=sys.stderr)
+        return EXIT_USAGE
     if args.llvm_obf_level is not None or args.llvm_obf_seed is not None:
         tool = _find_llvm_obf_tool(_SCRIPT_DIR)
         if tool is None:
@@ -714,6 +725,7 @@ def main(argv: "list[str] | None" = None) -> int:
         process_hardening=args.process_hardening,
         tamper_monitor=args.tamper_monitor,
         keep_overlay=args.keep_overlay,
+        v1_release=args.v1_release,
         compression_level=args.level,
         output_path=output_path,
         is_dll=(True if args.dll else None),  # None => auto-detect from the header

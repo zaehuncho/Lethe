@@ -24,7 +24,8 @@
 param(
     [string]$StubPath = '',
     [string]$PythonExe = '',
-    [string]$BuildDir = ''
+    [string]$BuildDir = '',
+    [switch]$ExeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,6 +89,22 @@ function Report-Pass($msg) {
 function Report-Fail($msg) {
     $script:Total++
     Write-Host "  [FAIL] $msg" -ForegroundColor Red
+}
+
+function Complete-Roundtrip {
+    Write-Host ''
+    Write-Host '-------------------------------------------' -ForegroundColor White
+    if ($script:Total -eq 0) {
+        Write-Host "  0/0 passed -- no tests ran" -ForegroundColor Yellow
+        exit 1
+    } elseif ($script:Passed -eq $script:Total) {
+        Write-Host "  $($script:Passed)/$($script:Total) passed -- PASS" -ForegroundColor Green
+        exit 0
+    } else {
+        $failed = $script:Total - $script:Passed
+        Write-Host "  $($script:Passed)/$($script:Total) passed ($failed failed) -- FAIL" -ForegroundColor Red
+        exit 1
+    }
 }
 
 function Section($msg) {
@@ -157,16 +174,18 @@ Section 'Step 0: prerequisite check'
 $missing = @()
 if (-not (Test-Path -LiteralPath $OrigExe))  { $missing += 'tests/build/sample_exe.exe' }
 if (-not (Test-Path -LiteralPath $ReturnEntryExe)) { $missing += 'tests/build/return_entry_exe.exe' }
-if (-not (Test-Path -LiteralPath $OrigDll))   { $missing += 'tests/build/sample_dll.dll' }
-if (-not (Test-Path -LiteralPath $HostExe))   { $missing += 'tests/build/host.exe' }
-if (-not (Test-Path -LiteralPath $StaticHostExe)) { $missing += 'tests/build/static_host.exe' }
-if (-not (Test-Path -LiteralPath $ReloadHostExe)) { $missing += 'tests/build/reload_host.exe' }
-if (-not (Test-Path -LiteralPath $CfgSuppressionHostExe)) { $missing += 'tests/build/cfg_suppression_host.exe' }
-if (-not (Test-Path -LiteralPath $PreexistingTlsHostExe)) { $missing += 'tests/build/preexisting_tls_host.exe' }
-foreach ($case in $AuxiliaryDllCases) {
-    foreach ($file in @($case.Dll, $case.Host)) {
-        if (-not (Test-Path -LiteralPath (Join-Path $BuildDir $file))) {
-            $missing += "tests/build/$file"
+if (-not $ExeOnly) {
+    if (-not (Test-Path -LiteralPath $OrigDll))   { $missing += 'tests/build/sample_dll.dll' }
+    if (-not (Test-Path -LiteralPath $HostExe))   { $missing += 'tests/build/host.exe' }
+    if (-not (Test-Path -LiteralPath $StaticHostExe)) { $missing += 'tests/build/static_host.exe' }
+    if (-not (Test-Path -LiteralPath $ReloadHostExe)) { $missing += 'tests/build/reload_host.exe' }
+    if (-not (Test-Path -LiteralPath $CfgSuppressionHostExe)) { $missing += 'tests/build/cfg_suppression_host.exe' }
+    if (-not (Test-Path -LiteralPath $PreexistingTlsHostExe)) { $missing += 'tests/build/preexisting_tls_host.exe' }
+    foreach ($case in $AuxiliaryDllCases) {
+        foreach ($file in @($case.Dll, $case.Host)) {
+            if (-not (Test-Path -LiteralPath (Join-Path $BuildDir $file))) {
+                $missing += "tests/build/$file"
+            }
         }
     }
 }
@@ -204,6 +223,7 @@ Write-Host '  Packing sample_exe.exe ...'
 Remove-Item -LiteralPath $PackedExe -Force -ErrorAction SilentlyContinue
 
 $returnPackArgs = @($Orionpack, $ReturnEntryExe, $ReturnEntryPackedExe)
+if ($ExeOnly) { $returnPackArgs += '--v1-release' }
 if ($StubPath) { $returnPackArgs += @('--stub-path', $StubPath) }
 $returnPack = Invoke-Captured -FilePath $PythonExe -Arguments $returnPackArgs
 if ($returnPack.ExitCode -ne 0 -or
@@ -225,6 +245,7 @@ $packArgs = @(
     $OrigExe,
     $PackedExe
 )
+if ($ExeOnly) { $packArgs += '--v1-release' }
 if ($StubPath) { $packArgs += @('--stub-path', $StubPath) }
 $packResult = Invoke-Captured -FilePath $PythonExe -Arguments $packArgs
 if ($packResult.ExitCode -ne 0) {
@@ -281,6 +302,8 @@ Remove-Item -LiteralPath $PackedExe -Force -ErrorAction SilentlyContinue
 # ---------------------------------------------------------------------------
 # Step 2 -- DLL round-trip.
 # ---------------------------------------------------------------------------
+if ($ExeOnly) { Complete-Roundtrip }
+
 Section 'Step 2: DLL round-trip'
 
 # 2a. Pack.
@@ -444,19 +467,7 @@ foreach ($case in $AuxiliaryDllCases) {
 # ---------------------------------------------------------------------------
 # Summary.
 # ---------------------------------------------------------------------------
-Write-Host ''
-Write-Host '-------------------------------------------' -ForegroundColor White
-if ($script:Total -eq 0) {
-    Write-Host "  0/0 passed -- no tests ran" -ForegroundColor Yellow
-    exit 1
-} elseif ($script:Passed -eq $script:Total) {
-    Write-Host "  $($script:Passed)/$($script:Total) passed -- PASS" -ForegroundColor Green
-    exit 0
-} else {
-    $failed = $script:Total - $script:Passed
-    Write-Host "  $($script:Passed)/$($script:Total) passed ($failed failed) -- FAIL" -ForegroundColor Red
-    exit 1
-}
+Complete-Roundtrip
 
 } # end try
 finally {

@@ -4,11 +4,10 @@ Use this checklist for a candidate intended to leave the development machine.
 Passing it establishes a recorded release gate, not universal security or
 compatibility.
 
-The currently releasable envelope remains an unmanaged x64 EXE with anti-debug,
-process hardening, and memory guard disabled. Guarded DLL packing now has native
-dynamic/static consumer, TLS, unwind, export-suppression, attach-failure, and
-unload/reload proof, but it remains behind the experimental CLI gate until every
-required DLL matrix row is green. Server-shard mode remains experimental.
+Lethe v1 targets supported unmanaged Windows x64 EXEs. Use `--v1-release`
+when packing the release EXE. DLL packing, server shards, selected-function
+virtualization, anti-debug, process hardening, memory guard, the tamper
+monitor and LLVM obfuscation are outside the v1 release profile.
 
 ## 1. Establish provenance
 
@@ -40,11 +39,10 @@ uv run pytest tests/test_lifter.py tests/test_lifter_internal_calls.py `
 Record the command output and exact pass/skip counts. A skipped optional
 dependency is not a validated subsystem.
 
-Run the publication policy gate on the exact candidate commit:
-
-```powershell
-uv run python tools/release_check.py
-```
+Check source policy on the exact candidate commit with
+`uv run python tools/release_check.py --source-only`. Run the full
+`uv run python tools/release_check.py` after the approved stub and manifest
+are committed.
 
 ## 3. Preflight the native candidate
 
@@ -65,14 +63,17 @@ $seed   = '<recorded 64-hex-digit seed>'
 
 The full staging run creates a new, previously nonexistent staging directory.
 It performs a fresh VS2022 x64 Release build with `/W4 /WX /Brepro`, verifies
-MSVC and the committed Python 3.12 lock, runs non-empty CTest, runs the complete
-EXE/DLL round trip and native production corpus against one immutable stub
-SHA-256, and evaluates the `all` production matrix.
+MSVC and the committed Python 3.12 lock, runs non-empty CTest, then runs the
+EXE round trip and native EXE corpus against one immutable stub SHA-256. The
+`v1-exe` gate requires evidence for that stub and the exact signed EXE.
 
 ```powershell
+$signedExe = (Resolve-Path release\App.packed.exe).Path
 .\.venv\Scripts\python.exe .\tools\promote_stub.py `
   --source-commit $commit `
   --shuffle-seed $seed `
+  --scope v1-exe `
+  --release-artifact $signedExe `
   --stage-dir .test-release-candidate
 ```
 
@@ -89,8 +90,8 @@ but no approved candidate manifest.
 
 ## 4. Validate the real application
 
-- Pack the intended unmanaged x64 EXE with the freshly built stub via
-  `--stub-path`.
+- Pack the intended unmanaged x64 EXE with `--v1-release` and supply the
+  freshly built stub via `--stub-path`.
 - Exercise startup, shutdown, worker threads, exceptions, resources, updates,
   and application-specific workflows.
 - Inspect the output's architecture, imports, section protections, signature
@@ -99,14 +100,12 @@ but no approved candidate manifest.
   native negative test. Unsupported load-config families, XFG metadata for
   generated thunks, and any unbound outer mitigation clone must fail the release
   matrix; a successful pack must never imply that CFG was silently removed.
-- Test anti-debug on/off. Test memory guard only if it is part of the candidate.
 - Retain an unpacked, symbolized canary for support and rollback.
 
 ## 5. Experimental feature containment
 
-- Confirm the release command does not use `--enable-experimental-dll`,
-  `--enable-experimental-server-shard`, `--memory-guard`, or
-  `--anti-debug on`.
+- Use `--v1-release` to reject experimental build options. The production
+  gate also checks the packed EXE's container before accepting VM evidence.
 - Treat DLL native evidence as proof only for the declared guarded fixture
   envelope. Do not call DLL release-supported until generated-thunk XFG
   coverage, clean provenance, and the clean-VM matrix are green. Offset-root
@@ -121,12 +120,11 @@ but no approved candidate manifest.
 - The staging tool and CI workflow never modify
   `stub/prebuilt/lethe_stub_x64.dll` or its tracked manifest. The legacy
   `build_stub.ps1 -Promote` switch fails closed.
-- The complete `all` matrix must be green. A green EXE subset cannot bypass a
-  red DLL lane, and `--validate-only` is never promotion evidence.
+- The `v1-exe` matrix must be green. The `all` matrix is the broader
+  development compatibility gate. `--validate-only` validates the schema.
 - Review the staged DLL, manifest, and hashed evidence as one indivisible unit.
-- Publication remains a separate reviewed operation and is unavailable while
-  any matrix row is blocked, partial, experimental, failing, or unverified.
-- Pack the application, then Authenticode-sign the packed output and launcher.
+- Publication remains a separate reviewed operation after the v1 gate passes.
+- Pack the application, then Authenticode-sign and timestamp the packed EXE.
 - Verify signatures and timestamp chains on a clean machine.
 - Run current Windows Defender scans and launch/runtime smoke tests on a clean VM
   (`RELEASE_SCAN_RUNBOOK.md`). The gate accepts that evidence only for the stub

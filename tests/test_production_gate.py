@@ -37,6 +37,26 @@ def test_repository_matrix_is_valid_and_explicitly_red() -> None:
     assert "mitigation.load_config_cfg_xfg" not in all_blocker_ids
 
 
+def test_v1_profile_requires_exe_evidence_and_retains_external_gates() -> None:
+    matrix = production_gate.load_matrix(MATRIX)
+    checks = {
+        check: "passed"
+        for feature in matrix["features"]
+        for check in feature.get("native_checks", [])
+        if check.startswith("exe.")
+    }
+    evidence = {"by_id": checks, "tracked_source_dirty": False}
+    result = production_gate.evaluate(matrix, "v1-exe", evidence)
+    assert {item["id"] for item in result["blockers"]} == {
+        "provenance.fresh_native_stub", "release.clean_vm_matrix",
+    }
+
+    del checks["exe.delay.runtime"]
+    result = production_gate.evaluate(matrix, "v1-exe", evidence)
+    assert any(item["id"] == "loader.delay_imports" and item["status"] == "evidence-failed"
+               for item in result["blockers"])
+
+
 def test_json_cli_result_is_machine_readable(capsys: pytest.CaptureFixture[str]) -> None:
     assert production_gate.main(["--scope", "exe", "--format", "json"]) == 1
     payload = json.loads(capsys.readouterr().out)

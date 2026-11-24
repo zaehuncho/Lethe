@@ -10,7 +10,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$OutDir = ''
+    [string]$OutDir = '',
+    [switch]$ExeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -116,6 +117,16 @@ Invoke-Tool 'link.exe' @(
     '/BASE:0x145000000', '/DELAYLOAD:compat_dependency.dll',
     "/OUT:$delayExe", "/LIBPATH:$OutDir", $exeObject, $resourceObject,
     'compat_dependency.lib', 'delayimp.lib')
+
+if ($ExeOnly) {
+    foreach ($artifact in @($dependencyDll, $dependencyLib, $coreExe, $delayExe)) {
+        if (-not (Test-Path -LiteralPath $artifact)) {
+            throw "missing expected artifact: $artifact"
+        }
+    }
+    Write-Step "OK: EXE corpus built under $OutDir"
+    exit 0
+}
 
 Invoke-Tool 'cl.exe' @(
     '/nologo', '/W4', '/WX', '/O2', '/MD', '/guard:cf', '/c',

@@ -24,6 +24,7 @@ from typing import Any, Iterable, Sequence
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from packer.container import V1_EXE_SCOPE
 from tools import production_gate
 
 
@@ -380,8 +381,11 @@ def validate_corpus_evidence(
     *,
     expected_commit: str,
     expected_hash: str,
+    scope: str = "all",
 ) -> dict[str, Any]:
     evidence = production_gate.load_evidence(evidence_path)
+    if scope == V1_EXE_SCOPE and evidence.get("scope") != scope:
+        raise PromotionError("production corpus evidence does not match the v1 EXE profile")
     if evidence["source_commit"] != expected_commit:
         raise PromotionError("production corpus evidence names a different source commit")
     if evidence["tracked_source_dirty"]:
@@ -395,9 +399,9 @@ def validate_corpus_evidence(
     return evidence
 
 
-def validate_gate_payload(payload: dict[str, Any]) -> None:
-    if payload.get("schema") != 1 or payload.get("scope") != "all":
-        raise PromotionError("production compatibility result is malformed or not all-scope")
+def validate_gate_payload(payload: dict[str, Any], *, scope: str = "all") -> None:
+    if payload.get("schema") != 1 or payload.get("scope") != scope:
+        raise PromotionError(f"production compatibility result is malformed or does not match {scope}")
     if payload.get("ready") is not True or payload.get("blocker_count") != 0:
         blockers = payload.get("blockers", [])
         ids = ", ".join(str(item.get("id", "unknown")) for item in blockers[:8])
@@ -415,6 +419,7 @@ def build_manifest(
     ctest_count: int,
     evidence_paths: Iterable[Path],
     stage_dir: Path,
+    scope: str = "all",
 ) -> dict[str, Any]:
     artifact_hash = sha256_file(staged_stub)
     passed, total = roundtrip_counts
@@ -444,10 +449,10 @@ def build_manifest(
         "ctest_version": host["ctest_version"],
         "dependency_locks": source["locked_files"],
         **dvm_provenance,
-        "native_roundtrip": "passed-9-of-9",
+        "native_roundtrip": "passed" if scope == V1_EXE_SCOPE else "passed-9-of-9",
         "native_roundtrip_actual": {"passed": passed, "total": total},
         "ctest": {"passed": ctest_count, "total": ctest_count},
-        "production_scope": "all",
+        "production_scope": scope,
         "provenance_status": "clean",
         "evidence": evidence,
     }
@@ -479,6 +484,8 @@ def _load_json_output(record: CommandRecord, label: str) -> dict[str, Any]:
 
 def execute(args: argparse.Namespace) -> Path | None:
     source_commit = args.source_commit.strip()
+    scope = args.scope
+    fixture_scope = ["-ExeOnly"] if scope == V1_EXE_SCOPE else []
     shuffle_seed = args.shuffle_seed.lower()
     if SEED_RE.fullmatch(shuffle_seed) is None or len(shuffle_seed) % 2:
         raise PromotionError("--shuffle-seed must contain an even number of hex digits")
@@ -490,6 +497,7 @@ def execute(args: argparse.Namespace) -> Path | None:
 
     plan = {
         "mode": "stage-only",
+        "scope": scope,
         "source_commit": source_commit,
         "shuffle_seed": shuffle_seed,
         "stage_dir": str(stage_dir),
@@ -525,6 +533,14 @@ def execute(args: argparse.Namespace) -> Path | None:
         _record(path, record)
         records.append((path, record))
         return record
+
+    source_policy = run_recorded(
+        [host["python"], ROOT / "tools" / "release_check.py", "--source-only"],
+        name="public-source-policy",
+        path_name="source-policy.json",
+    )
+    if source_policy.exit_code != 0:
+        raise PromotionError("public source policy failed")
 
     uv_record = run_recorded(
         [host["uv"], "sync", "--frozen", "--group", "dev"],
@@ -589,7 +605,7 @@ def execute(args: argparse.Namespace) -> Path | None:
     _require_unchanged_artifact(built_stub, artifact_hash, "CTest")
 
     sample_build = run_recorded(
-        [host["powershell"], "-NoProfile", "-File", ROOT / "tests" / "build_samples.ps1", "-OutDir", ROOT / "tests" / "build"],
+        [host["powershell"], "-NoProfile", "-File", ROOT / "tests" / "build_samples.ps1", "-OutDir", ROOT / "tests" / "build", *fixture_scope],
         name="roundtrip-fixture-build",
         path_name="roundtrip-fixture-build.json",
         artifact_hash=artifact_hash,
@@ -599,8 +615,8 @@ def execute(args: argparse.Namespace) -> Path | None:
         roundtrip = None
     else:
         roundtrip = run_recorded(
-            [host["powershell"], "-NoProfile", "-File", ROOT / "tests" / "roundtrip.ps1", "-StubPath", built_stub, "-PythonExe", host["python"]],
-            name="exe-dll-roundtrip",
+            [host["powershell"], "-NoProfile", "-File", ROOT / "tests" / "roundtrip.ps1", "-StubPath", built_stub, "-PythonExe", host["python"], *fixture_scope],
+            name="native-roundtrip",
             path_name="roundtrip.json",
             artifact_hash=artifact_hash,
         )
@@ -609,11 +625,11 @@ def execute(args: argparse.Namespace) -> Path | None:
         except PromotionError as exc:
             roundtrip_counts = (0, 0)
             failures.append(str(exc))
-    _require_unchanged_artifact(built_stub, artifact_hash, "EXE/DLL round-trip")
+    _require_unchanged_artifact(built_stub, artifact_hash, "native round-trip")
 
     corpus_dir = stage_dir / "corpus"
     corpus_build = run_recorded(
-        [host["powershell"], "-NoProfile", "-File", ROOT / "tests" / "build_production_corpus.ps1", "-OutDir", corpus_dir],
+        [host["powershell"], "-NoProfile", "-File", ROOT / "tests" / "build_production_corpus.ps1", "-OutDir", corpus_dir, *fixture_scope],
         name="production-corpus-build",
         path_name="production-corpus-build.json",
         artifact_hash=artifact_hash,
@@ -623,7 +639,7 @@ def execute(args: argparse.Namespace) -> Path | None:
         failures.append(f"production corpus build failed with exit {corpus_build.exit_code}")
     else:
         corpus = run_recorded(
-            [host["powershell"], "-NoProfile", "-File", ROOT / "tests" / "production_corpus.ps1", "-StubPath", built_stub, "-PythonExe", host["python"], "-BuildDir", corpus_dir, "-EvidencePath", corpus_evidence_path],
+            [host["powershell"], "-NoProfile", "-File", ROOT / "tests" / "production_corpus.ps1", "-StubPath", built_stub, "-PythonExe", host["python"], "-BuildDir", corpus_dir, "-EvidencePath", corpus_evidence_path, *fixture_scope],
             name="production-corpus",
             path_name="production-corpus.json",
             artifact_hash=artifact_hash,
@@ -635,6 +651,7 @@ def execute(args: argparse.Namespace) -> Path | None:
                 corpus_evidence_path,
                 expected_commit=source_commit,
                 expected_hash=artifact_hash,
+                scope=scope,
             )
         except (PromotionError, production_gate.MatrixError) as exc:
             failures.append(str(exc))
@@ -642,23 +659,25 @@ def execute(args: argparse.Namespace) -> Path | None:
 
     gate_args: list[str | os.PathLike[str]] = [
         host["python"], ROOT / "tools" / "production_gate.py",
-        "--scope", "all", "--format", "json",
+        "--scope", scope, "--format", "json",
         # The tracked prebuilt cannot be clean until this run succeeds, so the
         # stub-provenance row is judged against the candidate and the corpus
         # evidence it just produced. Every other row is still required.
         "--candidate-stub", built_stub,
     ]
+    if args.release_artifact:
+        gate_args.extend(("--release-artifact", args.release_artifact.resolve()))
     if corpus_evidence_path.is_file():
         gate_args.extend(("--evidence", corpus_evidence_path))
     gate = run_recorded(
         gate_args,
-        name="all-scope-production-gate",
+        name="production-gate",
         path_name="production-gate.json",
         artifact_hash=artifact_hash,
     )
     try:
         gate_payload = _load_json_output(gate, "production compatibility gate")
-        validate_gate_payload(gate_payload)
+        validate_gate_payload(gate_payload, scope=scope)
     except PromotionError as exc:
         failures.append(str(exc))
     if gate.exit_code != 0 and not any("production compatibility gate" in item for item in failures):
@@ -697,6 +716,7 @@ def execute(args: argparse.Namespace) -> Path | None:
         ctest_count=ctest_count,
         evidence_paths=evidence_paths,
         stage_dir=stage_dir,
+        scope=scope,
     )
     staged_manifest = stage_dir / PREBUILT_MANIFEST.name
     atomic_write_json(staged_manifest, manifest)
@@ -720,6 +740,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--shuffle-seed", required=True)
     parser.add_argument("--stage-dir", type=Path)
+    parser.add_argument("--scope", choices=(V1_EXE_SCOPE, "all"), default=V1_EXE_SCOPE)
+    parser.add_argument("--release-artifact", type=Path,
+                        help="exact signed EXE required for v1 staging")
     parser.add_argument(
         "--dry-run",
         action="store_true",

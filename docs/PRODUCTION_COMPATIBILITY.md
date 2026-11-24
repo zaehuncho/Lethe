@@ -2,8 +2,9 @@
 
 Production readiness is declared in
 [`production_compatibility.json`](production_compatibility.json). The file is
-machine-validated and intentionally remains red while any required EXE or DLL
-contract is failing, partial, experimental, blocked, or unverified.
+machine-validated. The `v1-exe` scope covers unmanaged x64 EXE packing with
+experimental features off and requires the exact signed EXE and clean-VM
+evidence. The `all` scope covers the full development EXE and DLL contract.
 
 The declaration is not a test counter. A feature marked `proven` must name
 repository evidence. Native runtime features can additionally name

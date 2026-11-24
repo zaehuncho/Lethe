@@ -280,7 +280,7 @@ def test_keyed_invalid_stage_is_not_uploaded_or_published_and_is_removed(
 
 
 def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
-                       decoy_offsets: tuple[int, ...]) -> bytes:
+                       decoy_offsets: tuple[int, ...], flags: int = 0) -> bytes:
     """Build enough PE geometry for report.validate_packed behavioral tests."""
     blob = bytearray(0xE00)
     blob[:2] = b"MZ"
@@ -309,7 +309,7 @@ def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
         original_size_of_image=0x2000,
         oep_rva=0x1000,
         is_dll=0,
-        flags=0,
+        flags=flags,
         section_count=1,
         meta_rva=0x4000,
         meta_stored_size=0x80,
@@ -329,6 +329,19 @@ def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
     for offset in live_offsets + decoy_offsets:
         blob[offset:offset + len(info)] = info
     return bytes(blob)
+
+
+@pytest.mark.parametrize("flag", [
+    container.FLAG_ANTIDEBUG, container.FLAG_MEMGUARD, container.FLAG_PAGED_DVM,
+    container.FLAG_TAMPER_MONITOR, container.FLAG_PROCESS_HARDENING,
+    container.FLAG_SERVER_SHARD_PIPE, container.FLAG_MEMGUARD_EVICT,
+    container.FLAG_MEMGUARD_BIND,
+])
+def test_v1_artifact_excludes_experimental_flags(flag):
+    blob = _minimal_packed_pe(live_offsets=(0x200,), decoy_offsets=(), flags=flag)
+
+    assert report.validate_packed_bytes(blob).ok
+    assert not report.validate_packed_bytes(blob, v1_exe=True).ok
 
 
 def test_validator_ignores_read_only_decoy_and_accepts_one_live_container(tmp_path):

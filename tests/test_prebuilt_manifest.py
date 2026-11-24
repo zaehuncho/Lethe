@@ -49,7 +49,8 @@ def test_legacy_manifest_is_never_release_approved(tmp_path):
         assemble._validate_release_stub_manifest(str(stub), blob)
 
 
-def test_clean_matching_manifest_is_release_approved(tmp_path):
+@pytest.mark.parametrize("scope", ("all", "v1-exe"))
+def test_clean_matching_manifest_is_release_approved(tmp_path, scope):
     stub = tmp_path / "lethe_stub_x64.dll"
     manifest = tmp_path / "lethe_stub_x64.manifest.json"
     blob = b"fresh stub candidate"
@@ -61,9 +62,9 @@ def test_clean_matching_manifest_is_release_approved(tmp_path):
         "sha256": hashlib.sha256(blob).hexdigest(),
         "source_dirty": False,
         "provenance_status": "clean",
-        "native_roundtrip": "passed-9-of-9",
+        "native_roundtrip": "passed" if scope == "v1-exe" else "passed-9-of-9",
         "native_roundtrip_actual": {"passed": 11, "total": 11},
-        "production_scope": "all",
+        "production_scope": scope,
         "dvm_shuffle_seed": "00112233",
         "dvm_opcode_mapping_sha256": "1" * 64,
         "dvm_handler_variant_sha256": "2" * 64,
@@ -72,6 +73,9 @@ def test_clean_matching_manifest_is_release_approved(tmp_path):
     }), encoding="utf-8")
 
     assemble._validate_release_stub_manifest(str(stub), blob)
+    if scope == "v1-exe":
+        with pytest.raises(assemble.AssembleError, match="experimental features off"):
+            assemble._validate_release_stub_manifest(str(stub), blob, v1_exe_compatible=False)
 
 
 def test_clean_manifest_with_wrong_hash_is_rejected(tmp_path):

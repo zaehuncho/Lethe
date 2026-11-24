@@ -2,6 +2,7 @@
 """Fail-closed checks for a Lethe public-release source tree."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -11,6 +12,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+
+from packer.container import V1_EXE_SCOPE
+
 STUB = ROOT / "stub" / "prebuilt" / "lethe_stub_x64.dll"
 MANIFEST = STUB.with_name("lethe_stub_x64.manifest.json")
 REQUIRED_FILES = (
@@ -82,7 +88,7 @@ def _check_manifest(errors: list[str]) -> None:
         "size_bytes": len(blob),
         "source_dirty": False,
         "provenance_status": "clean",
-        "native_roundtrip": "passed-9-of-9",
+        "native_roundtrip": "passed",
     }
     for key, wanted in checks.items():
         if metadata.get(key) != wanted:
@@ -99,8 +105,8 @@ def _check_manifest(errors: list[str]) -> None:
                 total < 1 or passed != total):
             errors.append("prebuilt manifest native round-trip counts are not full N/N")
 
-    if metadata.get("production_scope") != "all":
-        errors.append("prebuilt manifest is not bound to the all-scope production gate")
+    if metadata.get("production_scope") != V1_EXE_SCOPE:
+        errors.append("prebuilt manifest is not bound to the v1 EXE production gate")
     seed = metadata.get("dvm_shuffle_seed")
     if (not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]+", seed) or
             len(seed) % 2):
@@ -151,7 +157,11 @@ def _check_production_matrix(errors: list[str]) -> None:
         errors.append(f"production compatibility matrix is invalid: {detail}")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-only", action="store_true",
+                        help="check source policy during development without approving the stub")
+    args = parser.parse_args(argv)
     errors: list[str] = []
     tracked = _tracked_files()
     tracked_set = set(tracked)
@@ -190,7 +200,8 @@ def main() -> int:
             errors.append(
                 f"V3 bootstrap must be pipe-only; forbidden legacy token {token!r} found")
 
-    _check_manifest(errors)
+    if not args.source_only:
+        _check_manifest(errors)
     _check_workflow_pins(errors)
     _check_production_matrix(errors)
 
@@ -199,7 +210,8 @@ def main() -> int:
         for error in errors:
             print(f"  - {error}", file=sys.stderr)
         return 1
-    print(f"Public release check: PASS ({len(tracked)} tracked files)")
+    label = "Source policy" if args.source_only else "Public release check"
+    print(f"{label}: PASS ({len(tracked)} tracked files)")
     return 0
 
 

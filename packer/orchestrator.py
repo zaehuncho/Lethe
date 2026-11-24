@@ -37,7 +37,7 @@ _IMAGE_FILE_DLL = 0x2000
 # bricks the packed binary (it is keyed to a shard the real server never receives),
 # so a hostname mismatch HARD-FAILS the pack. Override only with an explicit
 # allow_unpinned_host / --allow-unpinned-host (e.g. a staging host).
-_SHARD_API_HOST = "api.zaeorion.com"
+_SHARD_API_HOST = "shard.example.invalid"
 _MAX_SHARD_RESPONSE = 64 * 1024
 
 
@@ -124,6 +124,7 @@ class PackOptions:
     # unchanged to the output. Off by default: an input with an overlay is
     # refused rather than silently stripped.
     keep_overlay: bool = False
+    v1_release: bool = False
 
 
 @dataclass
@@ -783,6 +784,12 @@ def pack_file(input_path: str, options: PackOptions,
 
         virtualization_specs = _validate_virtualization_specs(
             getattr(options, "virtualization_specs", ()))
+        if options.v1_release and any((
+            options.is_dll, options.anti_debug, options.memory_guard,
+            options.memory_guard_evict, options.memory_guard_bind, options.process_hardening,
+            options.tamper_monitor, options.server_shard, virtualization_specs,
+        )):
+            raise ValueError("v1 requires an x64 EXE with experimental features off")
         virtualization_enabled = os.environ.get(_VIRTUALIZATION_GATE) == "1"
         if virtualization_specs and not virtualization_enabled:
             raise ValueError(
@@ -845,9 +852,11 @@ def pack_file(input_path: str, options: PackOptions,
          source_identity) = _snapshot_source(input_path, out_dir)
 
         is_dll = options.is_dll
-        if is_dll is None:
+        if is_dll is None or options.v1_release:
             _emit(progress, "detecting PE type")
             is_dll = detect_is_dll(source_snapshot_path)
+        if options.v1_release and is_dll:
+            raise ValueError("v1 releases support unmanaged x64 EXEs only")
         eff = replace(options, is_dll=is_dll, output_path=output_path)
         if is_dll and eff.memory_guard:
             raise ValueError(

@@ -53,7 +53,7 @@ clean, separable component.
 
 ```powershell
 # pack a supported unmanaged x64 EXE
-python lethe.py yourapp.exe yourapp.packed.exe
+python lethe.py --v1-release yourapp.exe yourapp.packed.exe
 
 # inventory exact function candidates and lift blockers without modifying input
 python tools/virtualization_report.py yourapp.exe --format table

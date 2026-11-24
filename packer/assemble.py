@@ -680,7 +680,9 @@ def _release_manifest_path(stub_path: str) -> str:
     return stem + ".manifest.json"
 
 
-def _validate_release_stub_manifest(stub_path: str, blob: bytes) -> None:
+def _validate_release_stub_manifest(
+    stub_path: str, blob: bytes, *, v1_exe_compatible: bool = True,
+) -> None:
     """Require integrity and clean-source provenance for the bundled stub."""
     manifest_path = _release_manifest_path(stub_path)
     try:
@@ -692,7 +694,7 @@ def _validate_release_stub_manifest(stub_path: str, blob: bytes) -> None:
             "Stage a clean, fully gated candidate with tools/promote_stub.py.") from exc
 
     digest = hashlib.sha256(blob).hexdigest()
-    if metadata.get("schema") != 1:
+    if not isinstance(metadata, dict) or metadata.get("schema") != 1:
         raise AssembleError("release stub manifest has an unsupported schema")
     if metadata.get("artifact") != os.path.basename(stub_path):
         raise AssembleError("release stub manifest names a different artifact")
@@ -706,7 +708,9 @@ def _validate_release_stub_manifest(stub_path: str, blob: bytes) -> None:
             "provenance_status='clean' and source_dirty=false). Build a fresh "
             "candidate and pass --stub-path for validation, or stage one with "
             "tools/promote_stub.py.")
-    if metadata.get("native_roundtrip") != "passed-9-of-9":
+    scope = metadata.get("production_scope")
+    roundtrip_marker = "passed" if scope == container.V1_EXE_SCOPE else "passed-9-of-9"
+    if metadata.get("native_roundtrip") != roundtrip_marker:
         raise AssembleError(
             "bundled stub is missing the compatibility round-trip marker; "
             "stage it through tools/promote_stub.py.")
@@ -719,8 +723,10 @@ def _validate_release_stub_manifest(stub_path: str, blob: bytes) -> None:
     if (type(passed) is not int or type(total) is not int or
             total < 1 or passed != total):
         raise AssembleError("bundled stub native round-trip is not a full N/N pass")
-    if metadata.get("production_scope") != "all":
-        raise AssembleError("bundled stub is not approved by the all-scope production gate")
+    if scope not in ("all", container.V1_EXE_SCOPE):
+        raise AssembleError("bundled stub has no approved production scope")
+    if scope == container.V1_EXE_SCOPE and not v1_exe_compatible:
+        raise AssembleError("v1 bundled stub supports only x64 EXEs with experimental features off")
 
     def valid_hex(value, length=None):
         return (isinstance(value, str) and value and
@@ -740,7 +746,8 @@ def _validate_release_stub_manifest(stub_path: str, blob: bytes) -> None:
 
 
 def _load_stub(stub_path: str, *, require_release_manifest: bool = False,
-               expected_sha256: Optional[str] = None) -> _StubImage:
+               expected_sha256: Optional[str] = None,
+               v1_exe_compatible: bool = True) -> _StubImage:
     if not os.path.isfile(stub_path):
         raise AssembleError(
             f"prebuilt stub not found: {stub_path}\n"
@@ -757,7 +764,7 @@ def _load_stub(stub_path: str, *, require_release_manifest: bool = False,
             raise AssembleError(
                 "stub changed after virtualization geometry was computed")
     if require_release_manifest:
-        _validate_release_stub_manifest(stub_path, blob)
+        _validate_release_stub_manifest(stub_path, blob, v1_exe_compatible=v1_exe_compatible)
 
     # Mandated: load + validate with LIEF. We keep the LIEF surface tiny (parse
     # only) and do field extraction with the version-stable raw reader below,
@@ -842,7 +849,8 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
     resolved_stub_path = stub_path or _default_stub_path()
     stub = _load_stub(
         resolved_stub_path, require_release_manifest=(stub_path is None),
-        expected_sha256=expected_stub_sha256)
+        expected_sha256=expected_stub_sha256,
+        v1_exe_compatible=not (is_dll or flags & container.V1_EXE_EXCLUDED_FLAGS))
     stub_packinfo_rva = stub.find_packinfo_rva()
     stub_packinfo_header = stub.read_at_rva(stub_packinfo_rva, 12)
     if len(stub_packinfo_header) != 12:

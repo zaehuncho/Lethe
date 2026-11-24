@@ -12,7 +12,7 @@ The production gate accepts the matrix only if all of these hold:
   `release-evidence/`, `docs/` and `stub/prebuilt/` are allowed);
 - the evidence is at most 14 days old;
 - every guest reports a Windows build matching its W10/W11 name;
-- when you pass `--release-artifact`, it covers exactly that signed file.
+- for v1, `--release-artifact` must name the exact signed EXE.
 
 ## 1. Prerequisites (once)
 
@@ -45,7 +45,7 @@ cmake -S stub -B .test-vm-stub -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING
   "-DCMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /Brepro"
 cmake --build .test-vm-stub --config Release --parallel 2
 $stub = (Resolve-Path .test-vm-stub\Release\lethe_stub_x64.dll).Path
-& $py lethe.py --stub-path $stub <App.exe> release\App.packed.exe
+& $py lethe.py --v1-release --stub-path $stub <App.exe> release\App.packed.exe
 signtool sign /fd SHA256 /tr <RFC3161 timestamp URL> /td SHA256 /a release\App.packed.exe
 signtool verify /pa /v release\App.packed.exe
 ```
@@ -119,7 +119,7 @@ against the matrix.
 ```powershell
 $evidenceCommit = (git rev-parse HEAD).Trim()
 & $py tools\promote_stub.py --source-commit $evidenceCommit --shuffle-seed $seed --dry-run
-& $py tools\promote_stub.py --source-commit $evidenceCommit --shuffle-seed $seed --stage-dir .test-release-candidate
+& $py tools\promote_stub.py --source-commit $evidenceCommit --shuffle-seed $seed --scope v1-exe --release-artifact $artifact --stage-dir .test-release-candidate
 ```
 
 Staging succeeds only when every other row in the matrix is also proven (as
@@ -131,7 +131,7 @@ commit. After publishing, this command should list neither
 `provenance.fresh_native_stub` nor `release.clean_vm_matrix`:
 
 ```powershell
-& $py tools\production_gate.py --scope all --release-artifact release\App.packed.exe
+& $py tools\production_gate.py --scope v1-exe --release-artifact release\App.packed.exe --evidence .test-release-candidate\evidence\production-evidence.json
 ```
 
 ## 7. Limits of this evidence

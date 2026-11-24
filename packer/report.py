@@ -321,7 +321,7 @@ def _candidate_is_live(info: container.PackInfo, offset: int,
     return True
 
 
-def validate_packed(path: str) -> ValidationResult:
+def validate_packed(path: str, *, v1_exe: bool = False) -> ValidationResult:
     """Structural round-trip check of a packed output -- never executes it.
 
     Confirms ``path`` is a PE, finds the embedded Lethe container by magic, parses
@@ -335,7 +335,11 @@ def validate_packed(path: str) -> ValidationResult:
             data = fh.read()
     except OSError as exc:
         return ValidationResult(False, f"cannot read output: {exc}")
+    return validate_packed_bytes(data, v1_exe=v1_exe)
 
+
+def validate_packed_bytes(data: bytes, *, v1_exe: bool = False) -> ValidationResult:
+    """Validate the same bytes a caller hashes or verifies for release."""
     try:
         layout = _parse_pe_layout(data)
     except (ValueError, struct.error) as exc:
@@ -378,6 +382,8 @@ def validate_packed(path: str) -> ValidationResult:
             "PackInfo candidates; refusing to guess")
 
     offset, info = candidates[0]
+    if v1_exe and (layout.is_dll or info.flags & container.V1_EXE_EXCLUDED_FLAGS):
+        return ValidationResult(False, "v1 requires an x64 EXE with experimental features off")
     warnings: List[str] = []
     ignored = len(offsets) - 1
     if ignored:
