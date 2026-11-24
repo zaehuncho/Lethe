@@ -126,6 +126,7 @@ class PackOptions:
     keep_overlay: bool = False
     v1_release: bool = False
     max_output_bytes: int | None = None
+    virtualization_source_sha256: str | None = None
 
 
 @dataclass
@@ -788,6 +789,9 @@ def pack_file(input_path: str, options: PackOptions,
 
         virtualization_specs = _validate_virtualization_specs(
             getattr(options, "virtualization_specs", ()))
+        virtualization_source_sha256 = getattr(options, "virtualization_source_sha256", None)
+        if virtualization_source_sha256 is not None and not virtualization_specs:
+            raise ValueError("a virtualization source hash requires selected functions")
         if options.v1_release and any((
             options.is_dll, options.anti_debug, options.memory_guard,
             options.memory_guard_evict, options.memory_guard_bind, options.process_hardening,
@@ -854,6 +858,8 @@ def pack_file(input_path: str, options: PackOptions,
         # headers or exports reopened from another PE.
         (source_snapshot_path, original_size, source_sha256,
          source_identity) = _snapshot_source(input_path, out_dir)
+        if virtualization_source_sha256 is not None and source_sha256 != virtualization_source_sha256:
+            raise ValueError("selection source EXE SHA-256 mismatch; regenerate the selection")
 
         is_dll = options.is_dll
         if is_dll is None or options.v1_release:

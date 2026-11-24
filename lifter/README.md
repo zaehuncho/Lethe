@@ -189,6 +189,11 @@ and compression. To cap the finished file, pass `--max-output-bytes BYTES`
 to `lethe.py`. That check runs before the packed file replaces the destination.
 
 Pass the emitted arguments file to `lethe.py --selection-args args.txt`.
+If the selector used `--map`, also pass `--selection-map` with that linker MAP.
+The report and arguments file record SHA-256 hashes of the EXE and any MAP
+used during selection. Lethe verifies those hashes before packing. Regenerate
+the selection after rebuilding the EXE or if the arguments file has no hash
+header.
 Review the reported coverage gaps and record any exact
 `--virtualization-gap` acknowledgements yourself. The pack command requires
 the experimental virtualization opt-in and indirect-target acknowledgement.
@@ -206,17 +211,14 @@ corpus, CRT startup included, packed from the tool's arguments).
 
 ### Virtualization release roadmap
 
-1. **Bind saved selections to the input build.** Record the source EXE hash and
-   optional MAP hash in the report. Have the packer verify them against its
-   source snapshot when loading a saved plan.
-2. **Reduce bytes per selected function.** Prototype versioned compression before
+1. **Reduce bytes per selected function.** Prototype versioned compression before
    page sealing. Keep page authentication and reject invalid decoded sizes.
    Qualify the change on the same selected functions and compare final file
    size, startup, and warm VM calls.
-3. **Expand proven native coverage.** Start with chained unwind ranges, then
+2. **Expand proven native coverage.** Start with chained unwind ranges, then
    common SSE moves. Add differential and native regression fixtures and
    rerun scoped function and byte coverage on the same representative inputs.
-4. **Qualify a release profile.** Run representative packed EXEs on the supported
+3. **Qualify a release profile.** Run representative packed EXEs on the supported
    Windows matrix with the chosen coverage, size, and latency budgets.
    Document the supported compiler and function shapes before promoting the
    experimental profile.

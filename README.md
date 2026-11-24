@@ -103,7 +103,8 @@ python lethe.py INPUT [OUTPUT] [--anti-debug {on,off}]
 | `--process-hardening` | off | opt in to irreversible EXE process mitigations and restricted default DLL search directories; unavailable for DLL mode |
 | `--keep-overlay` | off | append the input's overlay (data after its last section: appended archives, launcher scripts, installer payloads) unchanged to the output. Without it, an input with an overlay is refused instead of silently broken. Overlay bytes are not encrypted, and only programs that find them relative to end-of-file keep working |
 | `--virtualize-function NAME:RVA:SIZE` | none | select one exact first-party function extent; repeatable |
-| `--selection-args PATH` | none | load experimental function selections from the [selector](lifter/README.md#choosing-what-to-virtualize) |
+| `--selection-args PATH` | none | load build-bound experimental function selections from the [selector](lifter/README.md#choosing-what-to-virtualize) |
+| `--selection-map PATH` | none | verify the linker MAP used to generate the saved selection |
 | `--max-output-bytes BYTES` | none | cap the final packed file size before signing |
 | `--enable-experimental-virtualization` | off | acknowledge the selected-function path; requires an explicit fresh `--stub-path` |
 | `--level N` | `6` | deflate compression level (0–9); 9 is about 0.5% smaller and much slower to pack |

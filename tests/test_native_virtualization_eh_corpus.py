@@ -618,7 +618,8 @@ def test_selection_tool_output_packs_and_matches_original(monkeypatch, tmp_path)
         bounded_json = tmp_path / "bounded.json"
         bounded_args = tmp_path / "bounded.args"
         assert virtualization_select.main([
-            str(source), "--output", str(bounded_json), "--max-generated-bytes", str(budget),
+            str(source), "--map", str(source.with_suffix(".map")),
+            "--output", str(bounded_json), "--max-generated-bytes", str(budget),
             "--emit-args", str(bounded_args),
         ]) == 0
         bounded = json.loads(bounded_json.read_text(encoding="utf-8"))
@@ -628,7 +629,9 @@ def test_selection_tool_output_packs_and_matches_original(monkeypatch, tmp_path)
                    for item in bounded["excluded"])
 
         # Feed the emitted arguments through the packer CLI's own parsers.
-        lines = args_file.read_text(encoding="utf-8").splitlines()
+        header, *lines = args_file.read_text(encoding="utf-8").splitlines()
+        assert header == f"# lethe-selection-v1 {document['source_sha256']}"
+        assert lines == document["cli_arguments"]
         functions, tails = [], []
         for flag, value in zip(lines[0::2], lines[1::2]):
             if flag == "--virtualize-function":
@@ -705,6 +708,7 @@ def test_selection_tool_output_packs_and_matches_original(monkeypatch, tmp_path)
             str(source), str(bounded_output), "--stub-path", str(stub),
             "--enable-experimental-virtualization", "--acknowledge-unproven-indirect-targets",
             "--selection-args", str(bounded_args), "--max-output-bytes", str(packed.stat().st_size),
+            "--selection-map", str(source.with_suffix(".map")),
             *gap_args,
         ]) == 0
         bounded_manifest = captured["result"].manifest

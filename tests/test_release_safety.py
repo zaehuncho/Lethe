@@ -226,6 +226,30 @@ def test_pack_uses_one_source_snapshot_and_removes_it(monkeypatch, tmp_path):
     assert list(tmp_path.glob("*.source")) == []
 
 
+def test_stale_virtualization_selection_fails_before_analysis(monkeypatch, tmp_path):
+    source = tmp_path / "app.exe"
+    output = tmp_path / "app.packed.exe"
+    source.write_bytes(b"rebuilt source")
+    output.write_bytes(b"previous release")
+    monkeypatch.setenv("LETHE_ENABLE_EXPERIMENTAL_VIRTUALIZATION", "1")
+
+    def reject_analysis(_path):
+        pytest.fail("a stale selection reached PE analysis")
+
+    monkeypatch.setattr(pe_analyze, "analyze_pe", reject_analysis)
+    result = orchestrator.pack_file(str(source), orchestrator.PackOptions(
+        output_path=str(output), stub_path="fresh.dll", is_dll=False,
+        virtualization_specs=(orchestrator.VirtualizationSpec("Init", 0x1000, 16),),
+        virtualization_source_sha256="0" * 64,
+        acknowledge_unproven_indirect_targets=True,
+    ))
+
+    assert not result.ok
+    assert "selection source EXE SHA-256 mismatch" in result.error
+    assert output.read_bytes() == b"previous release"
+    assert list(tmp_path.glob("*.source")) == []
+
+
 def test_source_replacement_during_pack_refuses_publication(monkeypatch, tmp_path):
     source = tmp_path / "app.exe"
     output = tmp_path / "app.packed.exe"

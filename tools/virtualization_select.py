@@ -8,8 +8,8 @@ selection is validated with the packer's own planner and direct-control proof
 * ``--output PATH``: JSON with the functions, the tail-exit approvals, the
   ranking with per-function bytecode cost, the exclusions with reasons, the
   coverage gaps the owner must acknowledge, and ``cli_arguments``;
-* ``--emit-args PATH``: the packer arguments, one per line, for
-  ``lethe.py --selection-args PATH``.
+* ``--emit-args PATH``: a build-bound file for ``lethe.py --selection-args PATH``
+  with a hash header and the packer arguments, one per line.
 
 Filters: ``--include``/``--exclude`` take a function name glob (fnmatch, case
 sensitive) or an exact ``0x`` RVA and repeat; ``--exclude`` always wins and
@@ -22,6 +22,7 @@ Coverage targets count functions or exact native code bytes inside that scope.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -33,6 +34,7 @@ if ROOT not in sys.path:
 
 from lifter import selection  # noqa: E402
 from packer import pe_analyze  # noqa: E402
+from packer.orchestrator import _snapshot_source  # noqa: E402
 
 
 def _nonnegative(value: str) -> int:
@@ -56,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--map", dest="map_path", help="optional MSVC linker MAP")
     parser.add_argument("--output", help="write the JSON selection here")
     parser.add_argument("--emit-args", metavar="PATH",
-                        help="write the packer arguments, one per line")
+                        help="write build-bound arguments for lethe.py --selection-args")
     parser.add_argument("--only", action="append", default=[], metavar="PATTERN",
                         help="select within these name globs or exact 0x RVAs")
     parser.add_argument("--section", action="append", default=[], metavar="PATTERN",
@@ -147,11 +149,13 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("selection output must not overwrite the inspected PE or its input files")
         if len(write_targets) == 2 and _same_path(*write_targets):
             raise ValueError("selection and argument outputs must use different files")
-        parsed = pe_analyze.analyze_pe(args.input)
         map_text = None
+        map_sha256 = None
         if args.map_path:
-            with open(args.map_path, "r", encoding="utf-8-sig") as stream:
-                map_text = stream.read()
+            with open(args.map_path, "rb") as stream:
+                map_bytes = stream.read()
+            map_text = map_bytes.decode("utf-8-sig")
+            map_sha256 = hashlib.sha256(map_bytes).hexdigest()
         options = selection.SelectionOptions(
             min_size=args.min_size,
             max_size=args.max_size,
@@ -168,16 +172,24 @@ def main(argv: list[str] | None = None) -> int:
             all_eligible=args.all_eligible,
             coverage_target=target,
         )
-        result = selection.select_functions(
-            parsed, options=options, map_text=map_text, image_path=args.input)
+        with tempfile.TemporaryDirectory(prefix="lethe-select-") as work:
+            snapshot, _, source_sha256, _ = _snapshot_source(args.input, work)
+            parsed = pe_analyze.analyze_pe(snapshot)
+            result = selection.select_functions(
+                parsed, options=options, map_text=map_text, image_path=args.input)
         document = result.to_dict()
+        document["source_sha256"] = source_sha256
+        document["map_sha256"] = map_sha256
         coverage = document["coverage"]
         target_report = coverage["target"]
         shortfall = target_report is not None and not target_report["met"]
         if args.output:
             _write_output(args.output, json.dumps(document, indent=2, sort_keys=True) + "\n")
         if args.emit_args and not (args.require_target and shortfall):
-            _write_output(args.emit_args, "\n".join(result.cli_arguments()) + "\n")
+            header = f"# lethe-selection-v1 {source_sha256}"
+            if map_sha256 is not None:
+                header += f" {map_sha256}"
+            _write_output(args.emit_args, "\n".join([header, *result.cli_arguments()]) + "\n")
         cost = document["cost"]
         stats = document["statistics"]
         print(f"candidates {stats['candidates']}  liftable {stats['liftable']}  "
@@ -201,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             print("error: virtualization coverage target was not met", file=sys.stderr)
             return 1
         return 0
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
