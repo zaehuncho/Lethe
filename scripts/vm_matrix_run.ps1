@@ -4,7 +4,7 @@ Capture one VM's clean-VM compatibility evidence for release-engineering v2 §6.
 
 .DESCRIPTION
 Rolls the named VM back to a baseline snapshot, uploads the packed artifact,
-runs it, runs Windows Defender over it, verifies the Authenticode signature,
+launches it, scans it with Windows Defender, records its Authenticode status,
 collects the result as a schema-1 evidence JSON written to -EvidenceOut.
 
 Supports Hyper-V (default) and VMware Workstation (Pro / Player) via -Hypervisor.

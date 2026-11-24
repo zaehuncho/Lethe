@@ -3,8 +3,9 @@
 This runbook is the one `RELEASE_ENGINEERING_V2.md` §2.4 option C refers to.
 It produces the evidence that moves `release.clean_vm_matrix` from
 `unverified` to `proven`, then stages the release stub. Run it top to bottom.
-It needs three clean VMs, your signing certificate, and Defender running in
-each guest, so it cannot run on the development machine.
+Use three clean Windows VMs with Defender running in each guest. An unsigned
+packed EXE qualifies for v1 when it passes the same compatibility and Defender
+checks.
 
 The production gate accepts the matrix only if all of these hold:
 - it covers the stub being judged (`stub_sha256`);
@@ -12,7 +13,7 @@ The production gate accepts the matrix only if all of these hold:
   `release-evidence/`, `docs/` and `stub/prebuilt/` are allowed);
 - the evidence is at most 14 days old;
 - every guest reports a Windows build matching its W10/W11 name;
-- for v1, `--release-artifact` must name the exact signed EXE.
+- for v1, `--release-artifact` must name the exact packed EXE.
 
 ## 1. Prerequisites (once)
 
@@ -23,9 +24,9 @@ The production gate accepts the matrix only if all of these hold:
 | Snapshot | Refresh the Defender signatures, then take one snapshot per VM in that state, with the same name on all three (for example `clean-2026-11-16`). Evidence fails when the signatures are more than 48 h old at capture time. |
 | VM location | Put `<name>.vmx` under `%USERPROFILE%\Documents\Virtual Machines` or `C:\Virtual Machines` and pass the bare name. Alternatively pass the full `.vmx` path; the evidence then records the file's base name, or the value of `-VmName`. |
 | Hyper-V instead | Enable the "Guest Service Interface" integration service and pass `-Credential (Get-Credential)`. |
-| Host tools | VS 2022 x64, CMake, `uv` 0.11.29, `signtool` (Windows SDK). |
+| Host tools | VS 2022 x64, CMake, `uv` 0.11.29. |
 
-## 2. Release commit, stub and signed artifact
+## 2. Release commit, stub and packed artifact
 
 Use a clean checkout of the release commit. Build the stub with exactly the
 flags `tools/promote_stub.py` uses, so the stub you scan is byte-identical to
@@ -46,9 +47,11 @@ cmake -S stub -B .test-vm-stub -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING
 cmake --build .test-vm-stub --config Release --parallel 2
 $stub = (Resolve-Path .test-vm-stub\Release\lethe_stub_x64.dll).Path
 & $py lethe.py --v1-release --stub-path $stub <App.exe> release\App.packed.exe
-signtool sign /fd SHA256 /tr <RFC3161 timestamp URL> /td SHA256 /a release\App.packed.exe
-signtool verify /pa /v release\App.packed.exe
 ```
+
+The publisher can choose to sign the output after packing. If you use a signed
+EXE for qualification, sign and timestamp it before collecting evidence. A
+change to the file after capture requires new evidence for the new hash.
 
 The artifact must exit with code 0 on its own when launched with no
 arguments. Both capture paths kill it after `-LaunchTimeoutSec` (default 300)
@@ -78,8 +81,8 @@ the three environment variables.
 Run these from the repository root.
 
 ```powershell
-& $py scripts\vm_matrix_aggregate.py --inputs release-evidence\per-vm --output release-evidence\vm_matrix.json
-& $py scripts\vm_matrix_validate.py --matrix release-evidence\vm_matrix.json `
+& $py scripts\vm_matrix_aggregate.py --allow-unsigned --inputs release-evidence\per-vm --output release-evidence\vm_matrix.json
+& $py scripts\vm_matrix_validate.py --allow-unsigned --matrix release-evidence\vm_matrix.json `
     --required w10-22h2,w11-23h2,w11-24h2 `
     --expected-stub-sha256 (Get-FileHash $stub -Algorithm SHA256).Hash.ToLower() `
     --expected-artifact-sha256 (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLower()
@@ -88,9 +91,11 @@ Run these from the repository root.
 Pass looks like this:
 - The validator prints `vm_matrix_validate: PASS (artifact=<12 hex>..., vms=[W10-22H2, W11-23H2, W11-24H2])` and exits 0.
 - Each `per-vm\<VM>.json` has `defender_scan_verdict: "clean"`,
-  `authenticode_status: "Valid"`, `authenticode_timestamp_valid: true`,
   `launch_exit_code: 0`, `defender_signature_age_hours` from 0 to 48, and the
   same `artifact_sha256`, `stub_sha256` and `source_commit`.
+- For an unsigned EXE each guest records `authenticode_status: "NotSigned"`,
+  an empty signer, and `authenticode_timestamp_valid: false`. A signed
+  qualification EXE requires `Valid` and a valid timestamp.
 - Exit 1 lists the failed criteria (the gate shows the row as `partial`), 2
   means no file (`unverified`), and 3 means malformed (`blocked`). If Defender
   is stopped in a guest, the verdict is `error`.

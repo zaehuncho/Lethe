@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts import vm_matrix_aggregate
+
 
 ROOT = Path(__file__).resolve().parents[1]
 VALIDATE_SCRIPT = ROOT / "scripts" / "vm_matrix_validate.py"
@@ -155,6 +157,43 @@ class TestDefenderRedFails:
                 required_vms=tuple(n.lower() for n in REQUIRED_NAMES),
                 max_sig_age_hours=48,
             )
+
+
+def test_v1_unsigned_entries_aggregate_and_validate(tmp_path, validate_module):
+    for name in REQUIRED_NAMES:
+        entry = _clean_entry(name)
+        entry.update(authenticode_status="NotSigned", authenticode_signer="",
+                     authenticode_timestamp_valid=False)
+        (tmp_path / f"{name}.json").write_text(json.dumps(entry), encoding="utf-8")
+
+    matrix_path = tmp_path / "vm_matrix.json"
+    assert vm_matrix_aggregate.main([
+        "--allow-unsigned", "--inputs", str(tmp_path), "--output", str(matrix_path),
+    ]) == 0
+    matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+    assert (matrix["pass_count"], matrix["fail_count"]) == (3, 0)
+    args = ["--matrix", str(matrix_path)]
+    assert validate_module.main([*args, "--allow-unsigned"]) == 0
+    assert validate_module.main(args) == 1
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ({"authenticode_status": "HashMismatch"}, "HashMismatch"),
+    ({"authenticode_status": "UnknownError"}, "UnknownError"),
+    ({"authenticode_signer": "unexpected signer"}, "contains signer"),
+    ({"authenticode_timestamp_valid": True}, "timestamp evidence"),
+    ({"defender_scan_verdict": "found"}, "Defender verdict"),
+    ({"launch_exit_code": 1}, "launch exit code"),
+])
+def test_v1_unsigned_policy_retains_other_checks(validate_module, change, message):
+    matrix = _clean_matrix()
+    matrix["vms"][0].update(authenticode_status="NotSigned", authenticode_signer="",
+                            authenticode_timestamp_valid=False)
+    matrix["vms"][0].update(change)
+    matrix.update(pass_count=2, fail_count=1)
+    with pytest.raises(validate_module.MatrixInvalid, match=message):
+        validate_module.validate(matrix, required_vms=REQUIRED_NAMES,
+                                 max_sig_age_hours=48, allow_unsigned=True)
 
 
 class TestAuthenticodeInvalidFails:

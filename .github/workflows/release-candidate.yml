@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       release_artifact_path:
-        description: Optional path to the exact signed v1 EXE in the evidence checkout
+        description: Optional path to the exact packed v1 EXE in the evidence checkout
         required: false
         type: string
 

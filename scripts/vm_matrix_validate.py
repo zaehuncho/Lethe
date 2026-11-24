@@ -153,6 +153,8 @@ def _check_per_vm_shape(entry: dict[str, Any], index: int) -> None:
         raise MatrixMalformed(f"{label}.defender_scan_verdict invalid: {entry['defender_scan_verdict']!r}")
     if entry["authenticode_status"] not in {"Valid", "HashMismatch", "NotSigned", "UnknownError"}:
         raise MatrixMalformed(f"{label}.authenticode_status invalid: {entry['authenticode_status']!r}")
+    if not isinstance(entry["authenticode_signer"], str):
+        raise MatrixMalformed(f"{label}.authenticode_signer must be a string")
     if not isinstance(entry["authenticode_timestamp_valid"], bool):
         raise MatrixMalformed(f"{label}.authenticode_timestamp_valid must be boolean")
     if not isinstance(entry["launch_exit_code"], int):
@@ -176,6 +178,19 @@ def _windows_family_problem(name: str, version: str) -> str:
     return ""
 
 
+def authenticode_problem(entry: dict[str, Any], *, allow_unsigned: bool) -> str:
+    status = entry["authenticode_status"]
+    if allow_unsigned and status == "NotSigned":
+        if entry["authenticode_signer"] == "" and entry["authenticode_timestamp_valid"] is False:
+            return ""
+        return "Authenticode entry for an unsigned artifact contains signer or timestamp evidence"
+    if status != "Valid":
+        return f"Authenticode status is {status!r} (expected 'Valid')"
+    if entry["authenticode_timestamp_valid"] is not True:
+        return "Authenticode timestamp is not valid at capture time"
+    return ""
+
+
 def validate(
     matrix: dict[str, Any],
     *,
@@ -185,6 +200,7 @@ def validate(
     now: datetime | None = None,
     expected_stub_sha256: str | None = None,
     expected_artifact_sha256: str | None = None,
+    allow_unsigned: bool = False,
 ) -> None:
     """Raise MatrixMalformed (exit 3) or MatrixInvalid (exit 1); return None on pass."""
     _check_schema(matrix)
@@ -241,18 +257,17 @@ def validate(
             )
 
     # Per-VM release criteria.
+    observed_pass = 0
     for entry in matrix["vms"]:
         name = entry["vm_name"]
+        earlier_failures = len(failures)
         if entry["defender_scan_verdict"] != "clean":
             failures.append(
                 f"{name}: Defender verdict is {entry['defender_scan_verdict']!r} (expected 'clean')"
             )
-        if entry["authenticode_status"] != "Valid":
-            failures.append(
-                f"{name}: Authenticode status is {entry['authenticode_status']!r} (expected 'Valid')"
-            )
-        if not entry["authenticode_timestamp_valid"]:
-            failures.append(f"{name}: Authenticode timestamp is not valid at capture time")
+        signature_problem = authenticode_problem(entry, allow_unsigned=allow_unsigned)
+        if signature_problem:
+            failures.append(f"{name}: {signature_problem}")
         if entry["launch_exit_code"] != 0:
             failures.append(
                 f"{name}: launch exit code is {entry['launch_exit_code']} (expected 0)"
@@ -263,17 +278,10 @@ def validate(
                 f"{entry['defender_signature_age_hours']}h exceeds ceiling {max_sig_age_hours}h"
             )
 
-    # pass_count / fail_count agree with observed criteria.
-    observed_pass = 0
-    for entry in matrix["vms"]:
-        if (
-            entry["defender_scan_verdict"] == "clean"
-            and entry["authenticode_status"] == "Valid"
-            and entry["authenticode_timestamp_valid"] is True
-            and entry["launch_exit_code"] == 0
-            and 0 <= entry["defender_signature_age_hours"] <= max_sig_age_hours
-        ):
+        if len(failures) == earlier_failures:
             observed_pass += 1
+
+    # pass_count / fail_count agree with observed criteria.
     observed_fail = len(matrix["vms"]) - observed_pass
     if matrix["pass_count"] != observed_pass or matrix["fail_count"] != observed_fail:
         failures.append(
@@ -316,6 +324,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--expected-stub-sha256", type=str, default=None)
     parser.add_argument("--expected-artifact-sha256", type=str, default=None)
+    parser.add_argument("--allow-unsigned", action="store_true",
+                        help="allow a recorded NotSigned status for the v1 EXE qualification")
     parser.add_argument(
         "--format",
         choices=("text", "json"),
@@ -355,7 +365,8 @@ def main(argv: list[str] | None = None) -> int:
         validate(matrix, required_vms=required, max_sig_age_hours=args.max_signature_age_hours,
                  max_evidence_age_hours=args.max_evidence_age_hours,
                  expected_stub_sha256=args.expected_stub_sha256,
-                 expected_artifact_sha256=args.expected_artifact_sha256)
+                 expected_artifact_sha256=args.expected_artifact_sha256,
+                 allow_unsigned=args.allow_unsigned)
     except MatrixMalformed as exc:
         if args.format == "json":
             print(json.dumps({"schema": 1, "ready": False, "error": str(exc)}, sort_keys=True))

@@ -241,6 +241,7 @@ def apply_vm_matrix_promotion(
     expected_stub_sha256: str | None = None,
     expected_artifact_sha256: str | None = None,
     source_commit_check: Any = None,
+    allow_unsigned: bool = False,
 ) -> dict[str, Any]:
     """Mutate ``release.clean_vm_matrix`` status based on a vm_matrix.json file.
 
@@ -296,6 +297,7 @@ def apply_vm_matrix_promotion(
             max_sig_age_hours=max_signature_age_hours,
             expected_stub_sha256=expected_stub_sha256,
             expected_artifact_sha256=expected_artifact_sha256,
+            allow_unsigned=allow_unsigned,
             **limits,
         )
         if source_commit_check is not None:
@@ -557,7 +559,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--release-artifact",
         type=Path,
-        help="The exact (signed) artifact being released; the clean-VM matrix "
+        help="The exact packed artifact being qualified; the clean-VM matrix "
         "must have been captured for these bytes.",
     )
     parser.add_argument(
@@ -618,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
         if v1_exe and not release_artifact_sha256:
             _apply_feature_status(
                 matrix, CLEAN_VM_FEATURE_ID, status="unverified",
-                blocker="v1 requires --release-artifact with the exact signed x64 EXE",
+                blocker="v1 requires --release-artifact with the exact packed x64 EXE",
             )
         else:
             apply_vm_matrix_promotion(
@@ -630,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_stub_sha256=judged_stub_sha256,
                 expected_artifact_sha256=release_artifact_sha256,
                 source_commit_check=vm_matrix_commit_problem,
+                allow_unsigned=v1_exe,
             )
         apply_stub_provenance(
             matrix,

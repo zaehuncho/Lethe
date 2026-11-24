@@ -65,16 +65,16 @@ The full staging run creates a new, previously nonexistent staging directory.
 It performs a fresh VS2022 x64 Release build with `/W4 /WX /Brepro`, verifies
 MSVC and the committed Python 3.12 lock, runs non-empty CTest, then runs the
 EXE round trip and native EXE corpus against one immutable stub SHA-256. The
-`v1-exe` gate requires evidence for that stub and the exact signed EXE.
+`v1-exe` gate requires evidence for that stub and the exact packed EXE.
 
 ```powershell
 $evidenceCommit = (git rev-parse HEAD).Trim()
-$signedExe = (Resolve-Path release\App.packed.exe).Path
+$packedExe = (Resolve-Path release\App.packed.exe).Path
 .\.venv\Scripts\python.exe .\tools\promote_stub.py `
   --source-commit $evidenceCommit `
   --shuffle-seed $seed `
   --scope v1-exe `
-  --release-artifact $signedExe `
+  --release-artifact $packedExe `
   --stage-dir .test-release-candidate
 ```
 
@@ -125,17 +125,18 @@ but no approved candidate manifest.
   development compatibility gate. `--validate-only` validates the schema.
 - Review the staged DLL, manifest, and hashed evidence as one indivisible unit.
 - Publication remains a separate reviewed operation after the v1 gate passes.
-- Pack the application, then Authenticode-sign and timestamp the packed EXE.
-- Verify signatures and timestamp chains on a clean machine.
+- For v1 qualification, use the exact packed EXE. The publisher can choose
+  to sign after packing. If the qualification EXE carries a signature, verify
+  its signature and timestamp chain on a clean machine.
 - Run current Windows Defender scans and launch/runtime smoke tests on a clean VM
   (`RELEASE_SCAN_RUNBOOK.md`). The gate accepts that evidence only for the stub
   it judges, an unchanged source tree, at most 14 days old, and, with
-  `--release-artifact`, only for the exact signed artifact.
-- Canary the exact signed hashes before wider distribution.
+  `--release-artifact`, only for the exact packed artifact.
+- Canary the exact artifact hashes before wider distribution.
 
 ## 7. Release record
 
 Record source commit, lockfile hash, toolchain versions, shuffle seed, native
-manifest, unsigned and signed artifact hashes, signing identity/timestamp,
-automated test logs, functional owner approval, Defender evidence, and rollback
-artifact. A changed hash requires repeating artifact-specific gates.
+manifest, packed artifact hash, signature status, automated test logs,
+functional owner approval, Defender evidence, and rollback artifact. Include
+signing identity and timestamp for a signed qualification artifact. A changed hash requires repeating artifact-specific gates.

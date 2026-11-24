@@ -47,7 +47,7 @@ clean, separable component.
   defense-in-depth, not as a guarantee that analysis will not transfer.
 - **Constrained AV posture.** Known high-noise primitives such as
   `ThreadHideFromDebugger`, `int 2d`/`int 3`, self-modifying `.text`, and RWX are
-  avoided. Every signed release still requires a clean-VM scan and smoke test.
+  avoided. Release qualification requires a clean-VM scan and smoke test.
 
 ## Quickstart
 
@@ -112,8 +112,8 @@ Inputs whose load config carries CFG instrumentation without the `GUARD_CF`
 header bit (MSVC CRT objects linked without `/guard:cf`, the common case for
 MSVC, Rust, and Node builds) are packed with CFG off, exactly as Windows runs
 them. Exception tables that are valid but not sorted (the Go linker) are
-registered sorted. An input's Authenticode signature never carries over; sign
-the packed output.
+registered sorted. An input's Authenticode signature does not carry over.
+Publishers who choose to sign do so on the packed output.
 
 Managed/.NET assemblies are refused up front. DLL packing is disabled unless the
 caller supplies the explicit experimental acknowledgment. The guarded DLL path
@@ -241,10 +241,10 @@ Concrete, honest limitations of the offline layer:
 ## AV / Authenticode
 
 - **AV posture:** persistent false positives are a release blocker. Always scan
-  and runtime-smoke the exact signed output on a clean Defender VM before shipping.
-- **Authenticode:** Lethe does **not** sign — sign *after* packing. `.rsrc`
-  (icon, version info, manifest) is preserved as real bytes at its original RVA so
-  the OS, Authenticode, and SmartScreen can read it.
+  and smoke-test the exact packed output on a clean Defender VM before shipping.
+- **Authenticode:** The publisher decides whether to sign the packed EXE.
+  Sign after packing if you choose to sign. Lethe preserves `.rsrc` (icon,
+  version info, manifest) at its original RVA for Windows to read.
 
 ## Development
 

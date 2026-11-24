@@ -742,7 +742,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage-dir", type=Path)
     parser.add_argument("--scope", choices=(V1_EXE_SCOPE, "all"), default=V1_EXE_SCOPE)
     parser.add_argument("--release-artifact", type=Path,
-                        help="exact signed EXE required for v1 staging")
+                        help="exact packed EXE required for v1 staging")
     parser.add_argument(
         "--dry-run",
         action="store_true",

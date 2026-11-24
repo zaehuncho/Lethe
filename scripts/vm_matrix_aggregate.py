@@ -29,6 +29,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.vm_matrix_validate import authenticode_problem
+
 
 PER_VM_REQUIRED_FIELDS: tuple[str, ...] = (
     "schema",
@@ -71,11 +76,10 @@ def _load_per_vm(path: Path) -> dict[str, Any]:
     return data
 
 
-def _is_entry_pass(entry: dict[str, Any], max_sig_age_hours: int) -> bool:
+def _is_entry_pass(entry: dict[str, Any], max_sig_age_hours: int, *, allow_unsigned: bool) -> bool:
     return (
         entry.get("defender_scan_verdict") == "clean"
-        and entry.get("authenticode_status") == "Valid"
-        and entry.get("authenticode_timestamp_valid") is True
+        and not authenticode_problem(entry, allow_unsigned=allow_unsigned)
         and entry.get("launch_exit_code") == 0
         and isinstance(entry.get("defender_signature_age_hours"), int)
         and 0 <= entry["defender_signature_age_hours"] <= max_sig_age_hours
@@ -86,6 +90,7 @@ def aggregate(
     inputs: Iterable[Path],
     *,
     max_sig_age_hours: int = 48,
+    allow_unsigned: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
@@ -111,7 +116,10 @@ def aggregate(
         seen_vms.add(name)
 
     entries.sort(key=lambda item: item["vm_name"])
-    pass_count = sum(1 for entry in entries if _is_entry_pass(entry, max_sig_age_hours))
+    pass_count = sum(
+        1 for entry in entries
+        if _is_entry_pass(entry, max_sig_age_hours, allow_unsigned=allow_unsigned)
+    )
     fail_count = len(entries) - pass_count
 
     aggregated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -153,6 +161,8 @@ def _parser() -> argparse.ArgumentParser:
         default=48,
         help="Defender signature age ceiling used to compute pass_count (default 48).",
     )
+    parser.add_argument("--allow-unsigned", action="store_true",
+                        help="count a recorded NotSigned status as acceptable for v1")
     return parser
 
 
@@ -160,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         inputs = _resolve_inputs(args.inputs.resolve())
-        aggregated = aggregate(inputs, max_sig_age_hours=args.max_signature_age_hours)
+        aggregated = aggregate(inputs, max_sig_age_hours=args.max_signature_age_hours,
+                               allow_unsigned=args.allow_unsigned)
     except AggregationError as exc:
         print(f"vm_matrix_aggregate: {exc}", file=sys.stderr)
         return 1
