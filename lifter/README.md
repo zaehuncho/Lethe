@@ -164,7 +164,11 @@ functions under `--min-size` (16) bytes and one-call wrappers (frame and
 argument plumbing around a single call or tail jump) unless
 `--include-wrappers`, leaves `--hot-list` functions native, and honours
 `--include`/`--exclude` (name globs or `0x` RVAs; exclude wins, include forces
-past the default filters). `--limit` and `--max-bytecode` cap the selection.
+past the default filters). `--limit` and `--max-bytecode` cap the automatic
+selection. `--max-generated-bytes BYTES` caps the planner's combined text
+and data sizes, including explicitly included functions. The tool trims the
+lowest-ranked selections and replans until the combined size fits. The
+reported size is measured before PE section alignment and compression.
 The final set is validated by the production planner (`packer/virtualize.py`
 configuration: DIR64, exception metadata, Tier-1 policy, lift) and the
 whole-selection direct-control proof; anything rejected is dropped with its

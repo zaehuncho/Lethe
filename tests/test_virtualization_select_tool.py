@@ -9,6 +9,7 @@ test_selection_tool_output_packs_and_matches_original.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,6 +106,7 @@ def test_tool_writes_json_and_argument_file(monkeypatch, tmp_path):
         str(input_path), "--output", str(output), "--emit-args", str(args_file),
         "--hot-list", str(hot), "--exclude", "Debug*", "--include", "0x5000",
         "--min-size", "32", "--limit", "10", "--max-bytecode", "0x10000",
+        "--max-generated-bytes", "0x20000",
     ])
     assert rc == 0
     assert input_path.read_bytes() == b"input remains unchanged"
@@ -112,6 +114,7 @@ def test_tool_writes_json_and_argument_file(monkeypatch, tmp_path):
     assert options.hot == ("FrameTick", "0x4000")
     assert options.exclude == ("Debug*",) and options.include == ("0x5000",)
     assert (options.min_size, options.limit, options.max_envelope_bytes) == (32, 10, 0x10000)
+    assert options.max_generated_bytes == 0x20000
     document = json.loads(output.read_text(encoding="utf-8"))
     assert document["schema"] == selection.SELECTION_SCHEMA
     assert document["functions"] == [{"name": "Work", "rva": 0x1000, "size": 0x80}]
@@ -133,3 +136,20 @@ def test_tool_refuses_to_overwrite_its_input(tmp_path):
     input_path.write_bytes(b"x")
     assert virtualization_select.main([str(input_path), "--output", str(input_path)]) == 1
     assert input_path.read_bytes() == b"x"
+
+
+def test_tool_rejects_hardlink_aliases_and_duplicate_outputs(tmp_path, capsys):
+    input_path = tmp_path / "input.exe"
+    input_path.write_bytes(b"original contents")
+    alias = tmp_path / "hardlink.json"
+    os.link(input_path, alias)
+    assert virtualization_select.main([str(input_path), "--output", str(alias)]) == 1
+    assert "overwrite the inspected PE" in capsys.readouterr().err
+    assert alias.read_bytes() == input_path.read_bytes() == b"original contents"
+
+    output = tmp_path / "result"
+    assert virtualization_select.main([
+        str(input_path), "--output", str(output), "--emit-args", str(output),
+    ]) == 1
+    assert "different files" in capsys.readouterr().err
+    assert not output.exists()

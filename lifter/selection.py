@@ -66,6 +66,7 @@ class SelectionOptions:
     include_wrappers: bool = False
     limit: int | None = None
     max_envelope_bytes: int | None = None
+    max_generated_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -420,16 +421,16 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
         used: set[str] = set()
         specs = []
         by_rva = {}
-        for profile, _forced, _envelope in sorted(chosen, key=lambda item: item[0].candidate.rva):
+        for profile, forced, envelope in sorted(chosen, key=lambda item: item[0].candidate.rva):
             candidate = profile.candidate
             spec = plan.FunctionSpec(
                 _cli_name(candidate.name, candidate.rva, used),
                 candidate.rva, candidate.size)
             specs.append(spec)
-            by_rva[candidate.rva] = profile
+            by_rva[candidate.rva] = (profile, forced, envelope)
         approvals = []
         for spec in specs:
-            for ip, kind, target in by_rva[spec.rva].analysis.tail_exits:
+            for ip, kind, target in by_rva[spec.rva][0].analysis.tail_exits:
                 if kind == "direct":
                     approvals.append(TailApproval(
                         spec.rva, ip, target,
@@ -449,7 +450,7 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
                 (spec for spec in specs if repr(spec.name) in message), None)
             if culprit_spec is None:
                 raise
-            culprit = by_rva[culprit_spec.rva]
+            culprit = by_rva[culprit_spec.rva][0]
             chosen = [item for item in chosen if item[0] is not culprit]
             result.excluded.append(Exclusion(
                 culprit.candidate.name, culprit.candidate.rva, culprit.candidate.size,
@@ -462,13 +463,24 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
             result.excluded.append(Exclusion(
                 exc.spec.name, exc.spec.rva, exc.spec.size, f"planner: {exc.reason}"))
             continue
+        total_bytes = manifest.generated_text_size + manifest.generated_data_size
+        cap = options.max_generated_bytes
+        if cap is not None and total_bytes > cap:
+            # Trim the lowest-priority end of the ranking in batches. Replan
+            # to account for shared metadata and alignment in the smaller set.
+            keep = min(len(chosen) - 1, max(1, len(chosen) * cap // total_bytes))
+            for profile, _, _ in chosen[keep:]:
+                candidate = profile.candidate
+                result.excluded.append(Exclusion(
+                    candidate.name, candidate.rva, candidate.size,
+                    "beyond the generated text/data budget"))
+            del chosen[keep:]
+            continue
         result.generated_text_bytes = manifest.generated_text_size
         result.generated_data_bytes = manifest.generated_data_size
         result.tail_approvals = approvals
         for spec in specs:
-            profile = by_rva[spec.rva]
-            forced = next(item[1] for item in chosen if item[0] is profile)
-            envelope = next(item[2] for item in chosen if item[0] is profile)
+            profile, forced, envelope = by_rva[spec.rva]
             analysis = profile.analysis
             result.selected.append(SelectedFunction(
                 name=spec.name, source_name=profile.candidate.name,

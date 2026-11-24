@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -65,6 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-bytecode", type=_nonnegative, default=None,
                         metavar="BYTES",
                         help="stop when the sealed bytecode would exceed BYTES")
+    parser.add_argument("--max-generated-bytes", type=_nonnegative, metavar="BYTES",
+                        help="cap generated text and data, including explicitly included functions")
     parser.add_argument("--top", type=_nonnegative, default=20,
                         help="rows of the ranking to print")
     return parser
@@ -81,16 +84,35 @@ def _read_tokens(path: str) -> tuple[str, ...]:
 
 
 def _same_path(left: str, right: str) -> bool:
-    return os.path.normcase(os.path.realpath(os.path.abspath(left))) == \
-        os.path.normcase(os.path.realpath(os.path.abspath(right)))
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
+
+
+def _write_output(path: str, content: str) -> None:
+    target = os.path.abspath(path)
+    fd, pending = tempfile.mkstemp(dir=os.path.dirname(target), suffix=".pending")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(content)
+        os.replace(pending, target)
+    finally:
+        try:
+            os.unlink(pending)
+        except FileNotFoundError:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        for path in (args.output, args.emit_args):
-            if path and _same_path(args.input, path):
-                raise ValueError("selection output must not overwrite the inspected PE")
+        write_targets = [path for path in (args.output, args.emit_args) if path]
+        inputs = (args.input, args.map_path, args.hot_list)
+        if any(_same_path(source, target) for source in inputs if source for target in write_targets):
+            raise ValueError("selection output must not overwrite the inspected PE or its input files")
+        if len(write_targets) == 2 and _same_path(*write_targets):
+            raise ValueError("selection and argument outputs must use different files")
         parsed = pe_analyze.analyze_pe(args.input)
         map_text = None
         if args.map_path:
@@ -105,16 +127,15 @@ def main(argv: list[str] | None = None) -> int:
             include_wrappers=args.include_wrappers,
             limit=args.limit,
             max_envelope_bytes=args.max_bytecode,
+            max_generated_bytes=args.max_generated_bytes,
         )
         result = selection.select_functions(
             parsed, options=options, map_text=map_text, image_path=args.input)
         document = result.to_dict()
         if args.output:
-            with open(args.output, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+            _write_output(args.output, json.dumps(document, indent=2, sort_keys=True) + "\n")
         if args.emit_args:
-            with open(args.emit_args, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write("\n".join(result.cli_arguments()) + "\n")
+            _write_output(args.emit_args, "\n".join(result.cli_arguments()) + "\n")
         cost = document["cost"]
         stats = document["statistics"]
         print(f"candidates {stats['candidates']}  liftable {stats['liftable']}  "

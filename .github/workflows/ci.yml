@@ -106,6 +106,13 @@ jobs:
           -StubPath .\stub\build\Release\lethe_stub_x64.dll
           -PythonExe .\.venv\Scripts\python.exe
           -EvidencePath .\tests\production-build\production-evidence.json
+      - name: Experimental virtualization native fixtures
+        env:
+          LETHE_RUN_NATIVE_VM_CORPUS: "1"
+        run: >-
+          .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+          tests/test_native_virtualization_corpus.py
+          tests/test_native_virtualization_eh_corpus.py
       - name: Generated source must remain unchanged
         run: git diff --exit-code -- daedalus/daedalus_opcodes_shuffled.py stub/prebuilt
       - name: Public source policy

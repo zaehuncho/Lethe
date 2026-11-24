@@ -584,6 +584,17 @@ def test_selection_tool_output_packs_and_matches_original(monkeypatch, tmp_path)
         assert any(item["reason"].startswith("one-call wrapper")
                    for item in document["excluded"])
 
+        budget = document["cost"]["total_added_bytes"] * 3 // 4
+        bounded_json = tmp_path / "bounded.json"
+        assert virtualization_select.main([
+            str(source), "--output", str(bounded_json), "--max-generated-bytes", str(budget),
+        ]) == 0
+        bounded = json.loads(bounded_json.read_text(encoding="utf-8"))
+        assert 0 < bounded["cost"]["total_added_bytes"] <= budget
+        assert 0 < bounded["statistics"]["selected"] < len(selected)
+        assert any(item["reason"] == "beyond the generated text/data budget"
+                   for item in bounded["excluded"])
+
         # Feed the emitted arguments through the packer CLI's own parsers.
         lines = args_file.read_text(encoding="utf-8").splitlines()
         functions, tails = [], []
@@ -650,6 +661,25 @@ def test_selection_tool_output_packs_and_matches_original(monkeypatch, tmp_path)
             assert packed_run.returncode == original_run.returncode, packed_run.stderr
             assert packed_run.stdout == original_run.stdout
             assert packed_run.stderr == original_run.stderr
+
+        bounded_output = work / "vm_eh.bounded.exe"
+        gap_args = [
+            arg
+            for gap in bounded["coverage_gaps_requiring_acknowledgement"]
+            for arg in ("--virtualization-gap",
+                        f"0x{gap['rva']:X}:0x{gap['size']:X}:first-party test fixture")
+        ]
+        assert lethe.main([
+            str(source), str(bounded_output), "--stub-path", str(stub),
+            "--enable-experimental-virtualization", "--acknowledge-unproven-indirect-targets",
+            *bounded["cli_arguments"], *gap_args,
+        ]) == 0
+        bounded_manifest = captured["result"].manifest
+        assert bounded_manifest.generated_text_size + bounded_manifest.generated_data_size <= budget
+        bounded_run = corpus._run(bounded_output)
+        assert bounded_run.returncode == original_run.returncode
+        assert bounded_run.stdout == original_run.stdout
+        assert bounded_run.stderr == original_run.stderr
         assert isinstance(selection.SELECTION_VERSION, int)
     finally:
         if (
