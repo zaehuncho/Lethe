@@ -15,6 +15,10 @@ property of the tool.
 > a user-controlled machine can ultimately be observed. See
 > [Scope and limits](#scope--limits) before adopting it.
 
+**Current state:** [`docs/STATUS.md`](docs/STATUS.md) lists what is built and
+verified, what is experimental, and what is not finished. Lethe is not
+release-ready yet.
+
 ## The suite
 
 Lethe is the umbrella brand; the engines have their own codenames so each stays a
@@ -25,8 +29,8 @@ clean, separable component.
 | **Lethe** (`packer/`, `stub/`) | The PE packer: per-section deflate + **AES-256-GCM**, a **code-hash-bound key**, reloc/TLS/`.pdata`/`.rsrc` handling, optional anti-debug checks, compatibility-preserving **anti-dump** metadata sanitization, and an experimental VEH **memory-guard**. The supported release path is unmanaged x64 EXEs. |
 | **Kalypso** (`cipher/`) | A custom **ChaCha20-Poly1305 AEAD** (RFC 8439) with a per-build sigma + word-permutation, checked against RFC vectors and the `cryptography` library. |
 | **Daedalus** (`daedalus/`, `stub/src/daedalus_*`) | A custom stack-machine **VM** for protector routines and explicitly selected application functions. Production-selected programs use independently authenticated AES-GCM bytecode pages, a one-page plaintext cache, per-build opcode shuffle, and build-bound handler variants. Rolling bytecode remains a separate mode for hand-authored VM programs. |
-| **x64 lifter** (`lifter/`) | A from-scratch **x64 → Daedalus** lifter for selected-function virtualization. Its supported scalar register/memory subset is checked against a Unicorn differential oracle; unsupported instructions reject the whole selected function. A read-only discovery/report tool inventories exact candidates and coverage gaps without auto-selecting code. |
-| **Obfuscation** (`obfuscation/`) | A custom LLVM pass plugin (control-flow flattening + opaque predicates + MBA + bogus control flow, per-build randomized). *Drafted, not yet compiled — needs an LLVM toolchain; see its README.* |
+| **x64 lifter** (`lifter/`) | A from-scratch **x64 → Daedalus** lifter for selected-function virtualization. It covers scalar integer code, calls out to native code, exception frames whose handlers never resume inside the function, and tail jumps, each checked against a Unicorn differential oracle; anything unsupported rejects the whole selected function. `tools/virtualization_report.py` inventories candidates and blockers; `tools/virtualization_select.py` ranks them and emits a selection. |
+| **Obfuscation** (`obfuscation/`) | A custom LLVM pass (control-flow flattening + opaque predicates + MBA + bogus control flow, per-build seed). On Windows it runs as the standalone `lethe-obf` driver between two clang-cl steps; built and oracle-tested against LLVM 18.1.8. See its README for cost and limits. |
 | **bind** (`bind/`) | Hash-pin a packed EXE's first-party dependency DLLs so they can't be swapped, without fragile single-EXE bundling. |
 | **tracing** (`tracing/`) | Per-customer build variance and issuance-side identifiers for investigating leaked builds. |
 | **bounty** (`bounty/`) | A "recover the flag" challenge generator (Argon2id + AES-256-GCM) with a leak-audit gate for authorized research exercises. |
@@ -154,7 +158,7 @@ stub/               native no-CRT C stub (manual PE loader + crypto + inflate + 
 cipher/             Kalypso (kalypso.py/.c/.h) + the red-team crackme generators
 daedalus/           the Daedalus VM: assembler, disassembler, reference interpreter, MBA, rolling, shuffle
 lifter/             x64 -> Daedalus lifter + the Unicorn differential oracle
-obfuscation/        custom LLVM obfuscation pass plugin (draft, uncompiled)
+obfuscation/        custom LLVM obfuscation pass + lethe-obf driver (LLVM 18.1.8)
 bind/               dependency hash-pinning
 tracing/            per-customer variance + traitor tracing
 bounty/             money-grade break-it challenge + audit
@@ -212,6 +216,9 @@ Concrete, honest limitations of the offline layer:
   module is not intercepted and can break a guarded program.
 - **Memory guard refuses GuardCF-enforced inputs** at pack time (exact call-target
   registration needs readable code), with or without eviction.
+- **Memory guard is slow to start on large runtimes.** A Node script that takes
+  8.6 s unpacked took 34.6 s with `--memory-guard`; the cost grows with the
+  number of threads on the machine. See `docs/STATUS.md`.
 - **Supported GuardCF load-configs are preserved, not downgraded.** The output
   publishes a loader-visible load config, relocations, GFIDs, restored support
   slots, volatile metadata, CastGuard/GuardMemcpy slots, and runtime target
@@ -230,13 +237,14 @@ Concrete, honest limitations of the offline layer:
 - **The code-hash key binding raises cost, not certainty** — a debugger can still
   recover the key at runtime.
 - **Status of components:** the included tests cover the implemented packer core,
-  Kalypso, Daedalus, and supported lifter subset. They do not establish universal
-  PE compatibility. The LLVM obfuscation layer is a **drafted, uncompiled** first
-  cut. Selected scalar functions have a native Win64 thunk and VM entry path;
-  direct non-recursive calls within one selected extent preserve ASLR-correct
-  stack return addresses and use shadow-validated VM returns. Native/external or
-  indirect calls, SIMD/FP, exception-bearing selected bodies, and indirect target
-  closure remain unsupported.
+  Kalypso, Daedalus, the supported lifter subset, and the LLVM pass. They do not
+  establish universal PE compatibility. Selected functions have a native Win64
+  thunk and VM entry path, can call native code, and can carry exception frames
+  whose handlers never resume inside the function. SIMD/FP, atomics, chained
+  function fragments, catch blocks that resume inside the function, and
+  register-indirect calls remain unsupported. For a fault inside the VM, the
+  reported address and context describe the interpreter, not the original
+  instruction. The full list is in `docs/STATUS.md`.
 
 ## AV / Authenticode
 

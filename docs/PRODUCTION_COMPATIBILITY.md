@@ -72,17 +72,15 @@ EXE/DLL gate. It records its own toolchain pin here because it is native
 code with the same "build with the exact version you load it into" hazard
 as the stub.
 
-- **Supported toolchain: LLVM / Clang 18.** This is the version the pass's
-  new-PassManager APIs are authored and validated against.
-- LLVM 15/16 is reported to "mostly work" but is unverified. LLVM >= 19
-  requires the `registerOptimizerLastEPCallback` 3-argument signature change
-  marked by the `// API NOTE` comments in the source before it will even
-  compile; see `obfuscation/BUILD.md` section 0.
-- Status: **drafted, not yet built in any environment that produced this
-  repository.** It has no compiled artifact checked in and no run evidence.
-  The exact command sequence to build it against LLVM 18 and validate it with
-  the differential oracle (`obfuscation/tests/test_oracle.py`) is in
-  `obfuscation/BUILD.md`. That oracle is a correctness gate for the pass's
+- **Supported toolchain: LLVM / Clang 18.1.8**, from the
+  `clang+llvm-18.1.8-x86_64-pc-windows-msvc` release archive (the installer
+  lacks the development files). Other versions are unverified.
+- Status: **built and validated on Windows.** The pass runs as the standalone
+  `lethe-obf` driver between two clang-cl steps; the `-fpass-plugin` route does
+  not work with prebuilt Windows LLVM, which exports no symbols to plugins.
+  No compiled artifact is checked in. `obfuscation/build_windows.ps1` builds it
+  and `obfuscation/BUILD.md` gives the flow. The differential oracle
+  (`obfuscation/tests/test_oracle.py`) is a correctness gate for the pass's
   transforms, not a replacement for this document's packer/stub production
   gate.
 
