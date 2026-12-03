@@ -15,8 +15,8 @@ release claim.
 
 ## Current native corpus
 
-`build_production_corpus.ps1` creates two first-party unmanaged x64 EXEs plus
-guarded DLL lifecycle fixtures:
+`build_production_corpus.ps1` creates purpose-built unmanaged x64 EXE
+fixtures, the round-trip EXE/CFG harnesses, and guarded DLL lifecycle fixtures:
 
 - `compat_core_exe.exe` has real RCDATA, a DIR64 function pointer, a deliberately
   unusual preferred base, and DYNAMICBASE. It proves `FindResourceW`, relocation,
@@ -24,6 +24,13 @@ guarded DLL lifecycle fixtures:
 - `compat_delay_exe.exe` has a real `/DELAYLOAD:compat_dependency.dll` directory
   and current MSVC GuardCF/XFG/CastGuard/volatile-metadata load config. Its flags
   must not be weakened to make the fixture pack.
+- `sample_exe.exe` proves static TLS data/callbacks, worker-thread TLS
+  initialization, x64 C++ exception unwinding, imports, and exact exit parity.
+- `return_entry_exe.exe` proves a custom entry point can return process status
+  37 through the packed loader.
+- `cfg_suppression_host.exe` is a GuardCF EXE with export suppression enabled.
+  Its packed form must still fail fast when a suppressed export target is
+  called, proving that the negative mitigation behavior survives packing.
 - `sample_dll.dll` preserves its unmodified GuardCF table, including
   export-suppressed GFIDs. Dynamic, static-import, pre-existing-thread, and
   eight-cycle unload/reload hosts compare packed behavior with the original.
@@ -39,9 +46,9 @@ guarded DLL lifecycle fixtures:
 The DLL lane is no longer blocked on ordinary exports, static consumers,
 loader-preloaded dependencies, TLS, x64 unwind, offset-root resources, or
 DLL delay-load. It remains non-release while the matrix records hardening,
-provenance, and clean-VM rows as non-proven. Generated virtualization thunk
-GFIDs remain fail-closed for XFG-enabled sources because the planner does not
-synthesize the source-compatible 8-byte XFG function hash.
+provenance, and clean-VM rows as non-proven. Supported generated-thunk XFG
+hashes are lifted and re-emitted; unsupported or unbound load-config families
+remain fail-closed rather than being silently dropped.
 
 The harness captures the packer's stdout and stderr independently. Runtime
 stdout, stderr, and exit code are recorded in JSON even when the packed process

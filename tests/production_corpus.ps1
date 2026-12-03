@@ -118,6 +118,8 @@ if (-not (Test-Path -LiteralPath $StubPath)) {
 $CoreExe = Join-Path $BuildDir 'compat_core_exe.exe'
 $DelayExe = Join-Path $BuildDir 'compat_delay_exe.exe'
 $Dependency = Join-Path $BuildDir 'compat_dependency.dll'
+$SampleExe = Join-Path $BuildDir 'sample_exe.exe'
+$ReturnEntryExe = Join-Path $BuildDir 'return_entry_exe.exe'
 $GuardedDll = Join-Path $BuildDir 'sample_dll.dll'
 $GuardedPackedDll = Join-Path $BuildDir 'sample_dll.production.packed.dll'
 $DynamicHost = Join-Path $BuildDir 'host.exe'
@@ -137,7 +139,8 @@ $AuxiliaryDllCases = @(
     [pscustomobject]@{ Id='dll.unwind.runtime'; Dll='unwind_dll.dll'; Packed='unwind_dll.production.packed.dll'; Host='unwind_host.exe'; Marker='unwind_host: PASS' },
     [pscustomobject]@{ Id='dll.tlsfree.runtime'; Dll='tlsfree_dll.dll'; Packed='tlsfree_dll.production.packed.dll'; Host='tlsfree_host.exe'; Marker='tlsfree_host: PASS' }
 )
-$RequiredArtifacts = @($CoreExe, $DelayExe, $Dependency)
+$RequiredArtifacts = @($CoreExe, $DelayExe, $Dependency, $SampleExe, $ReturnEntryExe,
+                       $GuardedDll, $CfgSuppressionHost)
 if (-not $ExeOnly) {
     $RequiredArtifacts += @($GuardedDll, $DynamicHost, $StaticHost, $ReloadHost,
                             $CfgSuppressionHost, $PreexistingTlsHost, $ResourceOffsetDll,
@@ -157,9 +160,14 @@ $ExeOptions = @()
 if ($ExeOnly) { $ExeOptions += '--v1-release' }
 $ExpectedCore = "Lethe compat_core: resource=1 reloc=1 aslr=1`r`n"
 $ExpectedDelay = "Lethe compat_exe: resource=1 delay=C0DEC0DE reloc=1 aslr=1`r`n"
+$ExpectedSample = "Lethe sample_exe: tls=105 caught=-1`r`n"
 $CorePacked = Join-Path $BuildDir 'compat_core_exe.packed.exe'
 $DelayPacked = Join-Path $BuildDir 'compat_delay_exe.packed.exe'
-Remove-Item -LiteralPath $CorePacked, $DelayPacked, $GuardedPackedDll `
+$SamplePacked = Join-Path $BuildDir 'sample_exe.packed.exe'
+$ReturnEntryPacked = Join-Path $BuildDir 'return_entry_exe.packed.exe'
+$CfgSuppressionPacked = Join-Path $BuildDir 'cfg_suppression_host.packed.exe'
+Remove-Item -LiteralPath $CorePacked, $DelayPacked, $SamplePacked, `
+    $ReturnEntryPacked, $CfgSuppressionPacked, $GuardedPackedDll `
     -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $ResourceOffsetPackedDll -Force `
     -ErrorAction SilentlyContinue
@@ -227,6 +235,94 @@ try {
             'packed delay-import fixture matches original' -Process $delayPackedRun
     } else {
         Add-Result 'exe.delay.runtime' $false 'not run because packing failed'
+    }
+
+    $sampleProbe = Get-Probe $SampleExe
+    $sampleShape =
+        $sampleProbe.kind -eq 'exe' -and
+        $sampleProbe.has_tls -and
+        $sampleProbe.runtime_functions -gt 0 -and
+        $sampleProbe.normal_import_dlls -gt 0
+    Add-Result 'exe.tls_unwind.shape' $sampleShape `
+        'EXE fixture contains real TLS callbacks, x64 unwind data, and imports'
+
+    $sampleOriginal = Invoke-Captured -FilePath $SampleExe
+    Add-Result 'exe.tls_unwind.original' `
+        ($sampleOriginal.exit_code -eq 42 -and $sampleOriginal.stdout -eq $ExpectedSample) `
+        'original TLS/unwind fixture contract' -Process $sampleOriginal
+
+    $samplePack = Invoke-Captured -FilePath $PythonExe -Arguments (@(
+        (Join-Path $Root 'lethe.py'), $SampleExe, $SamplePacked,
+        '--stub-path', $StubPath) + $ExeOptions)
+    $samplePackPassed = $samplePack.exit_code -eq 0 -and (Test-Path -LiteralPath $SamplePacked)
+    Add-Result 'exe.tls_unwind.pack' $samplePackPassed `
+        'pack TLS/unwind fixture' -Process $samplePack
+    if ($samplePackPassed) {
+        $samplePackedRun = Invoke-Captured -FilePath $SamplePacked
+        Add-Result 'exe.tls_unwind.runtime' `
+            ($samplePackedRun.exit_code -eq $sampleOriginal.exit_code -and
+             $samplePackedRun.stdout -eq $sampleOriginal.stdout -and
+             $samplePackedRun.stderr -eq $sampleOriginal.stderr) `
+            'packed TLS callbacks and x64 exception unwind match original' `
+            -Process $samplePackedRun
+    } else {
+        Add-Result 'exe.tls_unwind.runtime' $false 'not run because packing failed'
+    }
+
+    $returnOriginal = Invoke-Captured -FilePath $ReturnEntryExe
+    Add-Result 'exe.custom_entry.original' `
+        ($returnOriginal.exit_code -eq 37 -and $returnOriginal.stdout -eq '') `
+        'original custom-entry fixture returns 37' -Process $returnOriginal
+
+    $returnPack = Invoke-Captured -FilePath $PythonExe -Arguments (@(
+        (Join-Path $Root 'lethe.py'), $ReturnEntryExe, $ReturnEntryPacked,
+        '--stub-path', $StubPath) + $ExeOptions)
+    $returnPackPassed = $returnPack.exit_code -eq 0 -and (Test-Path -LiteralPath $ReturnEntryPacked)
+    Add-Result 'exe.custom_entry.pack' $returnPackPassed `
+        'pack custom-entry fixture' -Process $returnPack
+    if ($returnPackPassed) {
+        $returnPackedRun = Invoke-Captured -FilePath $ReturnEntryPacked
+        Add-Result 'exe.custom_entry.runtime' `
+            ($returnPackedRun.exit_code -eq $returnOriginal.exit_code -and
+             $returnPackedRun.stdout -eq $returnOriginal.stdout -and
+             $returnPackedRun.stderr -eq $returnOriginal.stderr) `
+            'packed custom entry point preserves exit status' -Process $returnPackedRun
+    } else {
+        Add-Result 'exe.custom_entry.runtime' $false 'not run because packing failed'
+    }
+
+    $cfgSuppressionProbe = Get-Probe $CfgSuppressionHost
+    $cfgSuppressionShape =
+        $cfgSuppressionProbe.kind -eq 'exe' -and
+        $cfgSuppressionProbe.has_load_config -and
+        $cfgSuppressionProbe.guard_cf_header -and
+        $cfgSuppressionProbe.load_config.has_guard_cf -and
+        ($cfgSuppressionProbe.load_config.guard_flags -band 0x8000) -ne 0
+    Add-Result 'exe.guardcf.suppression_shape' $cfgSuppressionShape `
+        'CFG host is a GuardCF EXE with export suppression enabled'
+
+    $cfgOriginal = Invoke-Captured -FilePath $CfgSuppressionHost -Arguments @($GuardedDll)
+    Add-Result 'exe.guardcf.suppression_original' `
+        ($cfgOriginal.exit_code -eq -1073740791 -and
+         $cfgOriginal.stdout -like '*cfg_suppression_host: armed*') `
+        'original CFG host fail-fasts on a suppressed export target' -Process $cfgOriginal
+
+    $cfgPack = Invoke-Captured -FilePath $PythonExe -Arguments (@(
+        (Join-Path $Root 'lethe.py'), $CfgSuppressionHost, $CfgSuppressionPacked,
+        '--stub-path', $StubPath) + $ExeOptions)
+    $cfgPackPassed = $cfgPack.exit_code -eq 0 -and (Test-Path -LiteralPath $CfgSuppressionPacked)
+    Add-Result 'exe.guardcf.suppression_pack' $cfgPackPassed `
+        'pack CFG export-suppression host without mitigation downgrade' -Process $cfgPack
+    if ($cfgPackPassed) {
+        $cfgPacked = Invoke-Captured -FilePath $CfgSuppressionPacked -Arguments @($GuardedDll)
+        Add-Result 'exe.guardcf.suppression' `
+            ($cfgPacked.exit_code -eq $cfgOriginal.exit_code -and
+             $cfgPacked.exit_code -eq -1073740791 -and
+             $cfgPacked.stdout -eq $cfgOriginal.stdout -and
+             $cfgPacked.stdout -like '*cfg_suppression_host: armed*') `
+            'packed CFG host preserves suppressed-export fail-fast behavior' -Process $cfgPacked
+    } else {
+        Add-Result 'exe.guardcf.suppression' $false 'not run because packing failed'
     }
 
     if (-not $ExeOnly) {
@@ -433,7 +529,8 @@ try {
 }
 finally {
     Pop-Location
-    Remove-Item -LiteralPath $CorePacked, $DelayPacked, $GuardedPackedDll `
+    Remove-Item -LiteralPath $CorePacked, $DelayPacked, $SamplePacked, `
+        $ReturnEntryPacked, $CfgSuppressionPacked, $GuardedPackedDll `
         -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $ResourceOffsetPackedDll -Force `
         -ErrorAction SilentlyContinue

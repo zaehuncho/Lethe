@@ -102,6 +102,14 @@ class TestVmMatrixAbsent:
         production_gate.apply_vm_matrix_promotion(snapshot, None)
         assert _feature(snapshot, CLEAN_VM_FEATURE_ID)["status"] == "unverified"
 
+    def test_missing_file_downgrades_a_declared_proven_row(self, declared_matrix):
+        snapshot = copy.deepcopy(declared_matrix)
+        _feature(snapshot, CLEAN_VM_FEATURE_ID)["status"] = "proven"
+        production_gate.apply_vm_matrix_promotion(snapshot, None)
+        feature = _feature(snapshot, CLEAN_VM_FEATURE_ID)
+        assert feature["status"] == "unverified"
+        assert "missing" in feature["blocker"]
+
 
 class TestVmMatrixClean:
     def test_clean_matrix_promotes_row_to_proven(self, tmp_path, declared_matrix):

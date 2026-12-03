@@ -281,6 +281,12 @@ def _find_cmake_and_msvc() -> tuple[str | None, bool]:
     is on PATH)."""
     cmake = shutil.which("cmake")
     msvc = bool(os.environ.get("VSINSTALLDIR")) or bool(shutil.which("cl"))
+    if not msvc:
+        try:
+            from tools import handler_shape_audit
+            msvc = handler_shape_audit.find_msvc() is not None
+        except Exception:
+            msvc = False
     return cmake, msvc
 
 

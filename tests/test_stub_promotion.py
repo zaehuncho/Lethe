@@ -281,3 +281,18 @@ def test_legacy_build_script_cannot_update_tracked_prebuilt() -> None:
     assert "Direct prebuilt promotion is disabled" in source
     assert "Move-Item -LiteralPath $DllStage" not in source
     assert "Tracked prebuilt files were not modified" in source
+
+
+def test_release_candidate_workflow_retains_complete_evidence() -> None:
+    workflow = (promote_stub.ROOT / ".github" / "workflows" / "release-candidate.yml").read_text(
+        encoding="utf-8")
+    assert "fetch-depth: 0" in workflow
+    assert "include-hidden-files: true" in workflow
+    assert "if-no-files-found: error" in workflow
+    assert ".test-release-candidate/evidence/" in workflow
+    assert ".test-release-candidate/promotion-result.json" in workflow
+
+
+def test_generated_release_directory_is_ignored() -> None:
+    ignore = (promote_stub.ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "/release/" in ignore.splitlines()

@@ -32,7 +32,12 @@ from typing import Any, Iterable
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.vm_matrix_validate import authenticode_problem
+from scripts.vm_matrix_validate import (
+    MatrixMalformed,
+    _check_per_vm_shape,
+    authenticode_problem,
+    measured_signature_age_hours,
+)
 
 
 PER_VM_REQUIRED_FIELDS: tuple[str, ...] = (
@@ -73,16 +78,22 @@ def _load_per_vm(path: Path) -> dict[str, Any]:
         raise AggregationError(f"{path}: missing fields: {', '.join(missing)}")
     if data.get("schema") != 1:
         raise AggregationError(f"{path}: schema must be 1, got {data.get('schema')!r}")
+    try:
+        _check_per_vm_shape(data, 0)
+    except MatrixMalformed as exc:
+        raise AggregationError(f"{path}: {exc}") from exc
     return data
 
 
 def _is_entry_pass(entry: dict[str, Any], max_sig_age_hours: int, *, allow_unsigned: bool) -> bool:
+    measured_age = measured_signature_age_hours(entry)
+    declared_age = entry["defender_signature_age_hours"]
     return (
         entry.get("defender_scan_verdict") == "clean"
         and not authenticode_problem(entry, allow_unsigned=allow_unsigned)
         and entry.get("launch_exit_code") == 0
-        and isinstance(entry.get("defender_signature_age_hours"), int)
-        and 0 <= entry["defender_signature_age_hours"] <= max_sig_age_hours
+        and 0 <= measured_age <= max_sig_age_hours
+        and abs(declared_age - max(0, int(measured_age))) <= 1
     )
 
 
@@ -111,9 +122,10 @@ def aggregate(
     seen_vms: set[str] = set()
     for entry in entries:
         name = entry["vm_name"]
-        if name in seen_vms:
+        key = name.lower()
+        if key in seen_vms:
             raise AggregationError(f"duplicate vm_name: {name}")
-        seen_vms.add(name)
+        seen_vms.add(key)
 
     entries.sort(key=lambda item: item["vm_name"])
     pass_count = sum(

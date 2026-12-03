@@ -30,13 +30,18 @@ param(
     [string]$OutDir = '',
     [ValidateSet('Release', 'Debug')]
     [string]$Config = 'Release',
-    [switch]$ExeOnly
+    [switch]$ExeOnly,
+    [string]$PythonExe = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $OutDir = if ($OutDir) { $OutDir } else { Join-Path $PSScriptRoot 'build' }
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 $SampleDir = Join-Path $PSScriptRoot 'sample'
+if (-not $PythonExe) {
+    $repoPython = Join-Path (Split-Path $PSScriptRoot -Parent) '.venv\Scripts\python.exe'
+    $PythonExe = if (Test-Path -LiteralPath $repoPython) { $repoPython } else { 'python' }
+}
 
 function Write-Step($m) { Write-Host "[build_samples] $m" }
 
@@ -165,7 +170,7 @@ try {
             "/Fe:resource_offset_dll.dll", $resourceOffsetDllSrc,
             $resourceOffsetRes, '/link') + $LinkFlags)
     $resourceShift = Join-Path $PSScriptRoot 'shift_resource_root.py'
-    & python $resourceShift (Join-Path $OutDir 'resource_offset_dll.dll') `
+    & $PythonExe $resourceShift (Join-Path $OutDir 'resource_offset_dll.dll') `
         --shift 0x40
     if ($LASTEXITCODE -ne 0) {
         Write-Step "FAIL: shifting resource directory root (exit $LASTEXITCODE)"
@@ -194,7 +199,7 @@ try {
         $CommonC + $OptC + @("/Fo:$ObjDir\", "/Fe:cfg_suppression_host.exe",
             $cfgSuppressionHostSrc, '/link') + $LinkFlags)
     $cfgPatch = Join-Path $PSScriptRoot 'enable_cfg_export_suppression.py'
-    & python $cfgPatch (Join-Path $OutDir 'cfg_suppression_host.exe')
+    & $PythonExe $cfgPatch (Join-Path $OutDir 'cfg_suppression_host.exe')
     if ($LASTEXITCODE -ne 0) {
         Write-Step "FAIL: enabling CFG export suppression (exit $LASTEXITCODE)"
         exit 1

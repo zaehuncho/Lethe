@@ -231,7 +231,7 @@ add_executable(vm_corpus fixture.c fixture.asm)
 set_source_files_properties(fixture.c PROPERTIES
     COMPILE_OPTIONS "/W4;/WX;/O2;/GS-")
 target_link_options(vm_corpus PRIVATE
-    /INCREMENTAL:NO /OPT:NOICF /FIXED /NXCOMPAT
+    /INCREMENTAL:NO /OPT:NOICF /FIXED /DYNAMICBASE:NO /NXCOMPAT
     /CETCOMPAT:NO /NODEFAULTLIB /ENTRY:corpus_entry /SUBSYSTEM:CONSOLE
     /EXPORT:vm_narrow /EXPORT:vm_select /EXPORT:vm_carry
     /EXPORT:vm_bswap_mem /EXPORT:vm_wide_mul)

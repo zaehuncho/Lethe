@@ -276,6 +276,8 @@ def _candidate_is_live(info: container.PackInfo, offset: int,
         return False
     if not (0 < info.original_size_of_image <= layout.image_size):
         return False
+    if not layout.is_dll and info.oep_rva == 0:
+        return False
     if info.oep_rva and info.oep_rva >= info.original_size_of_image:
         return False
 

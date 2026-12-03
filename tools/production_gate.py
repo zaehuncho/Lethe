@@ -254,8 +254,8 @@ def apply_vm_matrix_promotion(
 
     Transitions:
 
-    * ``vm_matrix_path`` is None or file does not exist -> no change (row keeps
-      its declared status, typically ``unverified``).
+    * ``vm_matrix_path`` is None or file does not exist -> row is forced back
+      to ``unverified`` even if the declaration claimed ``proven``.
     * File exists and ``vm_matrix_validate.validate`` succeeds -> row is
       promoted to ``proven``.
     * File exists but is malformed -> row becomes ``blocked`` with a diagnostic.
@@ -265,6 +265,12 @@ def apply_vm_matrix_promotion(
     The ``matrix`` argument is mutated in place and also returned.
     """
     if vm_matrix_path is None or not vm_matrix_path.is_file():
+        _apply_feature_status(
+            matrix,
+            CLEAN_VM_FEATURE_ID,
+            status="unverified",
+            blocker="clean-VM matrix evidence is missing",
+        )
         return matrix
 
     # Local import so the gate stays usable even when the ``scripts`` folder
@@ -364,6 +370,9 @@ def _tracked_stub_problem(stub: Path, scope: str) -> str:
     commit = manifest.get("source_commit")
     if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
         return "tracked prebuilt manifest does not record a full source commit"
+    problem = vm_matrix_commit_problem(commit)
+    if problem:
+        return f"tracked prebuilt native inputs are not bound to the current source: {problem}"
     return ""
 
 
@@ -454,6 +463,7 @@ def evaluate(
         if feature["required"] and targets.intersection(feature["applies_to"])
         and not (v1_exe and feature["id"] in V1_EXE_EXCLUDED_FEATURES)
     ]
+    _require(selected, f"scope {scope!r} selects no required features")
     blockers: list[dict[str, Any]] = []
     proven = 0
     for feature in selected:
@@ -609,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
                      "native corpus evidence does not match the v1 EXE profile")
             _require(evidence["stub_sha256"] == judged_stub_sha256,
                      "v1 native evidence belongs to a different stub")
+        if evidence is not None:
             problem = vm_matrix_commit_problem(evidence["source_commit"])
             _require(not problem, problem)
 

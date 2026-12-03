@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 import struct
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -17,9 +18,15 @@ MATRIX = ROOT / "docs" / "production_compatibility.json"
 
 def test_repository_matrix_is_valid_and_explicitly_red() -> None:
     matrix = production_gate.load_matrix(MATRIX)
-    all_result = production_gate.evaluate(matrix, "all")
-    exe_result = production_gate.evaluate(matrix, "exe")
-    dll_result = production_gate.evaluate(matrix, "dll")
+    checks = {
+        check: "passed"
+        for feature in matrix["features"]
+        for check in feature.get("native_checks", [])
+    }
+    evidence = {"by_id": checks, "tracked_source_dirty": False}
+    all_result = production_gate.evaluate(matrix, "all", evidence)
+    exe_result = production_gate.evaluate(matrix, "exe", evidence)
+    dll_result = production_gate.evaluate(matrix, "dll", evidence)
 
     assert not all_result["ready"]
     assert not exe_result["ready"]
@@ -105,6 +112,14 @@ def test_native_checks_require_clean_passing_evidence(tmp_path: Path) -> None:
     assert any(item["id"] == "evidence.source_tree" for item in dirty_result["blockers"])
 
 
+def test_empty_required_selection_is_invalid_not_ready() -> None:
+    matrix = production_gate.load_matrix(MATRIX)
+    for feature in matrix["features"]:
+        feature["required"] = False
+    with pytest.raises(production_gate.MatrixError, match="selects no required features"):
+        production_gate.evaluate(matrix, "all")
+
+
 def test_validate_only_checks_contract_without_false_pass(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -132,6 +147,11 @@ def _stub_row(matrix: dict) -> dict:
     return next(item for item in matrix["features"] if item["id"] == STUB_ROW)
 
 
+def _head_commit() -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+
+
 def _write_prebuilt(tmp_path: Path, **overrides: object) -> Path:
     stub = tmp_path / "lethe_stub_x64.dll"
     stub.write_bytes(b"fresh native stub")
@@ -140,7 +160,7 @@ def _write_prebuilt(tmp_path: Path, **overrides: object) -> Path:
         "artifact": stub.name,
         "sha256": hashlib.sha256(stub.read_bytes()).hexdigest(),
         "size_bytes": stub.stat().st_size,
-        "source_commit": "b" * 40,
+        "source_commit": _head_commit(),
         "source_dirty": False,
         "provenance_status": "clean",
     }
@@ -154,7 +174,7 @@ def _write_prebuilt(tmp_path: Path, **overrides: object) -> Path:
 def _candidate_evidence(tmp_path: Path, stub: Path, **overrides: object) -> dict:
     payload = {
         "schema": 1,
-        "source_commit": "c" * 40,
+        "source_commit": _head_commit(),
         "tracked_source_dirty": False,
         "stub_path": str(stub),
         "stub_sha256": hashlib.sha256(stub.read_bytes()).hexdigest(),

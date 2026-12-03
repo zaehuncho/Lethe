@@ -327,7 +327,8 @@ def test_keyed_invalid_stage_is_not_uploaded_or_published_and_is_removed(
 
 
 def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
-                       decoy_offsets: tuple[int, ...], flags: int = 0) -> bytes:
+                       decoy_offsets: tuple[int, ...], flags: int = 0,
+                       oep_rva: int = 0x1000) -> bytes:
     """Build enough PE geometry for report.validate_packed behavioral tests."""
     blob = bytearray(0xE00)
     blob[:2] = b"MZ"
@@ -354,7 +355,7 @@ def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
     info = container.PackInfo(
         original_image_base=0x140000000,
         original_size_of_image=0x2000,
-        oep_rva=0x1000,
+        oep_rva=oep_rva,
         is_dll=0,
         flags=flags,
         section_count=1,
@@ -376,6 +377,14 @@ def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
     for offset in live_offsets + decoy_offsets:
         blob[offset:offset + len(info)] = info
     return bytes(blob)
+
+
+@pytest.mark.parametrize("oep_rva", (0, 0x2000))
+def test_packed_exe_with_invalid_entrypoint_is_rejected(oep_rva):
+    blob = _minimal_packed_pe(
+        live_offsets=(0x200,), decoy_offsets=(), oep_rva=oep_rva)
+
+    assert not report.validate_packed_bytes(blob).ok
 
 
 @pytest.mark.parametrize("flag", [

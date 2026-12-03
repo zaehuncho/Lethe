@@ -103,8 +103,6 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-function Get-UtcNow { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
-
 function Resolve-Hypervisor {
     param([string]$Requested)
     if ($Requested -ne 'auto') { return $Requested }
@@ -207,11 +205,11 @@ function Capture-ViaHyperV {
         $scanExitCode = -1
         if ($mpCmd) {
             $quotedArtifact = '"{0}"' -f $GuestArtifact
+            $outPath = [IO.Path]::GetTempFileName()
+            $errPath = [IO.Path]::GetTempFileName()
             $proc = Start-Process -FilePath $mpCmd.FullName -ArgumentList @('-Scan','-ScanType','3','-File',$quotedArtifact,'-DisableRemediation') `
-                -NoNewWindow -Wait -PassThru -RedirectStandardOutput ([IO.Path]::GetTempFileName()) -RedirectStandardError ([IO.Path]::GetTempFileName())
+                -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outPath -RedirectStandardError $errPath
             $scanExitCode = $proc.ExitCode
-            $outPath = $proc.StartInfo.RedirectStandardOutput
-            $errPath = $proc.StartInfo.RedirectStandardError
             $scanOutput = ((Get-Content -Raw $outPath 2>$null) + "`n" + (Get-Content -Raw $errPath 2>$null))
             Remove-Item $outPath -ErrorAction SilentlyContinue
             Remove-Item $errPath -ErrorAction SilentlyContinue
@@ -232,17 +230,14 @@ function Capture-ViaHyperV {
         if (-not $avOn) { $scanOutput = "Defender is not running in this guest; no scan was performed.`n" + $scanOutput }
         $verdict = if (-not $avOn) { 'error' } elseif ($detections.Count -gt 0) { 'found' } elseif ($scanExitCode -eq 0) { 'clean' } else { 'error' }
 
+        $capturedAt = (Get-Date).ToUniversalTime()
         $sigDate = if ($mpStatus) { $mpStatus.AntivirusSignatureLastUpdated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null }
-        $sigAgeHours = if ($mpStatus) { [int]([math]::Floor(((Get-Date).ToUniversalTime() - $mpStatus.AntivirusSignatureLastUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
+        $sigAgeHours = if ($mpStatus) { [int]([math]::Floor(($capturedAt - $mpStatus.AntivirusSignatureLastUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
 
         $sig = Get-AuthenticodeSignature -LiteralPath $GuestArtifact -ErrorAction SilentlyContinue
         $auStatus = if ($sig) { $sig.Status.ToString() } else { 'UnknownError' }
         $auSigner = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
-        $auTsValid = $false
-        if ($sig -and $sig.TimeStamperCertificate) {
-            $now = Get-Date
-            $auTsValid = ($sig.TimeStamperCertificate.NotBefore -le $now) -and ($now -le $sig.TimeStamperCertificate.NotAfter)
-        }
+        $auTsValid = [bool]($sig -and $sig.TimeStamperCertificate -and $auStatus -eq 'Valid')
 
         $winVer = (Get-CimInstance -ClassName Win32_OperatingSystem).Version
         if ($winVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$') { $winVer = '0.0.0' }
@@ -265,6 +260,7 @@ function Capture-ViaHyperV {
             authenticode_signer = $auSigner
             authenticode_timestamp_valid = $auTsValid
             windows_version = $winVer
+            evidence_captured_at = $capturedAt.ToString('yyyy-MM-ddTHH:mm:ssZ')
         }
     } -ArgumentList $guestArtifact, $TimeoutSec, $ExpectedArtifactSha256, (${function:Get-ArtifactSha256}.ToString())
 
@@ -411,15 +407,12 @@ if (-not $avOn) { $scanOutput = "Defender is not running in this guest; no scan 
 $verdict = if (-not $avOn) { "error" } elseif ($det.Count -gt 0) { "found" } elseif ($scanExit -eq 0) { "clean" } else { "error" }
 $sigUpdated = if ($mp) { $mp.AntivirusSignatureLastUpdated } else { $null }
 $sigDate = if ($sigUpdated) { $sigUpdated.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } else { "" }
-$sigAge = if ($sigUpdated) { [int]([math]::Floor(((Get-Date).ToUniversalTime() - $sigUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
+$capturedAt = (Get-Date).ToUniversalTime()
+$sigAge = if ($sigUpdated) { [int]([math]::Floor(($capturedAt - $sigUpdated.ToUniversalTime()).TotalHours)) } else { -1 }
 $sig = Get-AuthenticodeSignature -LiteralPath $ga
 $auStatus = if ($sig) { $sig.Status.ToString() } else { "UnknownError" }
 $auSigner = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "" }
-$auTsValid = $false
-if ($sig -and $sig.TimeStamperCertificate) {
-    $now = Get-Date
-    $auTsValid = ($sig.TimeStamperCertificate.NotBefore -le $now) -and ($now -le $sig.TimeStamperCertificate.NotAfter)
-}
+$auTsValid = [bool]($sig -and $sig.TimeStamperCertificate -and $auStatus -eq "Valid")
 $winVer = (Get-CimInstance -ClassName Win32_OperatingSystem).Version
 $werDir = Join-Path $env:LOCALAPPDATA "CrashDumps"
 $crash = $null
@@ -450,6 +443,7 @@ if ($finalHash -cne $guestHash) {
     authenticode_signer = $auSigner
     authenticode_timestamp_valid = $auTsValid
     windows_version = $winVer
+    evidence_captured_at = $capturedAt.ToString("yyyy-MM-ddTHH:mm:ssZ")
 } | ConvertTo-Json -Depth 4 -Compress | Out-File -LiteralPath $evidencePath -Encoding utf8
 '@
     $captureName = "lethe-vm-matrix-$([Guid]::NewGuid().ToString('N'))"
@@ -492,7 +486,6 @@ if (-not (Test-Path $EvidenceOut)) { New-Item -ItemType Directory -Path $Evidenc
 $hv = Resolve-Hypervisor -Requested $Hypervisor
 $artifactHash = Get-ArtifactSha256 -Path $Artifact
 $stubHash = Get-ArtifactSha256 -Path $StubPath
-$capturedAt = Get-UtcNow
 
 Write-Verbose "[vm-matrix] hypervisor=$hv vm=$TargetVm snapshot=$VmSnapshot artifact_sha256=$artifactHash"
 
@@ -502,6 +495,10 @@ $capture = switch ($hv) {
 }
 if ([string]$capture.guest_artifact_sha256 -cne $artifactHash) {
     throw 'Capture does not verify the guest artifact SHA-256.'
+}
+$capturedAt = [string]$capture.evidence_captured_at
+if ($capturedAt -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') {
+    throw 'Capture did not report a guest evidence_captured_at timestamp.'
 }
 
 $entry = [ordered]@{

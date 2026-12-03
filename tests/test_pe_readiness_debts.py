@@ -33,9 +33,14 @@ import test_pe_universal_readiness as readiness  # noqa: E402
 
 def _tiny_exe(tmp_path: Path) -> bytes:
     code = b"\xc3" + b"\xcc" * 0x1FF
-    return readiness._write_pe(
+    data = bytearray(readiness._write_pe(
         tmp_path, "base.exe",
-        [readiness._out_section(".text", 0x1000, code, characteristics=0x60000020)])
+        [readiness._out_section(".text", 0x1000, code, characteristics=0x60000020)]))
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    struct.pack_into("<I", data, pe + 24 + 16, 0x1000)
+    data = bytes(data)
+    (tmp_path / "base.exe").write_bytes(data)
+    return data
 
 
 def _move_nt_headers(data: bytes, new_offset: int) -> bytes:

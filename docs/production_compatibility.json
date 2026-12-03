@@ -121,6 +121,11 @@
       "applies_to": ["exe"],
       "required": true,
       "status": "proven",
+      "native_checks": [
+        "exe.tls_unwind.shape",
+        "exe.tls_unwind.pack",
+        "exe.tls_unwind.runtime"
+      ],
       "evidence": [
         {
           "type": "native",
@@ -160,6 +165,7 @@
       "applies_to": ["exe"],
       "required": true,
       "status": "proven",
+      "native_checks": ["exe.tls_unwind.runtime"],
       "evidence": [
         {
           "type": "native",
@@ -238,6 +244,11 @@
       "applies_to": ["exe", "dll"],
       "required": true,
       "status": "proven",
+      "native_checks": [
+        "exe.guardcf.suppression_shape",
+        "exe.guardcf.suppression_pack",
+        "exe.guardcf.suppression"
+      ],
       "evidence": [
         {
           "type": "pytest",
@@ -262,7 +273,7 @@
       "applies_to": ["exe", "dll"],
       "required": true,
       "status": "partial",
-      "blocker": "Only an explicit scalar function subset is liftable; DIV/IDIV fault delivery, native calls, SIMD/FP, exception-bearing bodies, and indirect/address-taken closure remain unsupported.",
+      "blocker": "A substantial scalar, native-call, and exception-aware subset is liftable, but 64-bit DIV/IDIV fault delivery, SIMD/FP bodies, and the full indirect/address-taken closure remain unsupported.",
       "evidence": [
         {
           "type": "native",
@@ -282,7 +293,7 @@
       "applies_to": ["exe", "dll"],
       "required": true,
       "status": "experimental",
-      "blocker": "Anti-debug and native executable-page memory guard are not approved release defaults and still require supported-Windows compatibility and concurrency stress evidence.",
+      "blocker": "Anti-debug and native executable-page memory guard have local fault-injection, dump-resistance, concurrency, Rust-runtime, false-positive, and long-soak evidence, but they still lack supported-Windows clean-VM compatibility evidence and are not approved release defaults.",
       "evidence": [
         {
           "type": "pytest",

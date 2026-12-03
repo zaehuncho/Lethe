@@ -92,6 +92,13 @@ def _clean_matrix(artifact_hash: str = SAMPLE_HASH, now: datetime | None = None)
     }
 
 
+def _set_signature_age(entry: dict, hours: int) -> None:
+    captured = datetime.fromisoformat(
+        entry["evidence_captured_at"].replace("Z", "+00:00"))
+    entry["defender_signature_date"] = _iso(captured - timedelta(hours=hours))
+    entry["defender_signature_age_hours"] = hours
+
+
 def _recount(matrix: dict, *, max_sig_age_hours: int = 48) -> dict:
     passes = 0
     for entry in matrix["vms"]:
@@ -244,7 +251,7 @@ class TestArtifactHashMismatchFails:
 class TestSignatureTooOldFails:
     def test_signature_above_ceiling_fails(self, validate_module):
         matrix = _clean_matrix()
-        matrix["vms"][2]["defender_signature_age_hours"] = 72
+        _set_signature_age(matrix["vms"][2], 72)
         matrix = _recount(matrix, max_sig_age_hours=48)
         with pytest.raises(validate_module.MatrixInvalid) as exc:
             validate_module.validate(
@@ -256,7 +263,7 @@ class TestSignatureTooOldFails:
 
     def test_configurable_ceiling_accepts_wider_window(self, validate_module):
         matrix = _clean_matrix()
-        matrix["vms"][2]["defender_signature_age_hours"] = 72
+        _set_signature_age(matrix["vms"][2], 72)
         matrix = _recount(matrix, max_sig_age_hours=168)
         validate_module.validate(
             matrix,
@@ -459,6 +466,46 @@ class TestBindingAndFreshness:
         with pytest.raises(validate_module.MatrixInvalid, match="not Windows 10"):
             self._validate(validate_module, matrix)
 
+    def test_case_insensitive_duplicate_vm_names_fail(self, validate_module):
+        matrix = _clean_matrix()
+        duplicate = dict(matrix["vms"][0])
+        duplicate["vm_name"] = matrix["vms"][0]["vm_name"].swapcase()
+        matrix["vms"].append(duplicate)
+        with pytest.raises(validate_module.MatrixInvalid, match="duplicate VM evidence"):
+            self._validate(validate_module, matrix)
+
+    def test_signature_age_must_agree_with_guest_timestamps(self, validate_module):
+        matrix = _clean_matrix()
+        matrix["vms"][0]["defender_signature_age_hours"] = 0
+        with pytest.raises(validate_module.MatrixInvalid, match="disagrees with the timestamps"):
+            self._validate(validate_module, matrix)
+
+    def test_signature_ceiling_uses_timestamp_derived_age(self, validate_module):
+        matrix = _clean_matrix()
+        entry = matrix["vms"][0]
+        captured = datetime.fromisoformat(
+            entry["evidence_captured_at"].replace("Z", "+00:00"))
+        entry["defender_signature_date"] = _iso(captured - timedelta(hours=72))
+        entry["defender_signature_age_hours"] = 72
+        matrix["pass_count"] = 2
+        matrix["fail_count"] = 1
+        with pytest.raises(validate_module.MatrixInvalid, match="72h exceeds ceiling 48h"):
+            self._validate(validate_module, matrix)
+
+    @pytest.mark.parametrize("field,value", [
+        ("launch_exit_code", True),
+        ("launch_duration_ms", False),
+        ("defender_signature_age_hours", True),
+        ("vm_snapshot", ""),
+        ("defender_scan_output", None),
+        ("launch_crash_dump_path", 7),
+    ])
+    def test_weakly_typed_per_vm_fields_are_malformed(self, validate_module, field, value):
+        matrix = _clean_matrix()
+        matrix["vms"][0][field] = value
+        with pytest.raises(validate_module.MatrixMalformed, match=field):
+            self._validate(validate_module, matrix)
+
     @pytest.mark.parametrize("field,value", [("stub_sha256", "XYZ"),
                                              ("source_commit", "abc123")])
     def test_malformed_binding_fields(self, validate_module, field, value):
@@ -466,3 +513,29 @@ class TestBindingAndFreshness:
         matrix[field] = value
         with pytest.raises(validate_module.MatrixMalformed, match=field):
             self._validate(validate_module, matrix)
+
+
+def _write_entry(tmp_path: Path, entry: dict, name: str) -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps(entry), encoding="utf-8")
+    return path
+
+
+def test_aggregate_rejects_case_insensitive_duplicate_vm_names(tmp_path):
+    first = _clean_entry("W10-22H2")
+    second = _clean_entry("W10-22H2")
+    second["vm_name"] = "w10-22h2"
+    paths = [
+        _write_entry(tmp_path, first, "first.json"),
+        _write_entry(tmp_path, second, "second.json"),
+    ]
+    with pytest.raises(vm_matrix_aggregate.AggregationError, match="duplicate vm_name"):
+        vm_matrix_aggregate.aggregate(paths)
+
+
+def test_aggregate_validates_per_vm_field_types_before_comparing(tmp_path):
+    entry = _clean_entry("W10-22H2")
+    entry["artifact_sha256"] = None
+    path = _write_entry(tmp_path, entry, "bad.json")
+    with pytest.raises(vm_matrix_aggregate.AggregationError, match="artifact_sha256"):
+        vm_matrix_aggregate.aggregate([path])

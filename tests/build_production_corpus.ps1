@@ -118,8 +118,19 @@ Invoke-Tool 'link.exe' @(
     "/OUT:$delayExe", "/LIBPATH:$OutDir", $exeObject, $resourceObject,
     'compat_dependency.lib', 'delayimp.lib')
 
+$sampleBuilder = Join-Path $PSScriptRoot 'build_samples.ps1'
+& powershell -NoProfile -ExecutionPolicy Bypass -File $sampleBuilder `
+    -OutDir $OutDir -Config Release
+if ($LASTEXITCODE -ne 0) {
+    throw "round-trip harness build failed with exit code $LASTEXITCODE"
+}
+
 if ($ExeOnly) {
-    foreach ($artifact in @($dependencyDll, $dependencyLib, $coreExe, $delayExe)) {
+    foreach ($artifact in @($dependencyDll, $dependencyLib, $coreExe, $delayExe,
+                             (Join-Path $OutDir 'sample_exe.exe'),
+                             (Join-Path $OutDir 'return_entry_exe.exe'),
+                             (Join-Path $OutDir 'sample_dll.dll'),
+                             (Join-Path $OutDir 'cfg_suppression_host.exe'))) {
         if (-not (Test-Path -LiteralPath $artifact)) {
             throw "missing expected artifact: $artifact"
         }
@@ -148,13 +159,6 @@ foreach ($artifact in @($dependencyDll, $dependencyLib, $coreExe, $delayExe,
     if (-not (Test-Path -LiteralPath $artifact)) {
         throw "missing expected artifact: $artifact"
     }
-}
-
-$sampleBuilder = Join-Path $PSScriptRoot 'build_samples.ps1'
-& powershell -NoProfile -ExecutionPolicy Bypass -File $sampleBuilder `
-    -OutDir $OutDir -Config Release
-if ($LASTEXITCODE -ne 0) {
-    throw "guarded DLL corpus build failed with exit code $LASTEXITCODE"
 }
 
 Write-Step "OK: corpus built under $OutDir"

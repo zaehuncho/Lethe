@@ -108,10 +108,10 @@ but no approved candidate manifest.
 - Use `--v1-release` to reject experimental build options. The production
   gate also checks the packed EXE's container before accepting VM evidence.
 - Treat DLL native evidence as proof only for the declared guarded fixture
-  envelope. Do not call DLL release-supported until generated-thunk XFG
-  coverage, clean provenance, and the clean-VM matrix are green. Offset-root
-  resources and DLL delay imports are covered only by the declared native
-  fixtures and still require real-application validation.
+  envelope. Do not call DLL release-supported until clean provenance and the
+  clean-VM matrix are green. Offset-root resources and DLL delay imports are
+  covered only by the declared native fixtures and still require
+  real-application validation.
 - Do not ship server-shard mode until its backend contract, TLS policy, signed
   launcher, denial paths, and signed application launch pass an external
   end-to-end acceptance gate.

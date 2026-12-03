@@ -370,7 +370,7 @@ add_executable(vm_callouts fixture.c fixture.asm)
 set_source_files_properties(fixture.c PROPERTIES
     COMPILE_OPTIONS "/W4;/WX;/O2;/GS-")
 target_link_options(vm_callouts PRIVATE
-    /INCREMENTAL:NO /OPT:NOICF /FIXED /NXCOMPAT
+    /INCREMENTAL:NO /OPT:NOICF /FIXED /DYNAMICBASE:NO /NXCOMPAT
     /CETCOMPAT:NO /NODEFAULTLIB /ENTRY:corpus_entry /SUBSYSTEM:CONSOLE
     {exports})
 target_link_libraries(vm_callouts PRIVATE kernel32.lib)

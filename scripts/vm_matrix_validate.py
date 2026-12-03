@@ -130,9 +130,9 @@ def _check_schema(matrix: dict[str, Any]) -> None:
     _parse_iso8601(matrix["aggregated_at"], "aggregated_at")
     if not isinstance(matrix["vms"], list) or not matrix["vms"]:
         raise MatrixMalformed("vms must be a non-empty list")
-    if not isinstance(matrix["pass_count"], int) or matrix["pass_count"] < 0:
+    if type(matrix["pass_count"]) is not int or matrix["pass_count"] < 0:
         raise MatrixMalformed("pass_count must be a non-negative integer")
-    if not isinstance(matrix["fail_count"], int) or matrix["fail_count"] < 0:
+    if type(matrix["fail_count"]) is not int or matrix["fail_count"] < 0:
         raise MatrixMalformed("fail_count must be a non-negative integer")
 
 
@@ -159,6 +159,12 @@ def _check_per_vm_shape(entry: dict[str, Any], index: int) -> None:
         guest_hash = entry["guest_artifact_sha256"]
         if not isinstance(guest_hash, str) or not SHA256_RE.fullmatch(guest_hash):
             raise MatrixMalformed(f"{label}.guest_artifact_sha256: invalid lowercase SHA-256")
+    if not isinstance(entry["vm_snapshot"], str) or not entry["vm_snapshot"].strip():
+        raise MatrixMalformed(f"{label}.vm_snapshot must be a non-empty string")
+    if not isinstance(entry["defender_scan_output"], str):
+        raise MatrixMalformed(f"{label}.defender_scan_output must be a string")
+    if entry["launch_crash_dump_path"] is not None and not isinstance(entry["launch_crash_dump_path"], str):
+        raise MatrixMalformed(f"{label}.launch_crash_dump_path must be null or a string")
     if entry["defender_scan_verdict"] not in {"clean", "found", "error"}:
         raise MatrixMalformed(f"{label}.defender_scan_verdict invalid: {entry['defender_scan_verdict']!r}")
     if entry["authenticode_status"] not in {"Valid", "HashMismatch", "NotSigned", "UnknownError"}:
@@ -167,11 +173,11 @@ def _check_per_vm_shape(entry: dict[str, Any], index: int) -> None:
         raise MatrixMalformed(f"{label}.authenticode_signer must be a string")
     if not isinstance(entry["authenticode_timestamp_valid"], bool):
         raise MatrixMalformed(f"{label}.authenticode_timestamp_valid must be boolean")
-    if not isinstance(entry["launch_exit_code"], int):
+    if type(entry["launch_exit_code"]) is not int:
         raise MatrixMalformed(f"{label}.launch_exit_code must be integer")
-    if not isinstance(entry["launch_duration_ms"], int) or entry["launch_duration_ms"] < 0:
+    if type(entry["launch_duration_ms"]) is not int or entry["launch_duration_ms"] < 0:
         raise MatrixMalformed(f"{label}.launch_duration_ms must be a non-negative integer")
-    if not isinstance(entry["defender_signature_age_hours"], int) or entry["defender_signature_age_hours"] < 0:
+    if type(entry["defender_signature_age_hours"]) is not int or entry["defender_signature_age_hours"] < 0:
         raise MatrixMalformed(f"{label}.defender_signature_age_hours must be a non-negative integer")
     _parse_iso8601(entry["defender_signature_date"], f"{label}.defender_signature_date")
     _parse_iso8601(entry["evidence_captured_at"], f"{label}.evidence_captured_at")
@@ -189,6 +195,15 @@ def _windows_build_problem(name: str, version: str) -> str:
     if expected_build is not None and (build != expected_build or not version.startswith("10.0.")):
         return f"{name}: reports Windows build {version}, expected 10.0.{expected_build}"
     return ""
+
+
+def measured_signature_age_hours(entry: dict[str, Any]) -> float:
+    """Hours between the two guest-captured timestamps (positive or negative)."""
+    signature_date = _parse_iso8601(
+        entry["defender_signature_date"], "defender_signature_date")
+    captured = _parse_iso8601(
+        entry["evidence_captured_at"], "evidence_captured_at")
+    return (captured - signature_date).total_seconds() / 3600.0
 
 
 def authenticode_problem(entry: dict[str, Any], *, allow_unsigned: bool) -> str:
@@ -240,8 +255,9 @@ def validate(
             f"matrix covers artifact {matrix['artifact_sha256'][:12]}..., "
             f"not the release artifact ({expected_artifact_sha256[:12]}...)")
 
-    # Freshness and VM identity.
-    for entry in matrix["vms"]:
+    # Freshness, VM identity, and internally derived Defender signature age.
+    derived_signature_ages: dict[int, int] = {}
+    for index, entry in enumerate(matrix["vms"]):
         captured = _parse_iso8601(entry["evidence_captured_at"],
                                   f"{entry['vm_name']}.evidence_captured_at")
         age_hours = (current - captured).total_seconds() / 3600.0
@@ -255,8 +271,25 @@ def validate(
         if problem:
             failures.append(problem)
 
-    # Required VM coverage (case-insensitive compare).
-    present = {entry["vm_name"].lower() for entry in matrix["vms"]}
+        signature_age = measured_signature_age_hours(entry)
+        if signature_age < -CLOCK_SKEW_HOURS:
+            failures.append(f"{entry['vm_name']}: Defender signature date is after the capture time")
+            derived_signature_ages[index] = entry["defender_signature_age_hours"]
+        else:
+            derived = max(0, int(signature_age))
+            derived_signature_ages[index] = derived
+            if abs(entry["defender_signature_age_hours"] - derived) > 1:
+                failures.append(
+                    f"{entry['vm_name']}: Defender signature age "
+                    f"{entry['defender_signature_age_hours']}h disagrees with the timestamps "
+                    f"({derived}h)")
+
+    # Required VM coverage and guest identity are case-insensitive.
+    vm_names = [entry["vm_name"].lower() for entry in matrix["vms"]]
+    duplicate_names = sorted({name for name in vm_names if vm_names.count(name) > 1})
+    for name in duplicate_names:
+        failures.append(f"duplicate VM evidence for: {name}")
+    present = set(vm_names)
     missing = [name for name in required_vms if name.lower() not in present]
     if missing:
         failures.append(f"missing required VM(s): {', '.join(missing)}")
@@ -278,7 +311,7 @@ def validate(
 
     # Per-VM release criteria.
     observed_pass = 0
-    for entry in matrix["vms"]:
+    for index, entry in enumerate(matrix["vms"]):
         name = entry["vm_name"]
         earlier_failures = len(failures)
         if entry["defender_scan_verdict"] != "clean":
@@ -292,10 +325,12 @@ def validate(
             failures.append(
                 f"{name}: launch exit code is {entry['launch_exit_code']} (expected 0)"
             )
-        if entry["defender_signature_age_hours"] > max_sig_age_hours:
+        derived_signature_age = derived_signature_ages.get(
+            index, entry["defender_signature_age_hours"])
+        if derived_signature_age > max_sig_age_hours:
             failures.append(
                 f"{name}: Defender signature age "
-                f"{entry['defender_signature_age_hours']}h exceeds ceiling {max_sig_age_hours}h"
+                f"{derived_signature_age}h exceeds ceiling {max_sig_age_hours}h"
             )
 
         if len(failures) == earlier_failures:

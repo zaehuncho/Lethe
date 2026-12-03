@@ -30,6 +30,7 @@ env/
 challenge.json
 
 # Build outputs (CMake, Nuitka, MSVC, regenerable sample fixtures under */build/)
+/release/
 build/
 build_diag/
 *.log

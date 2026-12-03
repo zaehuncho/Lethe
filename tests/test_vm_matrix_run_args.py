@@ -72,6 +72,11 @@ def test_script_records_binding_fields() -> None:
     assert "'runProgramInGuest', $vmxPath, '-activeWindow', '-interactive', $guestArtifact" not in source
     # Hyper-V: one credential splat on every PowerShell Direct call.
     assert source.count("Invoke-Command -VMName $Vm @direct") == 3
+    assert "StartInfo.RedirectStandardOutput" not in source
+    assert "StartInfo.RedirectStandardError" not in source
+    assert "TimeStamperCertificate.NotBefore" not in source
+    assert "evidence_captured_at = $capturedAt.ToString" in source
+    assert "$capturedAt = [string]$capture.evidence_captured_at" in source
 
 
 @pytest.mark.parametrize("matching", [False, True])

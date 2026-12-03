@@ -52,8 +52,14 @@ $stub = (Resolve-Path .test-vm-stub\Release\lethe_stub_x64.dll).Path
 ```
 
 The publisher can choose to sign the output after packing. If you use a signed
-EXE for qualification, sign and timestamp it before collecting evidence. A
-change to the file after capture requires new evidence for the new hash.
+EXE for qualification, sign and timestamp it before collecting evidence, then
+verify both the signature and timestamp chain before capture:
+
+```powershell
+signtool verify /pa /tw /v $artifact
+```
+
+A change to the file after capture requires new evidence for the new hash.
 
 The artifact must exit with code 0 on its own when launched with no
 arguments. Both capture paths kill it after `-LaunchTimeoutSec` (default 300)
@@ -130,9 +136,10 @@ $evidenceCommit = (git rev-parse HEAD).Trim()
 & $py tools\promote_stub.py --source-commit $evidenceCommit --shuffle-seed $seed --scope v1-exe --release-artifact $artifact --stage-dir .test-release-candidate
 ```
 
-Staging succeeds only when every other row in the matrix is also proven (as
-of this round, `virtualization.selected_functions` and
-`hardening.runtime_layers` are still open). Review
+Staging succeeds only when every required `v1-exe` row is proven for the same
+stub, source commit, and packed artifact. The broader virtualization and
+runtime-hardening rows are outside the v1 compatibility scope but remain
+visible in the full development matrix. Review
 `.test-release-candidate\lethe_stub_x64.dll`, its `.manifest.json` and
 `evidence\`. Then publish both files into `stub\prebuilt\` in a reviewed
 commit. After publishing, this command should list neither

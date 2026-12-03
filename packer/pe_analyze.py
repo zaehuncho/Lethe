@@ -698,6 +698,39 @@ def _validate_sections(
                 "preserves source RVAs under fixed 0x1000 output alignment")
 
 
+def _validate_entrypoint(
+        oep_rva: int,
+        *,
+        is_dll: bool,
+        image_size: int,
+        sections: List[ParsedSection],
+        path: str) -> None:
+    """Fail closed when the OS transfer target cannot be preserved."""
+    if oep_rva == 0:
+        if not is_dll:
+            raise PEArchError(
+                f"{path!r} has no AddressOfEntryPoint; a packed EXE needs "
+                "a nonzero original entry point to transfer control to")
+        return
+    if oep_rva >= image_size:
+        raise ValueError(
+            f"malformed entry point RVA 0x{oep_rva:X}: outside SizeOfImage "
+            f"0x{image_size:X}")
+    owner = next(
+        (section for section in sections
+         if section.rva <= oep_rva
+         < section.rva + max(section.virtual_size, len(section.raw))),
+        None,
+    )
+    if owner is None:
+        raise ValueError(
+            f"malformed entry point RVA 0x{oep_rva:X}: no section maps it")
+    if not owner.characteristics & _IMAGE_SCN_MEM_EXECUTE:
+        raise ValueError(
+            f"unsupported entry point RVA 0x{oep_rva:X}: section "
+            f"{owner.name!r} is not executable")
+
+
 def _validate_relocations(blob: bytes, image_size: int,
                           sections: Optional[List[ParsedSection]] = None
                           ) -> tuple[ParsedDir64Relocation, ...]:
@@ -2037,6 +2070,7 @@ def analyze_pe(path: str) -> ParsedPE:
     _validate_user_mode_contract(
         file_characteristics, dll_characteristics, subsystem)
     is_dll = bool(file_characteristics & _IMAGE_FILE_DLL)
+    oep_rva = _i(opt.addressof_entrypoint)
 
     sections: List[ParsedSection] = []
     for sec in binary.sections:
@@ -2048,6 +2082,13 @@ def analyze_pe(path: str) -> ParsedPE:
             characteristics=_i(sec.characteristics),
         ))
     _validate_sections(sections, image_size, section_alignment)
+    _validate_entrypoint(
+        oep_rva,
+        is_dll=is_dll,
+        image_size=image_size,
+        sections=sections,
+        path=path,
+    )
 
     imports = _extract_imports(binary, image_base)
 
@@ -2182,7 +2223,7 @@ def analyze_pe(path: str) -> ParsedPE:
         is_dll=is_dll,
         image_base=image_base,
         size_of_image=image_size,
-        oep_rva=_i(opt.addressof_entrypoint),
+        oep_rva=oep_rva,
         sections=sections,
         imports=imports,
         reloc_blob=reloc_blob,
