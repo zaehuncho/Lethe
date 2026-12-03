@@ -2,8 +2,10 @@
 
 Production readiness is declared in
 [`production_compatibility.json`](production_compatibility.json). The file is
-machine-validated and intentionally remains red while any required EXE or DLL
-contract is failing, partial, experimental, blocked, or unverified.
+machine-validated. The `v1-exe` scope covers unmanaged x64 EXE packing with
+experimental features off. It requires clean-VM evidence for the exact packed
+EXE and accepts unsigned v1 qualification artifacts. The `all` scope covers
+the full development EXE and DLL contract.
 
 The declaration is not a test counter. A feature marked `proven` must name
 repository evidence. Native runtime features can additionally name
@@ -87,7 +89,7 @@ as the stub.
 ## What a green result means
 
 A green gate proves only the declared first-party corpus at the recorded source
-and stub hashes. Release approval additionally requires the clean-VM, signing,
+and stub hashes. Release approval additionally requires the clean-VM,
 scanner, and application-workflow evidence named in the matrix. The gate must
 remain red until those records exist; changing a status without supplying its
 named evidence is not a valid release action.

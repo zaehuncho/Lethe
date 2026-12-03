@@ -26,7 +26,7 @@ from __future__ import annotations
 import fnmatch
 import re
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 from iced_x86 import Decoder, Mnemonic, OpKind, Register
 
@@ -57,8 +57,23 @@ _PLUMBING = frozenset({
 
 
 @dataclass(frozen=True)
+class CoverageTarget:
+    unit: Literal["functions", "native_code_bytes"]
+    percent: int
+
+    def __post_init__(self) -> None:
+        if self.unit not in ("functions", "native_code_bytes"):
+            raise ValueError("unknown virtualization coverage unit")
+        if type(self.percent) is not int or not 1 <= self.percent <= 100:
+            raise ValueError("coverage percentage must be an integer from 1 through 100")
+
+    def measure(self, functions: int, code_bytes: int) -> int:
+        return functions if self.unit == "functions" else code_bytes
+
+
+@dataclass(frozen=True)
 class SelectionOptions:
-    min_size: int = DEFAULT_MIN_SIZE
+    min_size: int | None = None
     max_size: int | None = None
     include: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
@@ -66,6 +81,12 @@ class SelectionOptions:
     include_wrappers: bool = False
     limit: int | None = None
     max_envelope_bytes: int | None = None
+    max_generated_bytes: int | None = None
+    only: tuple[str, ...] = ()
+    sections: tuple[str, ...] = ()
+    modules: tuple[str, ...] = ()
+    all_eligible: bool = False
+    coverage_target: CoverageTarget | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +104,8 @@ class SelectedFunction:
     program_bytes: int
     envelope_bytes: int
     forced: bool = False
+    section: str = ""
+    module: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,11 +113,13 @@ class SelectedFunction:
             "forced_by_include": self.forced,
             "handler": self.handler,
             "internal_calls": self.internal_calls,
+            "module": self.module,
             "name": self.name,
             "native_calls": self.native_calls,
             "program_bytes": self.program_bytes,
             "rva": self.rva,
             "score": self.score,
+            "section": self.section,
             "size": self.size,
             "source_name": self.source_name,
             "tail_exits": self.tail_exits,
@@ -138,6 +163,16 @@ class SelectionResult:
     candidate_count: int = 0
     liftable_count: int = 0
     page_size: int = 0
+    scoped_function_count: int = 0
+    scoped_native_code_bytes: int = 0
+    coverage_target: CoverageTarget | None = None
+
+    def required_coverage(self) -> int:
+        target = self.coverage_target
+        if target is None:
+            return 0
+        scope = target.measure(self.scoped_function_count, self.scoped_native_code_bytes)
+        return (scope * target.percent + 99) // 100
 
     def cli_arguments(self) -> list[str]:
         args: list[str] = []
@@ -149,6 +184,17 @@ class SelectionResult:
         return args
 
     def to_dict(self) -> dict[str, Any]:
+        selected_code_bytes = sum(item.size for item in self.selected)
+        target = self.coverage_target
+        target_report = None
+        if target is not None:
+            required = self.required_coverage()
+            achieved = target.measure(len(self.selected), selected_code_bytes)
+            target_report = {
+                "unit": target.unit, "percent": target.percent,
+                "required": required, "achieved": achieved,
+                "met": required > 0 and achieved >= required,
+            }
         return {
             "cli_arguments": self.cli_arguments(),
             "cost": {
@@ -166,6 +212,13 @@ class SelectionResult:
             "coverage_gaps_requiring_acknowledgement": [
                 {"rva": gap.rva, "size": gap.size} for gap in self.coverage_gaps
             ],
+            "coverage": {
+                "scoped_functions": self.scoped_function_count,
+                "scoped_native_code_bytes": self.scoped_native_code_bytes,
+                "selected_functions": len(self.selected),
+                "selected_native_code_bytes": selected_code_bytes,
+                "target": target_report,
+            },
             "excluded": [item.to_dict() for item in self.excluded],
             "functions": [
                 {"name": item.name, "rva": item.rva, "size": item.size}
@@ -198,8 +251,9 @@ def matches(token: str, name: str, rva: int) -> bool:
     return fnmatch.fnmatchcase(name, token)
 
 
-def _any_match(tokens: Sequence[str], name: str, rva: int) -> bool:
-    return any(matches(token, name, rva) for token in tokens)
+def _candidate_matches(tokens: Sequence[str], candidate: function_discovery.FunctionCandidate) -> bool:
+    return any(matches(token, name, candidate.rva)
+               for token in tokens for name in (candidate.name, *candidate.aliases))
 
 
 def is_plumbing(instruction) -> bool:
@@ -337,8 +391,15 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
     planner = _Planner(parsed, page_size)
     result = SelectionResult(
         image_path=image_path, candidate_count=len(report.candidates),
-        coverage_gaps=tuple(report.executable_coverage_gaps), page_size=page_size)
+        coverage_gaps=tuple(report.executable_coverage_gaps), page_size=page_size,
+        coverage_target=options.coverage_target)
 
+    scoped = bool(options.only or options.sections or options.modules)
+    include_small_and_wrappers = options.all_eligible or bool(options.only)
+    min_size = options.min_size
+    if min_size is None:
+        min_size = 0 if include_small_and_wrappers else DEFAULT_MIN_SIZE
+    section_by_rva: dict[int, str] = {}
     ranked: list[tuple[int, int, _Profile, bool]] = []
     for candidate in report.candidates:
         name, rva, size = candidate.name, candidate.rva, candidate.size
@@ -346,27 +407,48 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
                     and candidate.direct_control_proof_status == "passed")
         if eligible:
             result.liftable_count += 1
-        forced = _any_match(options.include, name, rva)
-        if _any_match(options.exclude, name, rva):
+        section = next((
+            item.name for item in sections
+            if item.characteristics & function_discovery.IMAGE_SCN_MEM_EXECUTE
+            and item.rva <= rva < item.rva + len(item.raw)
+        ), "")
+        if options.only and not _candidate_matches(options.only, candidate):
+            continue
+        if options.sections and not any(fnmatch.fnmatchcase(section, pattern)
+                                        for pattern in options.sections):
+            continue
+        if options.modules and (
+            not candidate.module
+            or not any(fnmatch.fnmatchcase(candidate.module.casefold(), pattern.casefold())
+                       for pattern in options.modules)
+        ):
+            continue
+        section_by_rva[rva] = section
+        result.scoped_function_count += 1
+        if candidate.exact_extent:
+            result.scoped_native_code_bytes += size
+        forced = _candidate_matches(options.include, candidate)
+        if _candidate_matches(options.exclude, candidate):
             if eligible or forced:
                 result.excluded.append(Exclusion(name, rva, size, "excluded by owner"))
             continue
         if not eligible:
-            if forced:
+            if forced or scoped or options.all_eligible or options.coverage_target:
+                prefix = "included but not eligible: " if forced else "ineligible: "
                 result.excluded.append(Exclusion(
-                    name, rva, size, "included but not eligible: "
+                    name, rva, size, prefix
                     + (candidate.rejection_reason
                        or candidate.direct_control_rejection_reason
                        or "not an exact runtime-function extent")))
             continue
         if not forced:
-            if _any_match(options.hot, name, rva):
+            if _candidate_matches(options.hot, candidate):
                 result.excluded.append(Exclusion(
                     name, rva, size, "hot function (left native; --include to force)"))
                 continue
-            if size < options.min_size:
+            if size < min_size:
                 result.excluded.append(Exclusion(
-                    name, rva, size, f"smaller than {options.min_size} bytes"))
+                    name, rva, size, f"smaller than {min_size} bytes"))
                 continue
             if options.max_size is not None and size > options.max_size:
                 result.excluded.append(Exclusion(
@@ -377,13 +459,15 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
         except (x64_lifter.LiftUnsupported, ValueError, SyntaxError) as exc:
             result.excluded.append(Exclusion(name, rva, size, f"lift failed: {exc}"))
             continue
-        if profile.wrapper and not forced and not options.include_wrappers:
+        if profile.wrapper and not (forced or options.include_wrappers or include_small_and_wrappers):
             result.excluded.append(Exclusion(
                 name, rva, size, "one-call wrapper (no work besides the call)"))
             continue
-        ranked.append((-profile.score if not forced else -(1 << 30), rva, profile, forced))
+        ranked.append((-profile.score, rva, profile, forced))
 
-    ranked.sort(key=lambda item: (item[0], item[1]))
+    if scoped and not result.scoped_function_count:
+        raise ValueError("no discovered functions match the requested selection scope")
+    ranked.sort(key=lambda item: (not item[3], 0 if item[3] else item[0], item[1]))
     chosen: list[tuple[_Profile, bool, int]] = []
     budget = 0
     for _key, _rva, profile, forced in ranked:
@@ -414,26 +498,39 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
         chosen.append((profile, forced, envelope))
         budget += envelope
 
-    # Validate the whole selection with the packer's planner and proof; drop
-    # every function either rejects (bounded: each round removes one).
-    while chosen:
+    pool = chosen
+    target = options.coverage_target
+    required_coverage = result.required_coverage()
+    # Validate a ranked prefix as one plan. Refill from the pool when a
+    # whole-selection proof rejects a function.
+    while pool:
+        chosen = pool
+        if target is not None:
+            chosen = []
+            covered = 0
+            for entry in pool:
+                profile, forced, _ = entry
+                if covered >= required_coverage and not forced:
+                    break
+                chosen.append(entry)
+                covered += target.measure(1, profile.candidate.size)
         used: set[str] = set()
         specs = []
         by_rva = {}
-        for profile, _forced, _envelope in sorted(chosen, key=lambda item: item[0].candidate.rva):
+        for profile, forced, envelope in sorted(chosen, key=lambda item: item[0].candidate.rva):
             candidate = profile.candidate
             spec = plan.FunctionSpec(
                 _cli_name(candidate.name, candidate.rva, used),
                 candidate.rva, candidate.size)
             specs.append(spec)
-            by_rva[candidate.rva] = profile
+            by_rva[candidate.rva] = (profile, forced, envelope)
         approvals = []
         for spec in specs:
-            for ip, kind, target in by_rva[spec.rva].analysis.tail_exits:
+            for ip, kind, target_rva in by_rva[spec.rva][0].analysis.tail_exits:
                 if kind == "direct":
                     approvals.append(TailApproval(
-                        spec.rva, ip, target,
-                        f"selection tool: proven top-level tail call to RVA 0x{target:X}"))
+                        spec.rva, ip, target_rva,
+                        f"selection tool: proven top-level tail call to RVA 0x{target_rva:X}"))
         try:
             direct_control_flow.analyze_direct_control_flow(
                 parsed, specs, production=False,
@@ -449,8 +546,8 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
                 (spec for spec in specs if repr(spec.name) in message), None)
             if culprit_spec is None:
                 raise
-            culprit = by_rva[culprit_spec.rva]
-            chosen = [item for item in chosen if item[0] is not culprit]
+            culprit = by_rva[culprit_spec.rva][0]
+            pool = [item for item in pool if item[0] is not culprit]
             result.excluded.append(Exclusion(
                 culprit.candidate.name, culprit.candidate.rva, culprit.candidate.size,
                 f"direct-control proof: {message}"))
@@ -458,17 +555,28 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
         try:
             manifest = planner.compile(specs)
         except plan.FunctionRejected as exc:
-            chosen = [item for item in chosen if item[0].candidate.rva != exc.spec.rva]
+            pool = [item for item in pool if item[0].candidate.rva != exc.spec.rva]
             result.excluded.append(Exclusion(
                 exc.spec.name, exc.spec.rva, exc.spec.size, f"planner: {exc.reason}"))
+            continue
+        total_bytes = manifest.generated_text_size + manifest.generated_data_size
+        cap = options.max_generated_bytes
+        if cap is not None and total_bytes > cap:
+            # Trim the lowest-priority end of the ranking in batches. Replan
+            # to account for shared metadata and alignment in the smaller set.
+            keep = min(len(chosen) - 1, max(1, len(chosen) * cap // total_bytes))
+            for profile, _, _ in pool[keep:]:
+                candidate = profile.candidate
+                result.excluded.append(Exclusion(
+                    candidate.name, candidate.rva, candidate.size,
+                    "beyond the generated text/data budget"))
+            del pool[keep:]
             continue
         result.generated_text_bytes = manifest.generated_text_size
         result.generated_data_bytes = manifest.generated_data_size
         result.tail_approvals = approvals
         for spec in specs:
-            profile = by_rva[spec.rva]
-            forced = next(item[1] for item in chosen if item[0] is profile)
-            envelope = next(item[2] for item in chosen if item[0] is profile)
+            profile, forced, envelope = by_rva[spec.rva]
             analysis = profile.analysis
             result.selected.append(SelectedFunction(
                 name=spec.name, source_name=profile.candidate.name,
@@ -478,8 +586,12 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
                 internal_calls=len(analysis.internal_call_rvas),
                 tail_exits=len(analysis.tail_exits), handler=profile.handler,
                 program_bytes=len(profile.program), envelope_bytes=envelope,
-                forced=forced,
+                forced=forced, section=section_by_rva[spec.rva], module=profile.candidate.module,
             ))
+        for profile, _, _ in pool[len(chosen):]:
+            candidate = profile.candidate
+            result.excluded.append(Exclusion(
+                candidate.name, candidate.rva, candidate.size, "beyond the coverage target"))
         break
     result.selected.sort(key=lambda item: (-item.score, item.rva))
     result.excluded.sort(key=lambda item: item.rva)
@@ -488,6 +600,7 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
 
 __all__ = [
     "DEFAULT_MIN_SIZE",
+    "CoverageTarget",
     "Exclusion",
     "SELECTION_SCHEMA",
     "SELECTION_VERSION",

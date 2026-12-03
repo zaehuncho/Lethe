@@ -7,7 +7,9 @@ Lethe's release discipline today is checklist-based (`docs/RELEASE_CHECKLIST.md`
 + `tools/production_gate.py` + `production_compatibility.json`). This
 document specifies the automation layer that promotes manual steps to
 CI gates, closes the "legacy-unverified" stub manifest, and defines the
-multi-Windows Defender evidence trail.
+multi-Windows Defender evidence trail. For the Lethe v1 unmanaged EXE
+release profile, see [the v1 checklist](RELEASE_CHECKLIST.md), including the
+unsigned qualification path.
 
 ---
 

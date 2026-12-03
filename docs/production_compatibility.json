@@ -358,11 +358,11 @@
     },
     {
       "id": "release.clean_vm_matrix",
-      "title": "Clean-VM Windows compatibility, signing, and scanner evidence",
+      "title": "Clean-VM Windows compatibility and scanner evidence",
       "applies_to": ["exe", "dll"],
       "required": true,
       "status": "unverified",
-      "blocker": "No recorded clean-VM matrix proves current Windows versions, Authenticode signing/timestamping, Defender scanning, and real application workflows.",
+      "blocker": "No recorded clean-VM matrix proves Windows compatibility, Defender scanning, and real application workflows.",
       "evidence": [
         {
           "type": "checklist",

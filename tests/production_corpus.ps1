@@ -13,7 +13,8 @@ param(
     [string]$StubPath,
     [string]$PythonExe = '',
     [string]$BuildDir = '',
-    [string]$EvidencePath = ''
+    [string]$EvidencePath = '',
+    [switch]$ExeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -136,24 +137,24 @@ $AuxiliaryDllCases = @(
     [pscustomobject]@{ Id='dll.unwind.runtime'; Dll='unwind_dll.dll'; Packed='unwind_dll.production.packed.dll'; Host='unwind_host.exe'; Marker='unwind_host: PASS' },
     [pscustomobject]@{ Id='dll.tlsfree.runtime'; Dll='tlsfree_dll.dll'; Packed='tlsfree_dll.production.packed.dll'; Host='tlsfree_host.exe'; Marker='tlsfree_host: PASS' }
 )
-foreach ($required in @($CoreExe, $DelayExe, $Dependency, $GuardedDll,
-                         $DynamicHost, $StaticHost, $ReloadHost,
-                         $CfgSuppressionHost, $PreexistingTlsHost,
-                         $ResourceOffsetDll, $ResourceOffsetHost,
-                         $DelayDll, $DelayDllHost)) {
+$RequiredArtifacts = @($CoreExe, $DelayExe, $Dependency)
+if (-not $ExeOnly) {
+    $RequiredArtifacts += @($GuardedDll, $DynamicHost, $StaticHost, $ReloadHost,
+                            $CfgSuppressionHost, $PreexistingTlsHost, $ResourceOffsetDll,
+                            $ResourceOffsetHost, $DelayDll, $DelayDllHost)
+    foreach ($case in $AuxiliaryDllCases) {
+        $RequiredArtifacts += (Join-Path $BuildDir $case.Dll), (Join-Path $BuildDir $case.Host)
+    }
+}
+foreach ($required in $RequiredArtifacts) {
     if (-not (Test-Path -LiteralPath $required)) {
         throw "native corpus artifact is missing: $required; run tests/build_production_corpus.ps1"
     }
 }
-foreach ($case in $AuxiliaryDllCases) {
-    foreach ($file in @($case.Dll, $case.Host)) {
-        if (-not (Test-Path -LiteralPath (Join-Path $BuildDir $file))) {
-            throw "native corpus artifact is missing: $file; run tests/build_production_corpus.ps1"
-        }
-    }
-}
 
 $script:Results = @()
+$ExeOptions = @()
+if ($ExeOnly) { $ExeOptions += '--v1-release' }
 $ExpectedCore = "Lethe compat_core: resource=1 reloc=1 aslr=1`r`n"
 $ExpectedDelay = "Lethe compat_exe: resource=1 delay=C0DEC0DE reloc=1 aslr=1`r`n"
 $CorePacked = Join-Path $BuildDir 'compat_core_exe.packed.exe'
@@ -180,9 +181,9 @@ try {
         ($coreOriginal.exit_code -eq 0 -and $coreOriginal.stdout -eq $ExpectedCore) `
         'original core fixture contract' -Process $coreOriginal
 
-    $corePack = Invoke-Captured -FilePath $PythonExe -Arguments @(
+    $corePack = Invoke-Captured -FilePath $PythonExe -Arguments (@(
         (Join-Path $Root 'lethe.py'), $CoreExe, $CorePacked,
-        '--stub-path', $StubPath)
+        '--stub-path', $StubPath) + $ExeOptions)
     $corePackPassed = $corePack.exit_code -eq 0 -and (Test-Path -LiteralPath $CorePacked)
     Add-Result 'exe.core.pack' $corePackPassed 'pack core fixture' -Process $corePack
     if ($corePackPassed) {
@@ -211,9 +212,9 @@ try {
         ($delayOriginal.exit_code -eq 0 -and $delayOriginal.stdout -eq $ExpectedDelay) `
         'original delay-import fixture contract' -Process $delayOriginal
 
-    $delayPack = Invoke-Captured -FilePath $PythonExe -Arguments @(
+    $delayPack = Invoke-Captured -FilePath $PythonExe -Arguments (@(
         (Join-Path $Root 'lethe.py'), $DelayExe, $DelayPacked,
-        '--stub-path', $StubPath)
+        '--stub-path', $StubPath) + $ExeOptions)
     $delayPackPassed = $delayPack.exit_code -eq 0 -and (Test-Path -LiteralPath $DelayPacked)
     Add-Result 'exe.delay.pack' $delayPackPassed `
         'pack guarded delay-import fixture without mitigation downgrade' -Process $delayPack
@@ -228,203 +229,205 @@ try {
         Add-Result 'exe.delay.runtime' $false 'not run because packing failed'
     }
 
-    $resourceProbe = Get-ResourceProbe $ResourceOffsetDll
-    $resourceShape =
-        $resourceProbe.resource_directory_offset -eq 0x40 -and
-        $resourceProbe.resource_directory_rva -gt $resourceProbe.resource_rva -and
-        $resourceProbe.resource_directory_size -gt 0
-    Add-Result 'dll.resource.offset_root.shape' $resourceShape `
-        'resource DataDirectory begins 0x40 bytes inside its owner section'
-    $resourcePack = Invoke-Captured -FilePath $PythonExe -Arguments @(
-        (Join-Path $Root 'lethe.py'), $ResourceOffsetDll,
-        $ResourceOffsetPackedDll, '--enable-experimental-dll',
-        '--stub-path', $StubPath)
-    $resourcePackPassed = $resourcePack.exit_code -eq 0 -and
-        (Test-Path -LiteralPath $ResourceOffsetPackedDll)
-    Add-Result 'dll.resource.offset_root.pack' $resourcePackPassed `
-        'pack DLL without normalizing its resource directory root' `
-        -Process $resourcePack
-    if ($resourcePackPassed) {
-        $packedResourceProbe = Get-ResourceProbe $ResourceOffsetPackedDll
-        $resourceGeometryExact =
-            $packedResourceProbe.resource_directory_rva -eq
-                $resourceProbe.resource_directory_rva -and
-            $packedResourceProbe.resource_directory_size -eq
-                $resourceProbe.resource_directory_size -and
-            $packedResourceProbe.resource_directory_offset -eq 0x40
-        Add-Result 'dll.resource.offset_root.geometry' $resourceGeometryExact `
-            'packed RESOURCE DataDirectory preserves exact source RVA and size'
-        $resourceOriginal = Invoke-Captured -FilePath $ResourceOffsetHost `
-            -Arguments @($ResourceOffsetDll)
-        $resourcePacked = Invoke-Captured -FilePath $ResourceOffsetHost `
-            -Arguments @($ResourceOffsetPackedDll)
-        Add-Result 'dll.resource.offset_root.runtime' `
-            ($resourceOriginal.exit_code -eq 0 -and
-             $resourcePacked.exit_code -eq 0 -and
-             $resourceOriginal.stdout -eq $resourcePacked.stdout -and
-             $resourceOriginal.stderr -eq $resourcePacked.stderr -and
-             $resourcePacked.stdout -like
-                '*resource_offset_host: PASS FindResource/LoadResource*') `
-            'FindResource/LoadResource matches the original offset-root DLL' `
-            -Process $resourcePacked
-    } else {
-        Add-Result 'dll.resource.offset_root.geometry' $false `
-            'not checked because packing failed'
-        Add-Result 'dll.resource.offset_root.runtime' $false `
-            'not run because packing failed'
-    }
-
-    $delayDllProbe = Get-Probe $DelayDll
-    $delayDllShape =
-        $delayDllProbe.has_delay_imports -and
-        $delayDllProbe.has_load_config -and
-        $delayDllProbe.guard_cf_header -and
-        $delayDllProbe.load_config.has_guard_cf
-    Add-Result 'dll.delay.shape' $delayDllShape `
-        'guarded DLL has a real delay-import directory'
-    $delayDllPack = Invoke-Captured -FilePath $PythonExe -Arguments @(
-        (Join-Path $Root 'lethe.py'), $DelayDll, $DelayPackedDll,
-        '--enable-experimental-dll', '--stub-path', $StubPath)
-    $delayDllPackPassed = $delayDllPack.exit_code -eq 0 -and
-        (Test-Path -LiteralPath $DelayPackedDll)
-    Add-Result 'dll.delay.pack' $delayDllPackPassed `
-        'pack guarded delay-import DLL' -Process $delayDllPack
-    if ($delayDllPackPassed) {
-        $delayDllOriginal = Invoke-Captured -FilePath $DelayDllHost `
-            -Arguments @($DelayDll)
-        $delayDllPacked = Invoke-Captured -FilePath $DelayDllHost `
-            -Arguments @($DelayPackedDll)
-        Add-Result 'dll.delay.runtime' `
-            ($delayDllOriginal.exit_code -eq 0 -and
-             $delayDllPacked.exit_code -eq 0 -and
-             $delayDllOriginal.stdout -eq $delayDllPacked.stdout -and
-             $delayDllOriginal.stderr -eq $delayDllPacked.stderr -and
-             $delayDllPacked.stdout -like
-                '*compat_delay_dll_host: PASS first-call/unload cycles=8*') `
-            'first delayed call and explicit dependency unload match across eight DLL reloads' `
-            -Process $delayDllPacked
-    } else {
-        Add-Result 'dll.delay.runtime' $false `
-            'not run because delay-import DLL packing failed'
-    }
-
-    $dllProbe = Get-Probe $GuardedDll
-    $dllShape = $dllProbe.has_load_config -and $dllProbe.guard_cf_header -and
-        $dllProbe.load_config.has_guard_cf
-    Add-Result 'dll.guardcf.shape' $dllShape `
-        'guarded DLL has active GuardCF load-config metadata'
-
-    $dllPack = Invoke-Captured -FilePath $PythonExe -Arguments @(
-        (Join-Path $Root 'lethe.py'), $GuardedDll, $GuardedPackedDll,
-        '--enable-experimental-dll', '--stub-path', $StubPath)
-    $dllPackPassed = $dllPack.exit_code -eq 0 -and
-        (Test-Path -LiteralPath $GuardedPackedDll)
-    Add-Result 'dll.guardcf.pack' $dllPackPassed `
-        'pack guarded DLL without stripping its load config' -Process $dllPack
-    if ($dllPackPassed) {
-        $dynamicOriginal = Invoke-Captured -FilePath $DynamicHost `
-            -Arguments @($GuardedDll)
-        $dynamicPacked = Invoke-Captured -FilePath $DynamicHost `
-            -Arguments @($GuardedPackedDll)
-        Add-Result 'dll.dynamic.runtime' `
-            ($dynamicOriginal.exit_code -eq 0 -and
-             $dynamicPacked.exit_code -eq 0 -and
-             $dynamicOriginal.stdout -eq $dynamicPacked.stdout -and
-             $dynamicOriginal.stderr -eq $dynamicPacked.stderr) `
-            'dynamic host matches original DLL lifecycle' -Process $dynamicPacked
-
-        $staticOriginal = Invoke-Captured -FilePath $StaticHost
-        $staticDir = Join-Path $BuildDir (
-            'production-static-' + [guid]::NewGuid().ToString('N'))
-        try {
-            New-Item -ItemType Directory -Path $staticDir | Out-Null
-            $staticPackedHost = Join-Path $staticDir 'static_host.exe'
-            $staticPackedDll = Join-Path $staticDir 'sample_dll.dll'
-            Copy-Item -LiteralPath $StaticHost -Destination $staticPackedHost
-            Copy-Item -LiteralPath $GuardedPackedDll -Destination $staticPackedDll
-            $staticPacked = Invoke-Captured -FilePath $staticPackedHost
-            Add-Result 'dll.static.runtime' `
-                ($staticOriginal.exit_code -eq 0 -and
-                 $staticPacked.exit_code -eq 0 -and
-                 $staticOriginal.stdout -eq $staticPacked.stdout -and
-                 $staticOriginal.stderr -eq $staticPacked.stderr) `
-                'static-import host resolves packed exports before DllMain' `
-                -Process $staticPacked
-        }
-        finally {
-            Remove-Item -LiteralPath (Join-Path $staticDir 'static_host.exe'), `
-                (Join-Path $staticDir 'sample_dll.dll') -Force `
-                -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $staticDir -Force -ErrorAction SilentlyContinue
+    if (-not $ExeOnly) {
+        $resourceProbe = Get-ResourceProbe $ResourceOffsetDll
+        $resourceShape =
+            $resourceProbe.resource_directory_offset -eq 0x40 -and
+            $resourceProbe.resource_directory_rva -gt $resourceProbe.resource_rva -and
+            $resourceProbe.resource_directory_size -gt 0
+        Add-Result 'dll.resource.offset_root.shape' $resourceShape `
+            'resource DataDirectory begins 0x40 bytes inside its owner section'
+        $resourcePack = Invoke-Captured -FilePath $PythonExe -Arguments @(
+            (Join-Path $Root 'lethe.py'), $ResourceOffsetDll,
+            $ResourceOffsetPackedDll, '--enable-experimental-dll',
+            '--stub-path', $StubPath)
+        $resourcePackPassed = $resourcePack.exit_code -eq 0 -and
+            (Test-Path -LiteralPath $ResourceOffsetPackedDll)
+        Add-Result 'dll.resource.offset_root.pack' $resourcePackPassed `
+            'pack DLL without normalizing its resource directory root' `
+            -Process $resourcePack
+        if ($resourcePackPassed) {
+            $packedResourceProbe = Get-ResourceProbe $ResourceOffsetPackedDll
+            $resourceGeometryExact =
+                $packedResourceProbe.resource_directory_rva -eq
+                    $resourceProbe.resource_directory_rva -and
+                $packedResourceProbe.resource_directory_size -eq
+                    $resourceProbe.resource_directory_size -and
+                $packedResourceProbe.resource_directory_offset -eq 0x40
+            Add-Result 'dll.resource.offset_root.geometry' $resourceGeometryExact `
+                'packed RESOURCE DataDirectory preserves exact source RVA and size'
+            $resourceOriginal = Invoke-Captured -FilePath $ResourceOffsetHost `
+                -Arguments @($ResourceOffsetDll)
+            $resourcePacked = Invoke-Captured -FilePath $ResourceOffsetHost `
+                -Arguments @($ResourceOffsetPackedDll)
+            Add-Result 'dll.resource.offset_root.runtime' `
+                ($resourceOriginal.exit_code -eq 0 -and
+                 $resourcePacked.exit_code -eq 0 -and
+                 $resourceOriginal.stdout -eq $resourcePacked.stdout -and
+                 $resourceOriginal.stderr -eq $resourcePacked.stderr -and
+                 $resourcePacked.stdout -like
+                    '*resource_offset_host: PASS FindResource/LoadResource*') `
+                'FindResource/LoadResource matches the original offset-root DLL' `
+                -Process $resourcePacked
+        } else {
+            Add-Result 'dll.resource.offset_root.geometry' $false `
+                'not checked because packing failed'
+            Add-Result 'dll.resource.offset_root.runtime' $false `
+                'not run because packing failed'
         }
 
-        $reloadOriginal = Invoke-Captured -FilePath $ReloadHost `
-            -Arguments @($GuardedDll)
-        $reloadPacked = Invoke-Captured -FilePath $ReloadHost `
-            -Arguments @($GuardedPackedDll)
-        Add-Result 'dll.reload.runtime' `
-            ($reloadOriginal.exit_code -eq 0 -and
-             $reloadPacked.exit_code -eq 0 -and
-             $reloadOriginal.stdout -eq $reloadPacked.stdout -and
-             $reloadOriginal.stdout -like '*PASS cycles=8*') `
-            'eight packed DLL load/call/unload cycles match original' `
-            -Process $reloadPacked
+        $delayDllProbe = Get-Probe $DelayDll
+        $delayDllShape =
+            $delayDllProbe.has_delay_imports -and
+            $delayDllProbe.has_load_config -and
+            $delayDllProbe.guard_cf_header -and
+            $delayDllProbe.load_config.has_guard_cf
+        Add-Result 'dll.delay.shape' $delayDllShape `
+            'guarded DLL has a real delay-import directory'
+        $delayDllPack = Invoke-Captured -FilePath $PythonExe -Arguments @(
+            (Join-Path $Root 'lethe.py'), $DelayDll, $DelayPackedDll,
+            '--enable-experimental-dll', '--stub-path', $StubPath)
+        $delayDllPackPassed = $delayDllPack.exit_code -eq 0 -and
+            (Test-Path -LiteralPath $DelayPackedDll)
+        Add-Result 'dll.delay.pack' $delayDllPackPassed `
+            'pack guarded delay-import DLL' -Process $delayDllPack
+        if ($delayDllPackPassed) {
+            $delayDllOriginal = Invoke-Captured -FilePath $DelayDllHost `
+                -Arguments @($DelayDll)
+            $delayDllPacked = Invoke-Captured -FilePath $DelayDllHost `
+                -Arguments @($DelayPackedDll)
+            Add-Result 'dll.delay.runtime' `
+                ($delayDllOriginal.exit_code -eq 0 -and
+                 $delayDllPacked.exit_code -eq 0 -and
+                 $delayDllOriginal.stdout -eq $delayDllPacked.stdout -and
+                 $delayDllOriginal.stderr -eq $delayDllPacked.stderr -and
+                 $delayDllPacked.stdout -like
+                    '*compat_delay_dll_host: PASS first-call/unload cycles=8*') `
+                'first delayed call and explicit dependency unload match across eight DLL reloads' `
+                -Process $delayDllPacked
+        } else {
+            Add-Result 'dll.delay.runtime' $false `
+                'not run because delay-import DLL packing failed'
+        }
 
-        $cfgOriginal = Invoke-Captured -FilePath $CfgSuppressionHost `
-            -Arguments @($GuardedDll)
-        $cfgPacked = Invoke-Captured -FilePath $CfgSuppressionHost `
-            -Arguments @($GuardedPackedDll)
-        Add-Result 'dll.guardcf.suppression' `
-            ($cfgOriginal.exit_code -eq -1073740791 -and
-             $cfgPacked.exit_code -eq -1073740791 -and
-             $cfgOriginal.stdout -eq $cfgPacked.stdout -and
-             $cfgPacked.stdout -like '*cfg_suppression_host: armed*') `
-            'requested export succeeds; unrequested suppressed target fail-fasts' `
-            -Process $cfgPacked
+        $dllProbe = Get-Probe $GuardedDll
+        $dllShape = $dllProbe.has_load_config -and $dllProbe.guard_cf_header -and
+            $dllProbe.load_config.has_guard_cf
+        Add-Result 'dll.guardcf.shape' $dllShape `
+            'guarded DLL has active GuardCF load-config metadata'
 
-        $preexistingOriginal = Invoke-Captured -FilePath $PreexistingTlsHost `
-            -Arguments @($GuardedDll)
-        $preexistingPacked = Invoke-Captured -FilePath $PreexistingTlsHost `
-            -Arguments @($GuardedPackedDll)
-        Add-Result 'dll.tls.preexisting' `
-            ($preexistingOriginal.exit_code -eq 0 -and
-             $preexistingPacked.exit_code -eq 0 -and
-             $preexistingOriginal.stdout -eq $preexistingPacked.stdout -and
-             $preexistingPacked.stdout -like '*main=105 pre=105 post=105 lifecycle=0*') `
-            'pre-existing and post-load thread TLS semantics match original' `
-            -Process $preexistingPacked
+        $dllPack = Invoke-Captured -FilePath $PythonExe -Arguments @(
+            (Join-Path $Root 'lethe.py'), $GuardedDll, $GuardedPackedDll,
+            '--enable-experimental-dll', '--stub-path', $StubPath)
+        $dllPackPassed = $dllPack.exit_code -eq 0 -and
+            (Test-Path -LiteralPath $GuardedPackedDll)
+        Add-Result 'dll.guardcf.pack' $dllPackPassed `
+            'pack guarded DLL without stripping its load config' -Process $dllPack
+        if ($dllPackPassed) {
+            $dynamicOriginal = Invoke-Captured -FilePath $DynamicHost `
+                -Arguments @($GuardedDll)
+            $dynamicPacked = Invoke-Captured -FilePath $DynamicHost `
+                -Arguments @($GuardedPackedDll)
+            Add-Result 'dll.dynamic.runtime' `
+                ($dynamicOriginal.exit_code -eq 0 -and
+                 $dynamicPacked.exit_code -eq 0 -and
+                 $dynamicOriginal.stdout -eq $dynamicPacked.stdout -and
+                 $dynamicOriginal.stderr -eq $dynamicPacked.stderr) `
+                'dynamic host matches original DLL lifecycle' -Process $dynamicPacked
 
-        foreach ($case in $AuxiliaryDllCases) {
-            $auxOriginalDll = Join-Path $BuildDir $case.Dll
-            $auxPackedDll = Join-Path $BuildDir $case.Packed
-            $auxHost = Join-Path $BuildDir $case.Host
-            $auxPack = Invoke-Captured -FilePath $PythonExe -Arguments @(
-                (Join-Path $Root 'lethe.py'), $auxOriginalDll, $auxPackedDll,
-                '--enable-experimental-dll', '--stub-path', $StubPath)
-            if ($auxPack.exit_code -ne 0 -or
-                -not (Test-Path -LiteralPath $auxPackedDll)) {
-                Add-Result $case.Id $false 'auxiliary DLL packing failed' `
-                    -Process $auxPack
-                continue
+            $staticOriginal = Invoke-Captured -FilePath $StaticHost
+            $staticDir = Join-Path $BuildDir (
+                'production-static-' + [guid]::NewGuid().ToString('N'))
+            try {
+                New-Item -ItemType Directory -Path $staticDir | Out-Null
+                $staticPackedHost = Join-Path $staticDir 'static_host.exe'
+                $staticPackedDll = Join-Path $staticDir 'sample_dll.dll'
+                Copy-Item -LiteralPath $StaticHost -Destination $staticPackedHost
+                Copy-Item -LiteralPath $GuardedPackedDll -Destination $staticPackedDll
+                $staticPacked = Invoke-Captured -FilePath $staticPackedHost
+                Add-Result 'dll.static.runtime' `
+                    ($staticOriginal.exit_code -eq 0 -and
+                     $staticPacked.exit_code -eq 0 -and
+                     $staticOriginal.stdout -eq $staticPacked.stdout -and
+                     $staticOriginal.stderr -eq $staticPacked.stderr) `
+                    'static-import host resolves packed exports before DllMain' `
+                    -Process $staticPacked
             }
-            $auxOriginal = Invoke-Captured -FilePath $auxHost `
-                -Arguments @($auxOriginalDll)
-            $auxPacked = Invoke-Captured -FilePath $auxHost `
-                -Arguments @($auxPackedDll)
-            Add-Result $case.Id `
-                ($auxOriginal.exit_code -eq 0 -and $auxPacked.exit_code -eq 0 -and
-                 $auxOriginal.stdout -eq $auxPacked.stdout -and
-                 $auxPacked.stdout -like "*$($case.Marker)*") `
-                'auxiliary DLL lifecycle matches original' -Process $auxPacked
-        }
-    } else {
-        foreach ($id in @('dll.dynamic.runtime', 'dll.static.runtime',
-                          'dll.reload.runtime', 'dll.guardcf.suppression',
-                          'dll.tls.preexisting')) {
-            Add-Result $id $false 'not run because guarded DLL packing failed'
-        }
-        foreach ($case in $AuxiliaryDllCases) {
-            Add-Result $case.Id $false 'not run because guarded DLL packing failed'
+            finally {
+                Remove-Item -LiteralPath (Join-Path $staticDir 'static_host.exe'), `
+                    (Join-Path $staticDir 'sample_dll.dll') -Force `
+                    -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $staticDir -Force -ErrorAction SilentlyContinue
+            }
+
+            $reloadOriginal = Invoke-Captured -FilePath $ReloadHost `
+                -Arguments @($GuardedDll)
+            $reloadPacked = Invoke-Captured -FilePath $ReloadHost `
+                -Arguments @($GuardedPackedDll)
+            Add-Result 'dll.reload.runtime' `
+                ($reloadOriginal.exit_code -eq 0 -and
+                 $reloadPacked.exit_code -eq 0 -and
+                 $reloadOriginal.stdout -eq $reloadPacked.stdout -and
+                 $reloadOriginal.stdout -like '*PASS cycles=8*') `
+                'eight packed DLL load/call/unload cycles match original' `
+                -Process $reloadPacked
+
+            $cfgOriginal = Invoke-Captured -FilePath $CfgSuppressionHost `
+                -Arguments @($GuardedDll)
+            $cfgPacked = Invoke-Captured -FilePath $CfgSuppressionHost `
+                -Arguments @($GuardedPackedDll)
+            Add-Result 'dll.guardcf.suppression' `
+                ($cfgOriginal.exit_code -eq -1073740791 -and
+                 $cfgPacked.exit_code -eq -1073740791 -and
+                 $cfgOriginal.stdout -eq $cfgPacked.stdout -and
+                 $cfgPacked.stdout -like '*cfg_suppression_host: armed*') `
+                'requested export succeeds; unrequested suppressed target fail-fasts' `
+                -Process $cfgPacked
+
+            $preexistingOriginal = Invoke-Captured -FilePath $PreexistingTlsHost `
+                -Arguments @($GuardedDll)
+            $preexistingPacked = Invoke-Captured -FilePath $PreexistingTlsHost `
+                -Arguments @($GuardedPackedDll)
+            Add-Result 'dll.tls.preexisting' `
+                ($preexistingOriginal.exit_code -eq 0 -and
+                 $preexistingPacked.exit_code -eq 0 -and
+                 $preexistingOriginal.stdout -eq $preexistingPacked.stdout -and
+                 $preexistingPacked.stdout -like '*main=105 pre=105 post=105 lifecycle=0*') `
+                'pre-existing and post-load thread TLS semantics match original' `
+                -Process $preexistingPacked
+
+            foreach ($case in $AuxiliaryDllCases) {
+                $auxOriginalDll = Join-Path $BuildDir $case.Dll
+                $auxPackedDll = Join-Path $BuildDir $case.Packed
+                $auxHost = Join-Path $BuildDir $case.Host
+                $auxPack = Invoke-Captured -FilePath $PythonExe -Arguments @(
+                    (Join-Path $Root 'lethe.py'), $auxOriginalDll, $auxPackedDll,
+                    '--enable-experimental-dll', '--stub-path', $StubPath)
+                if ($auxPack.exit_code -ne 0 -or
+                    -not (Test-Path -LiteralPath $auxPackedDll)) {
+                    Add-Result $case.Id $false 'auxiliary DLL packing failed' `
+                        -Process $auxPack
+                    continue
+                }
+                $auxOriginal = Invoke-Captured -FilePath $auxHost `
+                    -Arguments @($auxOriginalDll)
+                $auxPacked = Invoke-Captured -FilePath $auxHost `
+                    -Arguments @($auxPackedDll)
+                Add-Result $case.Id `
+                    ($auxOriginal.exit_code -eq 0 -and $auxPacked.exit_code -eq 0 -and
+                     $auxOriginal.stdout -eq $auxPacked.stdout -and
+                     $auxPacked.stdout -like "*$($case.Marker)*") `
+                    'auxiliary DLL lifecycle matches original' -Process $auxPacked
+            }
+        } else {
+            foreach ($id in @('dll.dynamic.runtime', 'dll.static.runtime',
+                              'dll.reload.runtime', 'dll.guardcf.suppression',
+                              'dll.tls.preexisting')) {
+                Add-Result $id $false 'not run because guarded DLL packing failed'
+            }
+            foreach ($case in $AuxiliaryDllCases) {
+                Add-Result $case.Id $false 'not run because guarded DLL packing failed'
+            }
         }
     }
 }
@@ -459,7 +462,7 @@ $dirty = [bool]((& git -C $Root status --porcelain --untracked-files=no 2>$null)
 $passed = @($script:Results | Where-Object { $_.status -eq 'passed' }).Count
 $evidence = [pscustomobject][ordered]@{
     schema = 1
-    scope = 'exe'
+    scope = if ($ExeOnly) { 'v1-exe' } else { 'exe' }
     source_commit = $commit
     tracked_source_dirty = $dirty
     stub_path = $StubPath

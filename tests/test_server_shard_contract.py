@@ -53,7 +53,7 @@ def test_upload_uses_v3_build_scoped_schema_and_one_time_signature(signing_key):
     fragment = bytes(range(32))
     with patch("packer.orchestrator._open_shard_request", side_effect=fake_open):
         _upload_shard(
-            url="https://api.zaeorion.com/ignored-by-client",
+            url="https://shard.example.invalid/ignored-by-client",
             signing_key_pem=str(signing_key[0]),
             reason="release qualification",
             build_id="a" * 64,
@@ -63,7 +63,7 @@ def test_upload_uses_v3_build_scoped_schema_and_one_time_signature(signing_key):
 
     request = captured["request"]
     body = json.loads(request.data)
-    assert request.full_url == "https://api.zaeorion.com/api/shard/v3/store"
+    assert request.full_url == "https://shard.example.invalid/api/shard/v3/store"
     assert body["build_id"] == "a" * 64
     assert body["shard"] == fragment.hex()
     assert body["ttl_hours"] == 7
@@ -90,7 +90,7 @@ def test_upload_uses_v3_build_scoped_schema_and_one_time_signature(signing_key):
 def test_upload_rejects_legacy_per_customer_storage_knobs(signing_key):
     with pytest.raises(ValueError, match="build-scoped"):
         _upload_shard(
-            url="https://api.zaeorion.com", signing_key_pem=str(signing_key[0]),
+            url="https://shard.example.invalid", signing_key_pem=str(signing_key[0]),
             reason="release qualification",
             build_id="a" * 64, shard=bytes(32), license_id="legacy-license",
         )
@@ -103,7 +103,7 @@ def test_upload_failure_does_not_echo_fragment(signing_key):
         side_effect=OSError("network unavailable"),
     ), pytest.raises(RuntimeError) as exc:
         _upload_shard(
-            url="https://api.zaeorion.com", signing_key_pem=str(signing_key[0]),
+            url="https://shard.example.invalid", signing_key_pem=str(signing_key[0]),
             reason="release qualification",
             build_id="b" * 64, shard=fragment,
         )

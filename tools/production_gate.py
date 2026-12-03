@@ -11,11 +11,22 @@ import sys
 from pathlib import Path
 from typing import Any
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from packer import report
+from packer.container import V1_EXE_SCOPE
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MATRIX = ROOT / "docs" / "production_compatibility.json"
 DEFAULT_VM_MATRIX = ROOT / "release-evidence" / "vm_matrix.json"
+DEFAULT_RELEASE_VMS = ("w10-22h2", "w11-23h2", "w11-24h2")
 VALID_TARGETS = frozenset(("exe", "dll"))
+V1_EXE_EXCLUDED_FEATURES = frozenset((
+    "virtualization.selected_functions",
+    "hardening.runtime_layers",
+))
 VALID_STATUSES = frozenset(
     ("proven", "failing", "blocked", "partial", "experimental", "unverified")
 )
@@ -225,12 +236,14 @@ def apply_vm_matrix_promotion(
     matrix: dict[str, Any],
     vm_matrix_path: Path | None,
     *,
-    required_vms: tuple[str, ...] = ("w10-22h2", "w11-23h2", "w11-24h2"),
+    required_vms: tuple[str, ...] = DEFAULT_RELEASE_VMS,
     max_signature_age_hours: int = 48,
     max_evidence_age_hours: int | None = None,
     expected_stub_sha256: str | None = None,
     expected_artifact_sha256: str | None = None,
     source_commit_check: Any = None,
+    allow_unsigned: bool = False,
+    require_guest_hash: bool = False,
 ) -> dict[str, Any]:
     """Mutate ``release.clean_vm_matrix`` status based on a vm_matrix.json file.
 
@@ -286,6 +299,8 @@ def apply_vm_matrix_promotion(
             max_sig_age_hours=max_signature_age_hours,
             expected_stub_sha256=expected_stub_sha256,
             expected_artifact_sha256=expected_artifact_sha256,
+            allow_unsigned=allow_unsigned,
+            require_guest_hash=require_guest_hash,
             **limits,
         )
         if source_commit_check is not None:
@@ -322,7 +337,7 @@ def apply_vm_matrix_promotion(
     return matrix
 
 
-def _tracked_stub_problem(stub: Path) -> str:
+def _tracked_stub_problem(stub: Path, scope: str) -> str:
     """Return why the tracked prebuilt is not clean-source evidence, or ''."""
     manifest_path = stub.with_name(stub.stem + ".manifest.json")
     try:
@@ -344,6 +359,8 @@ def _tracked_stub_problem(stub: Path) -> str:
             f"tracked prebuilt manifest is {status or 'unlabelled'} and cannot "
             "be used for a release artifact"
         )
+    if manifest.get("production_scope") == V1_EXE_SCOPE and scope not in ("exe", V1_EXE_SCOPE):
+        return "tracked prebuilt is qualified only for the v1 EXE profile"
     commit = manifest.get("source_commit")
     if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
         return "tracked prebuilt manifest does not record a full source commit"
@@ -373,6 +390,7 @@ def apply_stub_provenance(
     *,
     prebuilt_stub: Path = DEFAULT_PREBUILT_STUB,
     candidate_stub: Path | None = None,
+    scope: str = "all",
 ) -> dict[str, Any]:
     """Derive ``provenance.fresh_native_stub`` from the stub it describes.
 
@@ -394,7 +412,7 @@ def apply_stub_provenance(
     if candidate_stub is not None:
         problem = _candidate_stub_problem(candidate_stub, evidence)
     else:
-        problem = _tracked_stub_problem(prebuilt_stub)
+        problem = _tracked_stub_problem(prebuilt_stub, scope)
     _apply_feature_status(
         matrix,
         STUB_PROVENANCE_FEATURE_ID,
@@ -428,11 +446,13 @@ def evaluate(
     scope: str,
     evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    targets = VALID_TARGETS if scope == "all" else frozenset((scope,))
+    v1_exe = scope == V1_EXE_SCOPE
+    targets = VALID_TARGETS if scope == "all" else frozenset(("exe" if v1_exe else scope,))
     selected = [
         feature
         for feature in matrix["features"]
         if feature["required"] and targets.intersection(feature["applies_to"])
+        and not (v1_exe and feature["id"] in V1_EXE_EXCLUDED_FEATURES)
     ]
     blockers: list[dict[str, Any]] = []
     proven = 0
@@ -448,6 +468,11 @@ def evaluate(
             }
         else:
             required_checks = feature.get("native_checks", [])
+            if v1_exe:
+                exe_checks = [check for check in required_checks if not check.startswith("dll.")]
+                _require(not required_checks or bool(exe_checks),
+                         f"{feature['id']}: v1 requires native EXE evidence")
+                required_checks = exe_checks
             if required_checks and evidence is None:
                 blocker = {
                     "id": feature["id"],
@@ -498,7 +523,7 @@ def evaluate(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", type=Path, default=DEFAULT_MATRIX)
-    parser.add_argument("--scope", choices=("exe", "dll", "all"), default="all")
+    parser.add_argument("--scope", choices=("exe", "dll", "all", V1_EXE_SCOPE), default="all")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument(
         "--evidence",
@@ -519,8 +544,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--vm-matrix-required",
         type=str,
-        default="w10-22h2,w11-23h2,w11-24h2",
-        help="Comma-separated required VM names for --vm-matrix promotion.",
+        default=",".join(DEFAULT_RELEASE_VMS),
+        help="Comma-separated required VM names. v1 also requires the three release VMs.",
     )
     parser.add_argument(
         "--vm-matrix-max-signature-age-hours",
@@ -537,7 +562,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--release-artifact",
         type=Path,
-        help="The exact (signed) artifact being released; the clean-VM matrix "
+        help="The exact packed artifact being qualified; the clean-VM matrix "
         "must have been captured for these bytes.",
     )
     parser.add_argument(
@@ -575,27 +600,52 @@ def main(argv: list[str] | None = None) -> int:
             judged_stub_sha256 = hashlib.sha256(judged_stub.read_bytes()).hexdigest()
         except OSError:
             judged_stub_sha256 = "0" * 64
+        v1_exe = args.scope == V1_EXE_SCOPE
+        if v1_exe:
+            _require(set(DEFAULT_RELEASE_VMS).issubset(required_vms),
+                     "v1 requires all release VMs: " + ", ".join(DEFAULT_RELEASE_VMS))
+        if v1_exe and evidence is not None:
+            _require(evidence.get("scope") == V1_EXE_SCOPE,
+                     "native corpus evidence does not match the v1 EXE profile")
+            _require(evidence["stub_sha256"] == judged_stub_sha256,
+                     "v1 native evidence belongs to a different stub")
+            problem = vm_matrix_commit_problem(evidence["source_commit"])
+            _require(not problem, problem)
+
         release_artifact_sha256 = None
         if args.release_artifact:
             try:
-                release_artifact_sha256 = hashlib.sha256(
-                    args.release_artifact.resolve().read_bytes()).hexdigest()
+                artifact = args.release_artifact.resolve().read_bytes()
             except OSError as exc:
                 raise MatrixError(f"cannot read --release-artifact: {exc}") from exc
-        apply_vm_matrix_promotion(
-            matrix,
-            vm_matrix_path if vm_matrix_path and vm_matrix_path.is_file() else None,
-            required_vms=required_vms,
-            max_signature_age_hours=args.vm_matrix_max_signature_age_hours,
-            max_evidence_age_hours=args.vm_matrix_max_evidence_age_hours,
-            expected_stub_sha256=judged_stub_sha256,
-            expected_artifact_sha256=release_artifact_sha256,
-            source_commit_check=vm_matrix_commit_problem,
-        )
+            if v1_exe:
+                validation = report.validate_packed_bytes(artifact, v1_exe=True)
+                _require(validation.ok, f"v1 release artifact rejected: {validation.reason}")
+            release_artifact_sha256 = hashlib.sha256(artifact).hexdigest()
+
+        if v1_exe and not release_artifact_sha256:
+            _apply_feature_status(
+                matrix, CLEAN_VM_FEATURE_ID, status="unverified",
+                blocker="v1 requires --release-artifact with the exact packed x64 EXE",
+            )
+        else:
+            apply_vm_matrix_promotion(
+                matrix,
+                vm_matrix_path if vm_matrix_path and vm_matrix_path.is_file() else None,
+                required_vms=required_vms,
+                max_signature_age_hours=args.vm_matrix_max_signature_age_hours,
+                max_evidence_age_hours=args.vm_matrix_max_evidence_age_hours,
+                expected_stub_sha256=judged_stub_sha256,
+                expected_artifact_sha256=release_artifact_sha256,
+                source_commit_check=vm_matrix_commit_problem,
+                allow_unsigned=v1_exe,
+                require_guest_hash=v1_exe,
+            )
         apply_stub_provenance(
             matrix,
             evidence,
             candidate_stub=args.candidate_stub.resolve() if args.candidate_stub else None,
+            scope=args.scope,
         )
         result = evaluate(matrix, args.scope, evidence)
     except MatrixError as exc:

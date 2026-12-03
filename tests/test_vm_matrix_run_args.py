@@ -6,6 +6,7 @@ that has VMs.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -61,6 +62,7 @@ def test_vmx_path_names_the_evidence_and_bad_names_fail_early(tmp_path: Path) ->
 def test_script_records_binding_fields() -> None:
     source = SCRIPT.read_text(encoding="utf-8")
     assert "stub_sha256 = $stubHash" in source
+    assert "guest_artifact_sha256 = [string]$capture.guest_artifact_sha256" in source
     assert "source_commit = $SourceCommit" in source
     assert "vm_name = $vmLabel" in source
     # VMware: the launch runs inside the guest harness, with a timeout and a
@@ -70,3 +72,40 @@ def test_script_records_binding_fields() -> None:
     assert "'runProgramInGuest', $vmxPath, '-activeWindow', '-interactive', $guestArtifact" not in source
     # Hyper-V: one credential splat on every PowerShell Direct call.
     assert source.count("Invoke-Command -VMName $Vm @direct") == 3
+
+
+@pytest.mark.parametrize("matching", [False, True])
+def test_vmware_guest_checks_the_hash_before_launch(tmp_path: Path, matching: bool) -> None:
+    source = SCRIPT.read_text(encoding="utf-8")
+    harness = source.split("$harness = @'\n", 1)[1].split("\n'@", 1)[0]
+    hash_function = source.split("function Get-ArtifactSha256 {\n", 1)[1].split("\n}", 1)[0]
+    artifact = tmp_path / "app [name]'literal.exe"
+    evidence = tmp_path / "evidence.json"
+    artifact.write_bytes(b"artifact used for the launch hash check")
+    expected = hashlib.sha256(artifact.read_bytes()).hexdigest() if matching else "0" * 64
+    harness = (
+        harness.replace("__LETHE_GUEST_ARTIFACT__", str(artifact).replace("'", "''"))
+        .replace("__LETHE_GUEST_EVIDENCE__", str(evidence).replace("'", "''"))
+        .replace("__LETHE_EXPECTED_HASH__", expected)
+        .replace("__LETHE_HASH_FUNCTION__", hash_function)
+        .replace("__LETHE_TIMEOUT_SEC__", "1")
+    )
+    # Stop at the launch boundary without running the artifact or a hypervisor.
+    harness_path = tmp_path / "guest.ps1"
+    harness_path.write_text(
+        "function Start-Process { [Console]::Error.WriteLine('reached launch'); exit 63 }\n"
+        + harness,
+        encoding="utf-8-sig",
+    )
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness_path)],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    if matching:
+        assert result.returncode == 63
+        assert "reached launch" in result.stderr
+    else:
+        assert result.returncode == 1
+        assert "Guest artifact SHA-256 differs" in result.stderr
+        assert "reached launch" not in result.stderr
+    assert not evidence.exists()

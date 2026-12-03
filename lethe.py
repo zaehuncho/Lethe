@@ -35,8 +35,10 @@ sibling ``packer/`` package imports cleanly in either mode.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -344,6 +346,39 @@ def _validate_cli_virtualization_specs(
     return tuple(ordered)
 
 
+def _load_virtualization_args(args: argparse.Namespace) -> str:
+    with open(args.selection_args, encoding="utf-8-sig") as stream:
+        lines = stream.read().splitlines()
+    header = re.fullmatch(r"# lethe-selection-v1 ([0-9a-f]{64})(?: ([0-9a-f]{64}))?",
+                          lines[0] if lines else "")
+    if header is None:
+        raise ValueError("missing or invalid build hash header; regenerate with --emit-args")
+    source_sha256, map_sha256 = header.groups()
+    if map_sha256 is not None:
+        if not args.selection_map:
+            raise ValueError("supply the original linker MAP with --selection-map")
+        with open(args.selection_map, "rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != map_sha256:
+                raise ValueError("linker MAP SHA-256 mismatch; regenerate the selection")
+    elif args.selection_map:
+        raise ValueError("--selection-map requires a selection generated with a linker MAP")
+
+    lines = lines[1:]
+    if not lines or len(lines) % 2:
+        raise ValueError("selection arguments must contain flag/value pairs, one argument per line")
+    handlers = {
+        "--virtualize-function": (args.virtualize_function, _virtualization_spec),
+        "--virtualization-tail-exit": (args.virtualization_tail_exit, _virtualization_tail_exit),
+        "--virtualization-gap": (args.virtualization_gap, _virtualization_gap),
+    }
+    for flag, value in zip(lines[::2], lines[1::2]):
+        if flag not in handlers:
+            raise ValueError(f"unsupported flag in selection arguments: {flag!r}")
+        destination, parse = handlers[flag]
+        destination.append(parse(value))
+    return source_sha256
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lethe",
@@ -352,6 +387,10 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("input", help="path to the unmanaged x64 PE to pack")
+    parser.add_argument(
+        "--v1-release", action="store_true",
+        help="require an unmanaged x64 EXE with experimental features off",
+    )
     parser.add_argument(
         "output",
         nargs="?",
@@ -424,6 +463,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=6,
         metavar="N",
         help="zlib/deflate compression level, 0-9",
+    )
+    parser.add_argument(
+        "--max-output-bytes", type=_nonnegative_int, metavar="BYTES",
+        help="cap the final packed file size before signing",
     )
     parser.add_argument(
         "--server-shard",
@@ -502,6 +545,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME:RVA:SIZE",
         help=("explicit whole function to virtualize; repeatable, with decimal "
               "or 0x-prefixed RVA/size"),
+    )
+    parser.add_argument(
+        "--selection-args", metavar="PATH",
+        help="read build-bound experimental arguments emitted by the selection tool",
+    )
+    parser.add_argument(
+        "--selection-map", metavar="PATH",
+        help="verify the linker MAP used to generate --selection-args",
     )
     parser.add_argument(
         "--enable-experimental-virtualization",
@@ -617,10 +668,27 @@ def _print_summary(result, verbose: bool) -> None:
 
 def main(argv: "list[str] | None" = None) -> int:
     args = build_parser().parse_args(argv)
+    selection_source_sha256 = None
+    if args.selection_args:
+        try:
+            selection_source_sha256 = _load_virtualization_args(args)
+        except (OSError, ValueError, argparse.ArgumentTypeError) as exc:
+            print(f"error: cannot use --selection-args: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+    elif args.selection_map:
+        print("error: --selection-map requires --selection-args", file=sys.stderr)
+        return EXIT_USAGE
 
     # Friendly pre-flight: a clear message beats a stack trace from the core.
     if not os.path.isfile(args.input):
         print(f"error: input file not found: {args.input}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.v1_release and any((
+        args.enable_experimental_dll, args.enable_experimental_server_shard,
+        args.enable_experimental_virtualization, args.llvm_obf_level is not None,
+        args.llvm_obf_seed is not None,
+    )):
+        print("error: --v1-release excludes experimental build options", file=sys.stderr)
         return EXIT_USAGE
     if args.llvm_obf_level is not None or args.llvm_obf_seed is not None:
         tool = _find_llvm_obf_tool(_SCRIPT_DIR)
@@ -697,6 +765,7 @@ def main(argv: "list[str] | None" = None) -> int:
             VirtualizationGapAcknowledgement,
             VirtualizationSpec,
             VirtualizationTailExitApproval,
+            _same_file_or_path,
             pack_file,
         )
     except Exception as exc:  # noqa: BLE001 - report any import failure cleanly
@@ -705,6 +774,12 @@ def main(argv: "list[str] | None" = None) -> int:
         return EXIT_USAGE
 
     output_path = args.output if args.output else _default_output(args.input)
+    if args.selection_args and _same_file_or_path(args.selection_args, output_path):
+        print("error: output must not overwrite the selection arguments file", file=sys.stderr)
+        return EXIT_USAGE
+    if args.selection_map and _same_file_or_path(args.selection_map, output_path):
+        print("error: output must not overwrite the selection MAP file", file=sys.stderr)
+        return EXIT_USAGE
 
     options = PackOptions(
         anti_debug=(args.anti_debug == "on"),
@@ -714,7 +789,9 @@ def main(argv: "list[str] | None" = None) -> int:
         process_hardening=args.process_hardening,
         tamper_monitor=args.tamper_monitor,
         keep_overlay=args.keep_overlay,
+        v1_release=args.v1_release,
         compression_level=args.level,
+        max_output_bytes=args.max_output_bytes,
         output_path=output_path,
         is_dll=(True if args.dll else None),  # None => auto-detect from the header
         server_shard=args.server_shard,
@@ -733,6 +810,7 @@ def main(argv: "list[str] | None" = None) -> int:
             VirtualizationSpec(name, rva, size)
             for name, rva, size in virtualization_specs
         ),
+        virtualization_source_sha256=selection_source_sha256,
         virtualization_gap_acknowledgements=tuple(
             VirtualizationGapAcknowledgement(rva, size, rationale)
             for rva, size, rationale in args.virtualization_gap

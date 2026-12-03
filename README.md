@@ -51,13 +51,13 @@ clean, separable component.
   defense-in-depth, not as a guarantee that analysis will not transfer.
 - **Constrained AV posture.** Known high-noise primitives such as
   `ThreadHideFromDebugger`, `int 2d`/`int 3`, self-modifying `.text`, and RWX are
-  avoided. Every signed release still requires a clean-VM scan and smoke test.
+  avoided. Release qualification requires a clean-VM scan and smoke test.
 
 ## Quickstart
 
 ```powershell
 # pack a supported unmanaged x64 EXE
-python lethe.py yourapp.exe yourapp.packed.exe
+python lethe.py --v1-release yourapp.exe yourapp.packed.exe
 
 # inventory exact function candidates and lift blockers without modifying input
 python tools/virtualization_report.py yourapp.exe --format table
@@ -107,6 +107,9 @@ python lethe.py INPUT [OUTPUT] [--anti-debug {on,off}]
 | `--process-hardening` | off | opt in to irreversible EXE process mitigations and restricted default DLL search directories; unavailable for DLL mode |
 | `--keep-overlay` | off | append the input's overlay (data after its last section: appended archives, launcher scripts, installer payloads) unchanged to the output. Without it, an input with an overlay is refused instead of silently broken. Overlay bytes are not encrypted, and only programs that find them relative to end-of-file keep working |
 | `--virtualize-function NAME:RVA:SIZE` | none | select one exact first-party function extent; repeatable |
+| `--selection-args PATH` | none | load build-bound experimental function selections from the [selector](lifter/README.md#choosing-what-to-virtualize) |
+| `--selection-map PATH` | none | verify the linker MAP used to generate the saved selection |
+| `--max-output-bytes BYTES` | none | cap the final packed file size before signing |
 | `--enable-experimental-virtualization` | off | acknowledge the selected-function path; requires an explicit fresh `--stub-path` |
 | `--level N` | `6` | deflate compression level (0–9); 9 is about 0.5% smaller and much slower to pack |
 | `--stub-path PATH` | tracked prebuilt | use a fresh stub without promoting it |
@@ -116,8 +119,8 @@ Inputs whose load config carries CFG instrumentation without the `GUARD_CF`
 header bit (MSVC CRT objects linked without `/guard:cf`, the common case for
 MSVC, Rust, and Node builds) are packed with CFG off, exactly as Windows runs
 them. Exception tables that are valid but not sorted (the Go linker) are
-registered sorted. An input's Authenticode signature never carries over; sign
-the packed output.
+registered sorted. An input's Authenticode signature does not carry over.
+Publishers who choose to sign do so on the packed output.
 
 Managed/.NET assemblies are refused up front. DLL packing is disabled unless the
 caller supplies the explicit experimental acknowledgment. The guarded DLL path
@@ -249,10 +252,10 @@ Concrete, honest limitations of the offline layer:
 ## AV / Authenticode
 
 - **AV posture:** persistent false positives are a release blocker. Always scan
-  and runtime-smoke the exact signed output on a clean Defender VM before shipping.
-- **Authenticode:** Lethe does **not** sign — sign *after* packing. `.rsrc`
-  (icon, version info, manifest) is preserved as real bytes at its original RVA so
-  the OS, Authenticode, and SmartScreen can read it.
+  and smoke-test the exact packed output on a clean Defender VM before shipping.
+- **Authenticode:** The publisher decides whether to sign the packed EXE.
+  Sign after packing if you choose to sign. Lethe preserves `.rsrc` (icon,
+  version info, manifest) at its original RVA for Windows to read.
 
 ## Development
 

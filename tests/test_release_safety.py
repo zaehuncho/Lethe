@@ -167,6 +167,29 @@ def test_successful_pack_atomically_replaces_existing_output(monkeypatch, tmp_pa
     assert len(stages) == 1 and not os.path.exists(stages[0])
 
 
+@pytest.mark.parametrize("limit", [8, 9])
+def test_output_byte_limit_checks_staged_bytes_before_publication(monkeypatch, tmp_path, limit):
+    source = tmp_path / "app.exe"
+    source.write_bytes(b"source")
+    output = tmp_path / "app.packed.exe"
+    output.write_bytes(b"previous release")
+    stages = _patch_pipeline(monkeypatch, fail=False)
+
+    result = orchestrator.pack_file(str(source), orchestrator.PackOptions(
+        output_path=str(output), is_dll=False, max_output_bytes=limit,
+    ))
+
+    assert result.packed_size == 9
+    assert not os.path.exists(stages[0])
+    if limit == 9:
+        assert result.ok
+        assert output.read_bytes() == b"candidate"
+    else:
+        assert not result.ok
+        assert "exceeds the 8-byte output limit" in result.error
+        assert output.read_bytes() == b"previous release"
+
+
 def test_pack_uses_one_source_snapshot_and_removes_it(monkeypatch, tmp_path):
     source = tmp_path / "app.exe"
     output = tmp_path / "app.packed.exe"
@@ -200,6 +223,30 @@ def test_pack_uses_one_source_snapshot_and_removes_it(monkeypatch, tmp_path):
     assert result.ok
     assert analyzed == assembled
     assert len(stages) == 1
+    assert list(tmp_path.glob("*.source")) == []
+
+
+def test_stale_virtualization_selection_fails_before_analysis(monkeypatch, tmp_path):
+    source = tmp_path / "app.exe"
+    output = tmp_path / "app.packed.exe"
+    source.write_bytes(b"rebuilt source")
+    output.write_bytes(b"previous release")
+    monkeypatch.setenv("LETHE_ENABLE_EXPERIMENTAL_VIRTUALIZATION", "1")
+
+    def reject_analysis(_path):
+        pytest.fail("a stale selection reached PE analysis")
+
+    monkeypatch.setattr(pe_analyze, "analyze_pe", reject_analysis)
+    result = orchestrator.pack_file(str(source), orchestrator.PackOptions(
+        output_path=str(output), stub_path="fresh.dll", is_dll=False,
+        virtualization_specs=(orchestrator.VirtualizationSpec("Init", 0x1000, 16),),
+        virtualization_source_sha256="0" * 64,
+        acknowledge_unproven_indirect_targets=True,
+    ))
+
+    assert not result.ok
+    assert "selection source EXE SHA-256 mismatch" in result.error
+    assert output.read_bytes() == b"previous release"
     assert list(tmp_path.glob("*.source")) == []
 
 
@@ -280,7 +327,7 @@ def test_keyed_invalid_stage_is_not_uploaded_or_published_and_is_removed(
 
 
 def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
-                       decoy_offsets: tuple[int, ...]) -> bytes:
+                       decoy_offsets: tuple[int, ...], flags: int = 0) -> bytes:
     """Build enough PE geometry for report.validate_packed behavioral tests."""
     blob = bytearray(0xE00)
     blob[:2] = b"MZ"
@@ -309,7 +356,7 @@ def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
         original_size_of_image=0x2000,
         oep_rva=0x1000,
         is_dll=0,
-        flags=0,
+        flags=flags,
         section_count=1,
         meta_rva=0x4000,
         meta_stored_size=0x80,
@@ -329,6 +376,19 @@ def _minimal_packed_pe(*, live_offsets: tuple[int, ...],
     for offset in live_offsets + decoy_offsets:
         blob[offset:offset + len(info)] = info
     return bytes(blob)
+
+
+@pytest.mark.parametrize("flag", [
+    container.FLAG_ANTIDEBUG, container.FLAG_MEMGUARD, container.FLAG_PAGED_DVM,
+    container.FLAG_TAMPER_MONITOR, container.FLAG_PROCESS_HARDENING,
+    container.FLAG_SERVER_SHARD_PIPE, container.FLAG_MEMGUARD_EVICT,
+    container.FLAG_MEMGUARD_BIND,
+])
+def test_v1_artifact_excludes_experimental_flags(flag):
+    blob = _minimal_packed_pe(live_offsets=(0x200,), decoy_offsets=(), flags=flag)
+
+    assert report.validate_packed_bytes(blob).ok
+    assert not report.validate_packed_bytes(blob, v1_exe=True).ok
 
 
 def test_validator_ignores_read_only_decoy_and_accepts_one_live_container(tmp_path):

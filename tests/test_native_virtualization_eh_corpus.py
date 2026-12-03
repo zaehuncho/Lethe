@@ -370,7 +370,7 @@ set_property(TARGET vm_eh PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 set_source_files_properties(fixture.cpp PROPERTIES COMPILE_OPTIONS "/O2;/GS;/EHsc;/W3")
 set_source_files_properties(fault.cpp PROPERTIES COMPILE_OPTIONS "/O2;/GS;/EHa;/W3")
 set_source_files_properties(finally.c PROPERTIES COMPILE_OPTIONS "/O2;/GS;/W3")
-target_link_options(vm_eh PRIVATE /INCREMENTAL:NO /OPT:REF /OPT:NOICF /CETCOMPAT)
+target_link_options(vm_eh PRIVATE /INCREMENTAL:NO /OPT:REF /OPT:NOICF /CETCOMPAT "/MAP:$<TARGET_FILE_DIR:vm_eh>/vm_eh.map")
 """.lstrip()
 
 
@@ -584,8 +584,54 @@ def test_selection_tool_output_packs_and_matches_original(monkeypatch, tmp_path)
         assert any(item["reason"].startswith("one-call wrapper")
                    for item in document["excluded"])
 
+        target_json = tmp_path / "target.json"
+        assert virtualization_select.main([
+            str(source), "--all-eligible", "--section", ".text",
+            "--target-functions-percent", "50", "--require-target", "--output", str(target_json),
+        ]) == 0
+        target = json.loads(target_json.read_text(encoding="utf-8"))["coverage"]
+        assert target["target"]["met"]
+        assert target["selected_functions"] == (target["scoped_functions"] + 1) // 2
+
+        module_json = tmp_path / "module.json"
+        assert virtualization_select.main([
+            str(source), "--map", str(source.with_suffix(".map")), "--module", "*finally.obj",
+            "--only", "vm_finally*", "--target-code-percent", "50", "--output", str(module_json),
+        ]) == 0
+        module = json.loads(module_json.read_text(encoding="utf-8"))
+        assert module["ranking"]
+        assert all(item["module"].casefold().endswith("finally.obj") for item in module["ranking"])
+        assert all(item["source_name"].startswith("vm_finally") for item in module["ranking"])
+        assert module["coverage"]["target"]["met"]
+
+        shortfall_json = tmp_path / "shortfall.json"
+        assert virtualization_select.main([
+            str(source), "--only", "vm_finally*", "--target-code-percent", "100", "--require-target",
+            "--max-generated-bytes", "0", "--output", str(shortfall_json),
+            "--emit-args", str(tmp_path / "shortfall.args"),
+        ]) == 1
+        shortfall = json.loads(shortfall_json.read_text(encoding="utf-8"))
+        assert not shortfall["coverage"]["target"]["met"]
+        assert not (tmp_path / "shortfall.args").exists()
+
+        budget = document["cost"]["total_added_bytes"] * 3 // 4
+        bounded_json = tmp_path / "bounded.json"
+        bounded_args = tmp_path / "bounded.args"
+        assert virtualization_select.main([
+            str(source), "--map", str(source.with_suffix(".map")),
+            "--output", str(bounded_json), "--max-generated-bytes", str(budget),
+            "--emit-args", str(bounded_args),
+        ]) == 0
+        bounded = json.loads(bounded_json.read_text(encoding="utf-8"))
+        assert 0 < bounded["cost"]["total_added_bytes"] <= budget
+        assert 0 < bounded["statistics"]["selected"] < len(selected)
+        assert any(item["reason"] == "beyond the generated text/data budget"
+                   for item in bounded["excluded"])
+
         # Feed the emitted arguments through the packer CLI's own parsers.
-        lines = args_file.read_text(encoding="utf-8").splitlines()
+        header, *lines = args_file.read_text(encoding="utf-8").splitlines()
+        assert header == f"# lethe-selection-v1 {document['source_sha256']}"
+        assert lines == document["cli_arguments"]
         functions, tails = [], []
         for flag, value in zip(lines[0::2], lines[1::2]):
             if flag == "--virtualize-function":
@@ -650,6 +696,27 @@ def test_selection_tool_output_packs_and_matches_original(monkeypatch, tmp_path)
             assert packed_run.returncode == original_run.returncode, packed_run.stderr
             assert packed_run.stdout == original_run.stdout
             assert packed_run.stderr == original_run.stderr
+
+        bounded_output = work / "vm_eh.bounded.exe"
+        gap_args = [
+            arg
+            for gap in bounded["coverage_gaps_requiring_acknowledgement"]
+            for arg in ("--virtualization-gap",
+                        f"0x{gap['rva']:X}:0x{gap['size']:X}:first-party test fixture")
+        ]
+        assert lethe.main([
+            str(source), str(bounded_output), "--stub-path", str(stub),
+            "--enable-experimental-virtualization", "--acknowledge-unproven-indirect-targets",
+            "--selection-args", str(bounded_args), "--max-output-bytes", str(packed.stat().st_size),
+            "--selection-map", str(source.with_suffix(".map")),
+            *gap_args,
+        ]) == 0
+        bounded_manifest = captured["result"].manifest
+        assert bounded_manifest.generated_text_size + bounded_manifest.generated_data_size <= budget
+        bounded_run = corpus._run(bounded_output)
+        assert bounded_run.returncode == original_run.returncode
+        assert bounded_run.stdout == original_run.stdout
+        assert bounded_run.stderr == original_run.stderr
         assert isinstance(selection.SELECTION_VERSION, int)
     finally:
         if (

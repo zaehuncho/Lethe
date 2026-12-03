@@ -156,6 +156,15 @@ def test_map_symbols_bind_only_exact_runtime_ranges():
     report = discovery.discover_functions(parsed, exports=(), map_text=map_text)
     assert report.candidates[0].name == "exact_symbol"
     assert report.candidates[0].source == "map+pdata"
+    assert report.candidates[0].module == "sample.obj"
+
+    labels = map_text + (
+        " 0001:00000000 alias_symbol 0000000140001000 f sample.obj\n"
+        " 0001:00000001 __catch$example$0 0000000140001001 f sample.obj\n"
+    )
+    aliased = discovery.discover_functions(parsed, exports=(), map_text=labels)
+    assert len(aliased.candidates) == 1
+    assert aliased.candidates[0].aliases == ("alias_symbol",)
 
     interior = map_text.replace("140001000", "140001001")
     with pytest.raises(discovery.FunctionDiscoveryError, match="points inside"):
@@ -179,6 +188,9 @@ def test_map_malformed_and_ambiguous_symbols_fail_closed():
 """
     with pytest.raises(discovery.FunctionDiscoveryError, match="ambiguous"):
         discovery.discover_functions(parsed, exports=(), map_text=ambiguous)
+    conflicting_modules = ambiguous.replace("second", "first")
+    with pytest.raises(discovery.FunctionDiscoveryError, match="ambiguous MSVC MAP modules"):
+        discovery.discover_functions(parsed, exports=(), map_text=conflicting_modules)
 
 
 def test_direct_interior_reference_is_reported_per_candidate():

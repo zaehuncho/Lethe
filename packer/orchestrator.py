@@ -37,7 +37,7 @@ _IMAGE_FILE_DLL = 0x2000
 # bricks the packed binary (it is keyed to a shard the real server never receives),
 # so a hostname mismatch HARD-FAILS the pack. Override only with an explicit
 # allow_unpinned_host / --allow-unpinned-host (e.g. a staging host).
-_SHARD_API_HOST = "api.zaeorion.com"
+_SHARD_API_HOST = "shard.example.invalid"
 _MAX_SHARD_RESPONSE = 64 * 1024
 
 
@@ -124,6 +124,9 @@ class PackOptions:
     # unchanged to the output. Off by default: an input with an overlay is
     # refused rather than silently stripped.
     keep_overlay: bool = False
+    v1_release: bool = False
+    max_output_bytes: int | None = None
+    virtualization_source_sha256: str | None = None
 
 
 @dataclass
@@ -780,9 +783,21 @@ def pack_file(input_path: str, options: PackOptions,
         # --- input validation ------------------------------------------------
         if not os.path.isfile(input_path):
             raise FileNotFoundError(f"input not found: {input_path}")
+        max_output_bytes = getattr(options, "max_output_bytes", None)
+        if max_output_bytes is not None and (type(max_output_bytes) is not int or max_output_bytes < 0):
+            raise ValueError("max_output_bytes must be a non-negative integer")
 
         virtualization_specs = _validate_virtualization_specs(
             getattr(options, "virtualization_specs", ()))
+        virtualization_source_sha256 = getattr(options, "virtualization_source_sha256", None)
+        if virtualization_source_sha256 is not None and not virtualization_specs:
+            raise ValueError("a virtualization source hash requires selected functions")
+        if options.v1_release and any((
+            options.is_dll, options.anti_debug, options.memory_guard,
+            options.memory_guard_evict, options.memory_guard_bind, options.process_hardening,
+            options.tamper_monitor, options.server_shard, virtualization_specs,
+        )):
+            raise ValueError("v1 requires an x64 EXE with experimental features off")
         virtualization_enabled = os.environ.get(_VIRTUALIZATION_GATE) == "1"
         if virtualization_specs and not virtualization_enabled:
             raise ValueError(
@@ -843,11 +858,15 @@ def pack_file(input_path: str, options: PackOptions,
         # headers or exports reopened from another PE.
         (source_snapshot_path, original_size, source_sha256,
          source_identity) = _snapshot_source(input_path, out_dir)
+        if virtualization_source_sha256 is not None and source_sha256 != virtualization_source_sha256:
+            raise ValueError("selection source EXE SHA-256 mismatch; regenerate the selection")
 
         is_dll = options.is_dll
-        if is_dll is None:
+        if is_dll is None or options.v1_release:
             _emit(progress, "detecting PE type")
             is_dll = detect_is_dll(source_snapshot_path)
+        if options.v1_release and is_dll:
+            raise ValueError("v1 releases support unmanaged x64 EXEs only")
         eff = replace(options, is_dll=is_dll, output_path=output_path)
         if is_dll and eff.memory_guard:
             raise ValueError(
@@ -1048,6 +1067,12 @@ def pack_file(input_path: str, options: PackOptions,
                 f"{keyed.reason or 'unspecified validation failure'}")
         _emit(progress, keyed.summary())
 
+        packed_size = os.path.getsize(stage_path)
+        if max_output_bytes is not None and packed_size > max_output_bytes:
+            raise ValueError(
+                f"packed output is {packed_size:,} bytes and exceeds the "
+                f"{max_output_bytes:,}-byte output limit")
+
         # The shard gate and bootstrap use the same signing-stable PE content
         # ID. Compute it only after the complete artifact exists but before a
         # server shard is stored. Authenticode signing later preserves this ID.
@@ -1082,7 +1107,6 @@ def pack_file(input_path: str, options: PackOptions,
 
         # Size plus structural and keyed validation happen before publication.
         # os.replace is atomic within this directory/filesystem.
-        packed_size = os.path.getsize(stage_path)
         os.replace(stage_path, output_path)
         stage_path = None
         asm_result.output_path = output_path

@@ -29,7 +29,8 @@
 param(
     [string]$OutDir = '',
     [ValidateSet('Release', 'Debug')]
-    [string]$Config = 'Release'
+    [string]$Config = 'Release',
+    [switch]$ExeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -126,6 +127,28 @@ try {
         $CommonC + $OptC + @('/TP', '/EHsc', "/Fo:$ObjDir\", "/Fe:sample_exe.exe", $exeSrc,
             '/link') + $LinkFlags)
 
+    Invoke-Cl -What 'return_entry_exe.exe' -ClArgs (
+        @('/nologo', '/W4', '/WX', '/O2', '/GS-', '/guard:cf-', '/c',
+          "/Fo:$ObjDir\return_entry_exe.obj", $returnEntrySrc))
+    Write-Step 'link return_entry_exe.exe'
+    & link.exe /NOLOGO /NODEFAULTLIB /SUBSYSTEM:CONSOLE /ENTRY:return_37 `
+        /FIXED /NXCOMPAT `
+        "/OUT:return_entry_exe.exe" "$ObjDir\return_entry_exe.obj" kernel32.lib
+    if ($LASTEXITCODE -ne 0) {
+        Write-Step "FAIL: linking return_entry_exe.exe (exit $LASTEXITCODE)"
+        exit 1
+    }
+
+    if ($ExeOnly) {
+        foreach ($artifact in 'sample_exe.exe', 'return_entry_exe.exe') {
+            if (-not (Test-Path -LiteralPath $artifact)) {
+                throw "missing expected artifact: $artifact"
+            }
+        }
+        Write-Step "OK: EXE fixtures built under $OutDir"
+        exit 0
+    }
+
     # sample_dll.dll -- /LD builds a DLL (compiled as C).
     Invoke-Cl -What 'sample_dll.dll' -ClArgs (
         $CommonC + $OptC + @('/LD', "/Fo:$ObjDir\", "/Fe:sample_dll.dll", $dllSrc,
@@ -207,18 +230,6 @@ try {
     Invoke-Cl -What 'tlsfree_host.exe' -ClArgs (
         $CommonC + $OptC + @("/Fo:$ObjDir\", "/Fe:tlsfree_host.exe",
             $tlsfreeHostSrc, '/link') + $LinkFlags)
-    Invoke-Cl -What 'return_entry_exe.exe' -ClArgs (
-        @('/nologo', '/W4', '/WX', '/O2', '/GS-', '/guard:cf-', '/c',
-          "/Fo:$ObjDir\return_entry_exe.obj", $returnEntrySrc))
-    Write-Step 'link return_entry_exe.exe'
-    & link.exe /NOLOGO /NODEFAULTLIB /SUBSYSTEM:CONSOLE /ENTRY:return_37 `
-        /FIXED /NXCOMPAT `
-        "/OUT:return_entry_exe.exe" "$ObjDir\return_entry_exe.obj" kernel32.lib
-    if ($LASTEXITCODE -ne 0) {
-        Write-Step "FAIL: linking return_entry_exe.exe (exit $LASTEXITCODE)"
-        exit 1
-    }
-
 }
 finally {
     Pop-Location

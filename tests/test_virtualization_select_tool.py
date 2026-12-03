@@ -8,7 +8,9 @@ test_selection_tool_output_packs_and_matches_original.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,12 +81,19 @@ def test_cli_names_are_unique_and_parse_with_the_packer_cli():
 def test_tool_writes_json_and_argument_file(monkeypatch, tmp_path):
     input_path = tmp_path / "input.exe"
     input_path.write_bytes(b"input remains unchanged")
+    map_path = tmp_path / "input.map"
+    map_bytes = b"\xef\xbb\xbfsample\r\n"
+    map_path.write_bytes(map_bytes)
     hot = tmp_path / "hot.txt"
     hot.write_text("# perf-critical\nFrameTick\n0x4000  # by RVA\n", encoding="utf-8")
     seen = {}
 
     def fake_select(parsed, *, options, map_text, image_path):
         seen["options"] = options
+        seen["snapshot"] = Path(parsed.path)
+        assert seen["snapshot"] != input_path
+        assert seen["snapshot"].read_bytes() == input_path.read_bytes()
+        assert map_text.splitlines() == ["sample"]
         result = selection.SelectionResult(image_path=image_path, page_size=256)
         result.selected.append(selection.SelectedFunction(
             "Work", "Work", 0x1000, 0x80, 40, 10, 2, 0, 1, "__CxxFrameHandler4",
@@ -103,29 +112,38 @@ def test_tool_writes_json_and_argument_file(monkeypatch, tmp_path):
     args_file = tmp_path / "args.txt"
     rc = virtualization_select.main([
         str(input_path), "--output", str(output), "--emit-args", str(args_file),
+        "--map", str(map_path),
         "--hot-list", str(hot), "--exclude", "Debug*", "--include", "0x5000",
         "--min-size", "32", "--limit", "10", "--max-bytecode", "0x10000",
+        "--max-generated-bytes", "0x20000",
     ])
     assert rc == 0
     assert input_path.read_bytes() == b"input remains unchanged"
+    assert not seen["snapshot"].exists()
     options = seen["options"]
     assert options.hot == ("FrameTick", "0x4000")
     assert options.exclude == ("Debug*",) and options.include == ("0x5000",)
     assert (options.min_size, options.limit, options.max_envelope_bytes) == (32, 10, 0x10000)
+    assert options.max_generated_bytes == 0x20000
     document = json.loads(output.read_text(encoding="utf-8"))
     assert document["schema"] == selection.SELECTION_SCHEMA
     assert document["functions"] == [{"name": "Work", "rva": 0x1000, "size": 0x80}]
     assert document["cost"]["total_added_bytes"] == 576
     assert document["cost"]["sealed_envelope_bytes"] == 420
+    source_sha256 = hashlib.sha256(input_path.read_bytes()).hexdigest()
+    map_sha256 = hashlib.sha256(map_bytes).hexdigest()
+    assert document["source_sha256"] == source_sha256
+    assert document["map_sha256"] == map_sha256
     lines = args_file.read_text(encoding="utf-8").splitlines()
-    assert lines == [
+    assert lines[0] == f"# lethe-selection-v1 {source_sha256} {map_sha256}"
+    assert lines[1:] == document["cli_arguments"] == [
         "--virtualize-function", "Work:0x1000:0x80",
         "--virtualization-tail-exit",
         "0x1000:0x107B:0x2000:selection tool: proven top-level tail call",
     ]
     # Every emitted argument parses with the packer CLI's own parsers.
-    assert lethe._virtualization_spec(lines[1]) == ("Work", 0x1000, 0x80)
-    assert lethe._virtualization_tail_exit(lines[3])[:3] == (0x1000, 0x107B, 0x2000)
+    assert lethe._virtualization_spec(lines[2]) == ("Work", 0x1000, 0x80)
+    assert lethe._virtualization_tail_exit(lines[4])[:3] == (0x1000, 0x107B, 0x2000)
 
 
 def test_tool_refuses_to_overwrite_its_input(tmp_path):
@@ -133,3 +151,20 @@ def test_tool_refuses_to_overwrite_its_input(tmp_path):
     input_path.write_bytes(b"x")
     assert virtualization_select.main([str(input_path), "--output", str(input_path)]) == 1
     assert input_path.read_bytes() == b"x"
+
+
+def test_tool_rejects_hardlink_aliases_and_duplicate_outputs(tmp_path, capsys):
+    input_path = tmp_path / "input.exe"
+    input_path.write_bytes(b"original contents")
+    alias = tmp_path / "hardlink.json"
+    os.link(input_path, alias)
+    assert virtualization_select.main([str(input_path), "--output", str(alias)]) == 1
+    assert "overwrite the inspected PE" in capsys.readouterr().err
+    assert alias.read_bytes() == input_path.read_bytes() == b"original contents"
+
+    output = tmp_path / "result"
+    assert virtualization_select.main([
+        str(input_path), "--output", str(output), "--emit-args", str(output),
+    ]) == 1
+    assert "different files" in capsys.readouterr().err
+    assert not output.exists()

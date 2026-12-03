@@ -11,6 +11,10 @@ on:
         description: Even-length hexadecimal Daedalus shuffle seed
         required: true
         type: string
+      release_artifact_path:
+        description: Optional path to the exact packed v1 EXE in the evidence checkout
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -31,26 +35,36 @@ jobs:
         run: |
           python -m pip install uv==0.11.29
           uv sync --frozen --group dev
-      - name: Verify exact checkout
+      - name: Run v1 EXE release gates
         shell: powershell
+        env:
+          LETHE_RELEASE_COMMIT: ${{ inputs.source_commit }}
+          LETHE_RELEASE_SEED: ${{ inputs.shuffle_seed }}
+          LETHE_RELEASE_ARTIFACT: ${{ inputs.release_artifact_path }}
         run: |
           $actual = (git rev-parse HEAD).Trim()
-          if ($actual -cne '${{ inputs.source_commit }}') {
-            throw "Checkout mismatch: expected ${{ inputs.source_commit }}, got $actual"
+          if ($actual -cne $env:LETHE_RELEASE_COMMIT) {
+            throw "Checkout mismatch: expected $env:LETHE_RELEASE_COMMIT, got $actual"
           }
-      - name: Build and stage fully gated candidate
-        shell: powershell
-        run: >-
-          .\.venv\Scripts\python.exe .\tools\promote_stub.py
-          --source-commit '${{ inputs.source_commit }}'
-          --shuffle-seed '${{ inputs.shuffle_seed }}'
-          --stage-dir .\.test-release-candidate
+          $releaseArtifact = @()
+          if ($env:LETHE_RELEASE_ARTIFACT) {
+            $releaseArtifact = @('--release-artifact', $env:LETHE_RELEASE_ARTIFACT)
+          }
+          .\.venv\Scripts\python.exe .\tools\promote_stub.py --scope v1-exe `
+            --source-commit $env:LETHE_RELEASE_COMMIT --shuffle-seed $env:LETHE_RELEASE_SEED `
+            --stage-dir .\.test-release-candidate @releaseArtifact
+          exit $LASTEXITCODE
       - name: Retain staging evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lethe-native-candidate-${{ inputs.source_commit }}
-          path: .test-release-candidate
+          path: |
+            .test-release-candidate/evidence/
+            .test-release-candidate/promotion-result.json
+            .test-release-candidate/lethe_stub_x64.dll
+            .test-release-candidate/lethe_stub_x64.manifest.json
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14
 

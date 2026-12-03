@@ -46,6 +46,7 @@ _MAP_ENTRY = re.compile(
     r"(?P<name>\S+)\s+(?P<va>[0-9A-Fa-f]{8,16})(?P<tail>.*)$"
 )
 _MAP_ADDRESS_PREFIX = re.compile(r"^\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{8,16}\b")
+_MAP_CATCH_LABEL = re.compile(r"^__catch\$.+\$[0-9]+$")
 _UNWIND_FLAG_NAMES = (
     (0x1, "EHANDLER"),
     (0x2, "UHANDLER"),
@@ -69,6 +70,8 @@ class ExportSymbol:
 class MapSymbol:
     name: str
     rva: int
+    module: str = ""
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,9 +115,12 @@ class FunctionCandidate:
     internal_direct_call_count: int = 0
     max_internal_call_depth: int = 0
     native_call_count: int = 0
+    module: str = ""
+    aliases: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "aliases": list(self.aliases),
             "native_call_count": self.native_call_count,
             "direct_control_proof_status": self.direct_control_proof_status,
             "direct_control_rejection_reason": self.direct_control_rejection_reason,
@@ -133,6 +139,7 @@ class FunctionCandidate:
             "internal_direct_call_count": self.internal_direct_call_count,
             "liftable": self.liftable,
             "max_internal_call_depth": self.max_internal_call_depth,
+            "module": self.module,
             "name": self.name,
             "rejection_reason": self.rejection_reason,
             "rva": self.rva,
@@ -215,6 +222,8 @@ class _Extent:
     unwind_flags: int
     unresolved_reason: str | None = None
     unwind_info_rva: int = 0
+    module: str = ""
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -458,7 +467,7 @@ def parse_msvc_map(
     if "Publics by Value" not in text and "Static symbols" not in text:
         raise FunctionDiscoveryError("MSVC MAP lacks a symbol table header")
     by_begin = {record.begin: record for record in runtime_ranges}
-    bindings: dict[int, str] = {}
+    bindings: dict[int, MapSymbol] = {}
     names: dict[str, int] = {}
     in_symbols = False
     for line_number, line in enumerate(text.splitlines(), 1):
@@ -477,6 +486,7 @@ def parse_msvc_map(
         if "f" not in tail_tokens:
             continue
         name = match.group("name")
+        module = tail_tokens[-1] if tail_tokens[-1] not in {"f", "i"} else ""
         va = int(match.group("va"), 16)
         if va < image_base or va - image_base >= _RVA_LIMIT:
             raise FunctionDiscoveryError(
@@ -484,15 +494,26 @@ def parse_msvc_map(
         rva = va - image_base
         if rva in by_begin:
             previous = bindings.get(rva)
-            if previous is not None and previous != name:
-                raise FunctionDiscoveryError(
-                    f"ambiguous MSVC MAP symbols {previous!r} and {name!r} at "
-                    f"RVA 0x{rva:X}")
             prior_rva = names.get(name)
             if prior_rva is not None and prior_rva != rva:
                 raise FunctionDiscoveryError(
                     f"ambiguous MSVC MAP symbol {name!r} binds multiple RVAs")
-            bindings[rva] = name
+            if previous is None:
+                bindings[rva] = MapSymbol(name, rva, module)
+            else:
+                same_module = (
+                    previous.module and module
+                    and previous.module.casefold() == module.casefold()
+                )
+                if previous.module and module and not same_module:
+                    raise FunctionDiscoveryError(
+                        f"ambiguous MSVC MAP modules for {name!r} at RVA 0x{rva:X}")
+                if name not in (previous.name, *previous.aliases) and not same_module:
+                    raise FunctionDiscoveryError(
+                        f"ambiguous MSVC MAP symbols {previous.name!r} and {name!r} "
+                        f"at RVA 0x{rva:X}")
+                aliases = tuple(sorted({*previous.aliases, name} - {previous.name}))
+                bindings[rva] = MapSymbol(previous.name, rva, previous.module or module, aliases)
             names[name] = rva
             continue
         interior = next(
@@ -500,10 +521,14 @@ def parse_msvc_map(
             None,
         )
         if interior is not None:
+            # MSVC can publish a catch funclet label after the native prolog.
+            # It is an interior label and never a separately selectable extent.
+            if module and _MAP_CATCH_LABEL.fullmatch(name):
+                continue
             raise FunctionDiscoveryError(
                 f"MSVC MAP function {name!r} points inside runtime function "
                 f"0x{interior.begin:X}..0x{interior.end:X}")
-    return tuple(MapSymbol(name, rva) for rva, name in sorted(bindings.items()))
+    return tuple(bindings[rva] for rva in sorted(bindings))
 
 
 def _heuristic_leaf_extent(
@@ -789,13 +814,13 @@ def _build_extents(
     for record in runtime:
         export = exports_by_rva.pop(record.begin, None)
         mapped = maps_by_rva.get(record.begin)
-        names = {item.name for item in (export, mapped) if item is not None}
-        if len(names) > 1:
+        mapped_names = (mapped.name, *mapped.aliases) if mapped else ()
+        if export and mapped and export.name not in mapped_names:
             raise FunctionDiscoveryError(
                 f"ambiguous export/MAP names at RVA 0x{record.begin:X}: "
-                + ", ".join(sorted(names))
+                + ", ".join(sorted((export.name, *mapped_names)))
             )
-        name = next(iter(names), f"sub_{record.begin:08X}")
+        name = export.name if export else mapped.name if mapped else f"sub_{record.begin:08X}"
         source_parts = []
         if export:
             source_parts.append("export")
@@ -806,6 +831,8 @@ def _build_extents(
             name, "+".join(source_parts), record.begin, record.end - record.begin,
             "runtime_function", True, False, record.unwind_flags,
             unwind_info_rva=record.unwind_info_rva,
+            module=mapped.module if mapped else "",
+            aliases=tuple(alias for alias in mapped_names if alias != name),
         ))
 
     for symbol in exports_by_rva.values():
@@ -827,11 +854,12 @@ def _build_extents(
 
     extents.sort(key=lambda item: (item.rva, item.size, item.name))
     for extent in extents:
-        prior = used_names.get(extent.name)
-        if prior is not None and prior != extent.rva:
-            raise FunctionDiscoveryError(
-                f"ambiguous symbol name {extent.name!r} binds multiple RVAs")
-        used_names[extent.name] = extent.rva
+        for name in (extent.name, *extent.aliases):
+            prior = used_names.get(name)
+            if prior is not None and prior != extent.rva:
+                raise FunctionDiscoveryError(
+                    f"ambiguous symbol name {name!r} binds multiple RVAs")
+            used_names[name] = extent.rva
     resolved = [item for item in extents if item.size]
     for previous, current in zip(resolved, resolved[1:]):
         if current.rva < previous.rva + previous.size:
@@ -943,6 +971,8 @@ def discover_functions(
             internal_direct_call_count=internal_call_count,
             max_internal_call_depth=max_internal_call_depth,
             native_call_count=native_call_count,
+            module=extent.module,
+            aliases=extent.aliases,
         ))
 
     return FunctionDiscoveryReport(

@@ -9,6 +9,7 @@ row keeps its declared status.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,7 +31,7 @@ REQUIRED_NAMES = ("W10-22H2", "W11-23H2", "W11-24H2")
 WINDOWS_BUILDS = {
     "W10-22H2": "10.0.19045",
     "W11-23H2": "10.0.22631",
-    "W11-24H2": "10.0.26200",
+    "W11-24H2": "10.0.26100",
 }
 
 
@@ -272,6 +273,49 @@ class TestVmMatrixBinding:
         assert production_gate.vm_matrix_commit_problem(head) == ""
         assert "source tree changed" in production_gate.vm_matrix_commit_problem(root_commit)
         assert "not an ancestor" in production_gate.vm_matrix_commit_problem("0" * 40)
+
+    def test_cli_accepts_unsigned_vm_evidence_only_for_v1(self, tmp_path, capsys, monkeypatch):
+        stub = tmp_path / "stub.dll"
+        stub.write_bytes(b"native stub")
+        artifact = tmp_path / "app.packed.exe"
+        artifact.write_bytes(b"test artifact")
+        monkeypatch.setattr(production_gate, "vm_matrix_commit_problem", lambda commit: "")
+        monkeypatch.setattr(production_gate.report, "validate_packed_bytes",
+                            lambda data, **kwargs: production_gate.report.ValidationResult(True))
+        matrix = _clean_matrix()
+        matrix["stub_sha256"] = hashlib.sha256(stub.read_bytes()).hexdigest()
+        matrix["artifact_sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        for entry in matrix["vms"]:
+            entry.update(stub_sha256=matrix["stub_sha256"], artifact_sha256=matrix["artifact_sha256"],
+                         guest_artifact_sha256=matrix["artifact_sha256"],
+                         authenticode_status="NotSigned", authenticode_signer="",
+                         authenticode_timestamp_valid=False)
+        path = tmp_path / "vm_matrix.json"
+        path.write_text(json.dumps(matrix), encoding="utf-8")
+        args = ["--format", "json", "--vm-matrix", str(path),
+                "--candidate-stub", str(stub), "--release-artifact", str(artifact)]
+
+        def vm_blockers(scope):
+            assert production_gate.main(["--scope", scope, *args]) == 1
+            payload = json.loads(capsys.readouterr().out)
+            return [row["blocker"] for row in payload["blockers"]
+                    if row["id"] == CLEAN_VM_FEATURE_ID]
+
+        assert not vm_blockers("v1-exe")
+        assert "NotSigned" in vm_blockers("all")[0]
+        del matrix["vms"][0]["guest_artifact_sha256"]
+        path.write_text(json.dumps(matrix), encoding="utf-8")
+        assert "missing guest artifact SHA-256" in vm_blockers("v1-exe")[0]
+        matrix["vms"][0]["guest_artifact_sha256"] = matrix["artifact_sha256"]
+        path.write_text(json.dumps(matrix), encoding="utf-8")
+        artifact.write_bytes(b"replacement artifact")
+        assert "not the release artifact" in vm_blockers("v1-exe")[0]
+
+    def test_v1_cli_cannot_reduce_required_vm_coverage(self, capsys):
+        assert production_gate.main([
+            "--scope", "v1-exe", "--format", "json", "--vm-matrix-required", "w11-24h2",
+        ]) == 2
+        assert "requires all release VMs" in json.loads(capsys.readouterr().out)["error"]
 
     def test_cli_binds_to_the_tracked_prebuilt(self, tmp_path, capsys):
         path = self._write(tmp_path)

@@ -85,7 +85,7 @@
         },
         "vm_name": {
           "type": "string",
-          "description": "Release VM name, e.g. W10-22H2 / W11-23H2 / W11-24H2 (vm_matrix_run.ps1 -VmName, or the .vmx base name). The W10/W11 prefix must match windows_version.",
+          "description": "Release VM name from -VmName or the .vmx base name. Known release labels must match the guest's Windows base build.",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
         },
         "vm_snapshot": {
@@ -96,6 +96,11 @@
         "artifact_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "guest_artifact_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 computed in the guest before launch and verified again before recording evidence. Required for v1 EXE qualification."
         },
         "stub_sha256": {
           "type": "string",
