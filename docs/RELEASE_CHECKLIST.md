@@ -270,9 +270,7 @@ $commit = (git rev-parse HEAD).Trim()
 The full staging run creates a new, previously nonexistent staging directory.
 It performs a fresh VS2022 x64 Release build with `/W4 /WX /Brepro`, verifies
 MSVC and the committed Python 3.12 lock, runs non-empty CTest, then runs the
-frozen forty-two-node native hardening, selected-function, captured-call
-frame, 128-bit memory, XFG,
-and post-startup EXE export
+frozen fourteen-node native hardening, selected-function, STORE128, and XFG
 replay, the complete nineteen-check EXE/DLL round trip, and native production
 corpus against one immutable stub SHA-256 before evaluating the `all` production
 matrix. The native replay

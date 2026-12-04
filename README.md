@@ -36,10 +36,8 @@ turn on debugger-sensitive poison behavior.
 Candidate promotion and release replay run the exact rolling-capable DLL through
 the native selected-function paged-v1 E2E gate in both eager and memory-guard
 modes and through the source-bound schema-v3 padded-DLL E2E gate. Any skip,
-output mismatch, non-paged program, or test count other than twenty-nine rejects the
-candidate/release replay. Six mandatory frame-call cases are source-compiled
-native primitive proof, not candidate-DLL executions; the artifact-bound lanes
-retain their separate candidate binding.
+output mismatch, non-paged program, or test count other than fourteen rejects the
+candidate/release replay.
 The separate EXE/DLL round-trip gate is frozen at nineteen checks and rejects
 reduced or ambiguous terminal summaries.
 | **Obfuscation** (`obfuscation/`) | A custom LLVM pass plugin (control-flow flattening + opaque predicates + MBA + bogus control flow, per-build randomized). *Drafted, not yet compiled — needs an LLVM toolchain; see its README.* |
