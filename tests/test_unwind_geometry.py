@@ -125,6 +125,43 @@ def test_chained_runtime_function_must_be_complete_and_acyclic() -> None:
         _validate(self_chain)
 
 
+def test_chained_runtime_function_linkage_is_captured_recursively() -> None:
+    chain_header = bytes((1 | (4 << 3), 0, 0, 0))
+    middle_unwind = XDATA_RVA + 0x20
+    primary_unwind = XDATA_RVA + 0x40
+    xdata = bytearray(0x80)
+    xdata[0:16] = chain_header + _runtime(
+        begin=TEXT_RVA + 0x100, end=TEXT_RVA + 0x180,
+        unwind=middle_unwind)
+    xdata[0x20:0x30] = chain_header + _runtime(
+        begin=TEXT_RVA, end=TEXT_RVA + 0x100,
+        unwind=primary_unwind)
+    xdata[0x40:0x44] = bytes((1, 0, 0, 0))
+
+    parsed = pe_analyze._parse_pdata(
+        _runtime(begin=TEXT_RVA + 0x200, end=TEXT_RVA + 0x280),
+        PDATA_RVA, IMAGE_SIZE, _sections(bytes(xdata)))
+
+    record = parsed[0]
+    assert record.unwind_flags == 4
+    middle = record.chain_parent
+    assert middle is not None
+    assert (middle.begin_rva, middle.end_rva, middle.unwind_info_rva) == (
+        TEXT_RVA + 0x100, TEXT_RVA + 0x180, middle_unwind)
+    assert middle.unwind_flags == 4
+    primary = middle.chain_parent
+    assert primary is not None
+    assert (primary.begin_rva, primary.end_rva, primary.unwind_info_rva) == (
+        TEXT_RVA, TEXT_RVA + 0x100, primary_unwind)
+    assert primary.unwind_flags == 0
+    assert primary.chain_parent is None
+
+    unvalidated = pe_analyze._parse_pdata(
+        _runtime(begin=TEXT_RVA + 0x200, end=TEXT_RVA + 0x280),
+        PDATA_RVA, IMAGE_SIZE)
+    assert unvalidated[0].chain_parent is None
+
+
 def test_v3_epilog_descriptors_and_wod_offsets_are_bounded() -> None:
     # One epilog, no prolog operations, but its descriptor is absent.
     with pytest.raises(ValueError, match="truncated epilog descriptor"):

@@ -185,12 +185,19 @@ class ParsedDir64Relocation:
 
 @dataclass(frozen=True)
 class ParsedRuntimeFunction:
-    """One validated on-disk AMD64 ``RUNTIME_FUNCTION`` record."""
+    """One validated on-disk AMD64 ``RUNTIME_FUNCTION`` record.
+
+    When the record's UNWIND_INFO has ``UNW_FLAG_CHAININFO``, ``chain_parent``
+    is the embedded RUNTIME_FUNCTION that continues the chain toward the
+    primary function fragment. The embedded value is itself validated (and may
+    carry another ``chain_parent``); ``None`` means the record is terminal.
+    """
 
     begin_rva: int
     end_rva: int
     unwind_info_rva: int
     unwind_flags: int = 0
+    chain_parent: Optional["ParsedRuntimeFunction"] = None
 
 
 @dataclass(frozen=True, order=True)
@@ -1001,10 +1008,12 @@ def _validate_v3_payload(payload: bytes, header: bytes,
         _validate_v3_wods(pool, first_op, count)
 
 
-def _validate_runtime_function(begin: int, end: int, unwind_rva: int,
-                               image_size: int,
-                               sections: List[ParsedSection],
-                               active_unwind: set[int]) -> int:
+def _validate_runtime_function(
+        begin: int, end: int, unwind_rva: int,
+        image_size: int,
+        sections: List[ParsedSection],
+        active_unwind: set[int]
+) -> tuple[int, Optional[ParsedRuntimeFunction]]:
     if not (0 < begin < end <= image_size):
         raise ValueError("malformed RUNTIME_FUNCTION: invalid function range")
     if unwind_rva == 0 or unwind_rva & 3:
@@ -1049,14 +1058,22 @@ def _validate_runtime_function(begin: int, end: int, unwind_rva: int,
             _validate_v3_payload(payload, header, end - begin)
             tail_rva = (unwind_rva + 4 + payload_size + 3) & ~3
 
+        chain_parent = None
         if flags & _UNW_FLAG_CHAININFO:
             chain = _unwind_bytes(
                 sections, tail_rva, _RUNTIME_FUNCTION_SIZE, image_size,
                 "chained RUNTIME_FUNCTION")
             chain_begin, chain_end, chain_unwind = struct.unpack("<III", chain)
-            _validate_runtime_function(
+            parent_flags, parent_chain = _validate_runtime_function(
                 chain_begin, chain_end, chain_unwind, image_size,
                 sections, active_unwind)
+            chain_parent = ParsedRuntimeFunction(
+                begin_rva=chain_begin,
+                end_rva=chain_end,
+                unwind_info_rva=chain_unwind,
+                unwind_flags=parent_flags,
+                chain_parent=parent_chain,
+            )
         elif flags & (_UNW_FLAG_EHANDLER | _UNW_FLAG_UHANDLER):
             handler_bytes = _unwind_bytes(
                 sections, tail_rva, 4, image_size, "unwind handler RVA")
@@ -1065,7 +1082,7 @@ def _validate_runtime_function(begin: int, end: int, unwind_rva: int,
                 sections, handler_rva, 1, image_size, "unwind handler target")
     finally:
         active_unwind.remove(unwind_rva)
-    return flags
+    return flags, chain_parent
 
 
 def _parse_pdata(blob: bytes, pdata_rva: int, image_size: int,
@@ -1087,14 +1104,17 @@ def _parse_pdata(blob: bytes, pdata_rva: int, image_size: int,
             raise ValueError(
                 f"malformed RUNTIME_FUNCTION at RVA 0x{pdata_rva + offset:X}: "
                 "unaligned unwind RVA")
-        unwind_flags = (_validate_runtime_function(
-            begin, end, unwind, image_size, sections, set())
-            if sections is not None else 0)
+        unwind_flags = 0
+        chain_parent = None
+        if sections is not None:
+            unwind_flags, chain_parent = _validate_runtime_function(
+                begin, end, unwind, image_size, sections, set())
         runtime_functions.append(ParsedRuntimeFunction(
             begin_rva=begin,
             end_rva=end,
             unwind_info_rva=unwind,
             unwind_flags=unwind_flags,
+            chain_parent=chain_parent,
         ))
     # Some toolchains (notably the Go linker) emit a table that is not fully
     # sorted. Windows binary-searches the table, so only overlapping entries
