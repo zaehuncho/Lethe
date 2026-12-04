@@ -106,9 +106,26 @@ class SelectedFunction:
     forced: bool = False
     section: str = ""
     module: str = ""
+    ranges: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        ranges = self.ranges or ((self.rva, self.size),)
+        object.__setattr__(self, "ranges", tuple(sorted(ranges)))
+
+    @property
+    def code_size(self) -> int:
+        return sum(size for _rva, size in self.ranges)
+
+    def cli_spec(self) -> str:
+        value = f"{self.name}:0x{self.rva:X}:0x{self.size:X}"
+        if len(self.ranges) > 1:
+            value += ":" + ",".join(
+                f"0x{rva:X}+0x{size:X}" for rva, size in self.ranges
+            )
+        return value
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        encoded = {
             "envelope_bytes": self.envelope_bytes,
             "forced_by_include": self.forced,
             "handler": self.handler,
@@ -125,6 +142,11 @@ class SelectedFunction:
             "tail_exits": self.tail_exits,
             "work_instructions": self.work_instructions,
         }
+        if len(self.ranges) > 1:
+            encoded["ranges"] = [
+                {"rva": rva, "size": size} for rva, size in self.ranges
+            ]
+        return encoded
 
 
 @dataclass(frozen=True)
@@ -177,14 +199,13 @@ class SelectionResult:
     def cli_arguments(self) -> list[str]:
         args: list[str] = []
         for item in self.selected:
-            args += ["--virtualize-function",
-                     f"{item.name}:0x{item.rva:X}:0x{item.size:X}"]
+            args += ["--virtualize-function", item.cli_spec()]
         for approval in self.tail_approvals:
             args += ["--virtualization-tail-exit", approval.cli()]
         return args
 
     def to_dict(self) -> dict[str, Any]:
-        selected_code_bytes = sum(item.size for item in self.selected)
+        selected_code_bytes = sum(item.code_size for item in self.selected)
         target = self.coverage_target
         target_report = None
         if target is not None:
@@ -221,7 +242,18 @@ class SelectionResult:
             },
             "excluded": [item.to_dict() for item in self.excluded],
             "functions": [
-                {"name": item.name, "rva": item.rva, "size": item.size}
+                {
+                    "name": item.name,
+                    "rva": item.rva,
+                    "size": item.size,
+                    **(
+                        {"ranges": [
+                            {"rva": rva, "size": size}
+                            for rva, size in item.ranges
+                        ]}
+                        if len(item.ranges) > 1 else {}
+                    ),
+                }
                 for item in self.selected
             ],
             "ranking": [item.to_dict() for item in self.selected],
@@ -478,7 +510,8 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
         try:
             planner.compile([plan.FunctionSpec(
                 _cli_name(candidate.name, candidate.rva, set()),
-                candidate.rva, candidate.size)])
+                candidate.rva, candidate.size,
+                ranges=candidate.ranges)])
         except plan.VirtualizationPlanError as exc:
             reason = exc.reason if isinstance(exc, plan.FunctionRejected) else str(exc)
             result.excluded.append(Exclusion(
@@ -521,7 +554,8 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
             candidate = profile.candidate
             spec = plan.FunctionSpec(
                 _cli_name(candidate.name, candidate.rva, used),
-                candidate.rva, candidate.size)
+                candidate.rva, candidate.size,
+                ranges=candidate.ranges)
             specs.append(spec)
             by_rva[candidate.rva] = (profile, forced, envelope)
         approvals = []
@@ -587,6 +621,7 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
                 tail_exits=len(analysis.tail_exits), handler=profile.handler,
                 program_bytes=len(profile.program), envelope_bytes=envelope,
                 forced=forced, section=section_by_rva[spec.rva], module=profile.candidate.module,
+                ranges=spec.ranges,
             ))
         for profile, _, _ in pool[len(chosen):]:
             candidate = profile.candidate

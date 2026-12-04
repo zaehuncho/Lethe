@@ -72,9 +72,43 @@ class FunctionRejected(VirtualizationPlanError):
 
 @dataclass(frozen=True)
 class FunctionSpec:
+    """One selected logical function.
+
+    ``rva``/``size`` remain the primary (entry) range for compatibility.
+    ``ranges`` is a sorted immutable tuple of ``(rva, size)`` pairs and always
+    contains the primary range; chained-unwind fragments add further disjoint
+    ranges. For an ordinary function ``ranges == ((rva, size),)``.
+    """
+
     name: str
     rva: int
     size: int
+    ranges: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        ranges = self.ranges or ((self.rva, self.size),)
+        try:
+            normalized = tuple(sorted(
+                (rva, size) for rva, size in ranges
+            ))
+        except (TypeError, ValueError):
+            normalized = tuple(ranges) if isinstance(ranges, tuple) else ranges
+        object.__setattr__(self, "ranges", normalized)
+
+    @property
+    def range_bounds(self) -> tuple[tuple[int, int], ...]:
+        return tuple((rva, rva + size) for rva, size in self.ranges)
+
+    @property
+    def primary_end_rva(self) -> int:
+        return self.rva + self.size
+
+    @property
+    def code_size(self) -> int:
+        return sum(size for _rva, size in self.ranges)
+
+    def owns_rva(self, rva: int) -> bool:
+        return any(begin <= rva < end for begin, end in self.range_bounds)
 
 
 @dataclass(frozen=True)
@@ -597,6 +631,41 @@ def _symbol_stem(spec: FunctionSpec) -> str:
     return f"lethe_vfn_{spec.rva:08X}_{safe}_{suffix}"
 
 
+def _validate_spec_ranges(spec: FunctionSpec) -> None:
+    if not isinstance(spec.ranges, tuple) or not spec.ranges:
+        raise VirtualizationPlanError(
+            f"function {spec.name!r} must have at least one selected range"
+        )
+    normalized = []
+    for item in spec.ranges:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or type(item[0]) is not int
+            or type(item[1]) is not int
+        ):
+            raise VirtualizationPlanError(
+                f"function {spec.name!r} has an invalid selected range"
+            )
+        rva, size = item
+        _validate_rva_range(rva, size, f"function {spec.name!r} range")
+        normalized.append((rva, size))
+    normalized.sort()
+    if normalized != list(spec.ranges):
+        raise VirtualizationPlanError(
+            f"function {spec.name!r} ranges are not in canonical order"
+        )
+    if (spec.rva, spec.size) not in normalized:
+        raise VirtualizationPlanError(
+            f"function {spec.name!r} primary RVA/size is not one of its ranges"
+        )
+    for previous, current in zip(normalized, normalized[1:]):
+        if current[0] < previous[0] + previous[1]:
+            raise VirtualizationPlanError(
+                f"function {spec.name!r} selected ranges overlap"
+            )
+
+
 def _validate_specs(specs: Sequence[FunctionSpec]) -> tuple[FunctionSpec, ...]:
     if not specs:
         raise VirtualizationPlanError("at least one explicit function is required")
@@ -607,16 +676,22 @@ def _validate_specs(specs: Sequence[FunctionSpec]) -> tuple[FunctionSpec, ...]:
         if not spec.name or len(spec.name) > _NAME_LIMIT or "\0" in spec.name:
             raise VirtualizationPlanError("function name must be 1..128 non-NUL characters")
         _validate_rva_range(spec.rva, spec.size, f"function {spec.name!r}")
+        _validate_spec_ranges(spec)
         if spec.size < TARGET_ENTRY_PATCH_SIZE:
             raise VirtualizationPlanError(
                 f"function {spec.name!r} is too small for a five-byte near-JMP entry patch"
             )
         ordered.append(spec)
     ordered.sort(key=lambda item: (item.rva, item.size, item.name))
-    for previous, current in zip(ordered, ordered[1:]):
-        if current.rva < previous.rva + previous.size:
+    owned = sorted(
+        (rva, size, spec)
+        for spec in ordered
+        for rva, size in spec.ranges
+    )
+    for previous, current in zip(owned, owned[1:]):
+        if current[0] < previous[0] + previous[1]:
             raise VirtualizationPlanError(
-                f"selected functions {previous.name!r} and {current.name!r} overlap"
+                f"selected functions {previous[2].name!r} and {current[2].name!r} overlap"
             )
     return tuple(ordered)
 
@@ -655,11 +730,12 @@ def _validate_source_relocations(
     for relocation in normalized:
         relocation_end = relocation.target_rva + 8
         for spec in specs:
-            if relocation.target_rva < spec.rva + spec.size and spec.rva < relocation_end:
-                raise FunctionRejected(
-                    spec,
-                    f"source DIR64 relocation target at RVA 0x{relocation.target_rva:X} overlaps the selected extent",
-                )
+            for range_rva, range_size in spec.ranges:
+                if relocation.target_rva < range_rva + range_size and range_rva < relocation_end:
+                    raise FunctionRejected(
+                        spec,
+                        f"source DIR64 relocation target at RVA 0x{relocation.target_rva:X} overlaps the selected extent",
+                    )
     return tuple(normalized)
 
 
@@ -1047,6 +1123,11 @@ def compile_virtualization_manifest(
     native calls; without it every source record with unwind flags is rejected.
     """
     ordered = _validate_specs(specs)
+    for spec in ordered:
+        if len(spec.ranges) != 1:
+            raise VirtualizationPlanError(
+                f"function {spec.name!r} multi-range lifting is not implemented"
+            )
     supplied_opcode_table = opcode_table
     if opcode_table is None:
         opcode_table = OpcodeTable.canonical()

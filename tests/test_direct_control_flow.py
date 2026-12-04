@@ -71,6 +71,47 @@ def _spec(name: str, rva: int, raw: bytes):
     return SimpleNamespace(name=name, rva=rva, size=len(raw))
 
 
+def test_selected_function_range_normalizes_single_and_multi_ranges() -> None:
+    single = flow.SelectedFunctionRange("leaf", 0x1000, 0x20)
+    assert single.ranges == ((0x1000, 0x20),)
+    assert single.range_bounds == ((0x1000, 0x1020),)
+    assert single.contains(0x1010) and not single.contains(0x1020)
+
+    multi = flow.SelectedFunctionRange(
+        "chain", 0x1200, 0x30,
+        ranges=((0x2000, 0x18), (0x1200, 0x30)),
+    )
+    assert multi.ranges == ((0x1200, 0x30), (0x2000, 0x18))
+    assert multi.contains(0x2008) and not multi.contains(0x1230)
+    assert flow._normalize_selected([multi]) == (multi,)
+
+
+@pytest.mark.parametrize(
+    "ranges,message",
+    [
+        (((0x1200, 0x30), (0x1208, 0x10)), "ranges overlap"),
+        (((0x2000, 0x18),), "primary RVA/size"),
+    ],
+)
+def test_selected_function_range_rejects_invalid_range_sets(ranges, message) -> None:
+    spec = flow.SelectedFunctionRange("chain", 0x1200, 0x30, ranges=ranges)
+    with pytest.raises(flow.DirectControlFlowError, match=message):
+        flow._normalize_selected([spec])
+
+
+def test_selected_function_range_rejects_cross_function_fragment_overlap() -> None:
+    first = flow.SelectedFunctionRange(
+        "first", 0x1000, 0x20,
+        ranges=((0x1000, 0x20), (0x2000, 0x20)),
+    )
+    second = flow.SelectedFunctionRange(
+        "second", 0x3000, 0x20,
+        ranges=((0x2010, 0x10), (0x3000, 0x20)),
+    )
+    with pytest.raises(flow.DirectControlFlowError, match="overlap"):
+        flow._normalize_selected([first, second])
+
+
 def test_external_call_into_selected_interior_is_rejected() -> None:
     source_rva = 0x1000
     selected_rva = 0x1100

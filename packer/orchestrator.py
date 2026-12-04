@@ -59,11 +59,26 @@ def _open_shard_request(req: urllib.request.Request, *,
 
 @dataclass(frozen=True, order=True)
 class VirtualizationSpec:
-    """One explicitly selected whole function; never inferred from the PE."""
+    """One explicitly selected whole function; never inferred from the PE.
+
+    ``rva``/``size`` name the primary entry range. ``ranges`` is the sorted
+    complete list of owned byte ranges and always contains that primary range;
+    ordinary single-range functions leave it empty and are normalized to one
+    range.
+    """
 
     name: str
     rva: int
     size: int
+    ranges: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        ranges = self.ranges or ((self.rva, self.size),)
+        try:
+            normalized = tuple(sorted((rva, size) for rva, size in ranges))
+        except (TypeError, ValueError):
+            normalized = tuple(ranges) if isinstance(ranges, tuple) else ranges
+        object.__setattr__(self, "ranges", normalized)
 
 
 @dataclass(frozen=True, order=True)
@@ -555,6 +570,30 @@ def _validate_virtualization_specs(
             raise ValueError(
                 f"invalid virtualization range for {spec.name!r}: "
                 f"RVA 0x{spec.rva:X}, size {spec.size}")
+        if not isinstance(spec.ranges, tuple) or not spec.ranges:
+            raise ValueError("virtualization ranges must be a nonempty tuple")
+        normalized_ranges = []
+        for item in spec.ranges:
+            if (not isinstance(item, tuple) or len(item) != 2
+                    or not isinstance(item[0], int) or isinstance(item[0], bool)
+                    or not isinstance(item[1], int) or isinstance(item[1], bool)
+                    or item[0] < 0 or item[1] <= 0
+                    or item[0] + item[1] > 0x1_0000_0000):
+                raise ValueError(
+                    f"invalid virtualization fragment range for {spec.name!r}")
+            normalized_ranges.append(item)
+        normalized_ranges.sort()
+        if normalized_ranges != list(spec.ranges):
+            raise ValueError(
+                f"virtualization ranges for {spec.name!r} are not canonical")
+        if (spec.rva, spec.size) not in normalized_ranges:
+            raise ValueError(
+                f"primary virtualization range for {spec.name!r} is not selected")
+        for left_range, right_range in zip(
+                normalized_ranges, normalized_ranges[1:]):
+            if left_range[0] + left_range[1] > right_range[0]:
+                raise ValueError(
+                    f"virtualization fragment ranges overlap for {spec.name!r}")
         if spec.name in names or spec.rva in starts:
             raise ValueError(
                 f"duplicate virtualization function {spec.name!r} or entry RVA")
@@ -563,10 +602,16 @@ def _validate_virtualization_specs(
         ordered.append(spec)
 
     ordered.sort(key=lambda item: item.rva)
-    for left, right in zip(ordered, ordered[1:]):
-        if left.rva + left.size > right.rva:
+    owned = sorted(
+        (rva, size, spec)
+        for spec in ordered
+        for rva, size in spec.ranges
+    )
+    for left, right in zip(owned, owned[1:]):
+        if left[0] + left[1] > right[0]:
             raise ValueError(
-                f"virtualization ranges overlap: {left.name!r} and {right.name!r}")
+                "virtualization ranges overlap: "
+                f"{left[2].name!r} and {right[2].name!r}")
     return tuple(ordered)
 
 
@@ -923,7 +968,8 @@ def pack_file(input_path: str, options: PackOptions,
                 import virtualize  # type: ignore
 
             function_specs = tuple(
-                virtualization_plan.FunctionSpec(spec.name, spec.rva, spec.size)
+                virtualization_plan.FunctionSpec(
+                    spec.name, spec.rva, spec.size, ranges=spec.ranges)
                 for spec in virtualization_specs
             )
             proof = direct_control_flow.analyze_direct_control_flow(

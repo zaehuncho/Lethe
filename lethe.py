@@ -121,11 +121,14 @@ def _nonnegative_int(value: str) -> int:
     return parsed
 
 
-def _virtualization_spec(value: str) -> tuple[str, int, int]:
+def _virtualization_spec(
+    value: str,
+) -> tuple[str, int, int] | tuple[str, int, int, tuple[tuple[int, int], ...]]:
     parts = value.split(":")
-    if len(parts) != 3 or not parts[0].strip():
+    if len(parts) not in (3, 4) or not parts[0].strip():
         raise argparse.ArgumentTypeError(
-            "function must use NAME:RVA:SIZE (for example Init:0x1200:64)")
+            "function must use NAME:RVA:SIZE or "
+            "NAME:RVA:SIZE:RVA+SIZE[,RVA+SIZE...]")
 
     def _integer(label: str, token: str) -> int:
         token = token.strip()
@@ -144,7 +147,34 @@ def _virtualization_spec(value: str) -> tuple[str, int, int]:
     if rva < 0 or size < 5 or rva + size > 0x1_0000_0000:
         raise argparse.ArgumentTypeError(
             "function RVA/size must describe a 5-byte-or-larger uint32 RVA range")
-    return name, rva, size
+    ranges = ((rva, size),)
+    if len(parts) == 4:
+        parsed_ranges = []
+        for token in parts[3].split(","):
+            fragment = token.split("+")
+            if len(fragment) != 2:
+                raise argparse.ArgumentTypeError(
+                    "function ranges must use RVA+SIZE[,RVA+SIZE...]")
+            fragment_rva = _integer("range RVA", fragment[0])
+            fragment_size = _integer("range size", fragment[1])
+            if (fragment_rva < 0 or fragment_size <= 0
+                    or fragment_rva + fragment_size > 0x1_0000_0000):
+                raise argparse.ArgumentTypeError(
+                    "function ranges must describe nonempty uint32 RVA ranges")
+            parsed_ranges.append((fragment_rva, fragment_size))
+        parsed_ranges.sort()
+        if len(set(parsed_ranges)) != len(parsed_ranges):
+            raise argparse.ArgumentTypeError("function ranges contain duplicates")
+        if (rva, size) not in parsed_ranges:
+            raise argparse.ArgumentTypeError(
+                "function ranges must include the primary RVA/SIZE range")
+        for left, right in zip(parsed_ranges, parsed_ranges[1:]):
+            if left[0] + left[1] > right[0]:
+                raise argparse.ArgumentTypeError("function ranges overlap")
+        ranges = tuple(parsed_ranges)
+    if len(parts) == 3:
+        return name, rva, size
+    return name, rva, size, ranges
 
 
 def _virtualization_integer(label: str, token: str) -> int:
@@ -328,21 +358,38 @@ def _record_llvm_obf_hint(script_dir: str, level: int, seed: "str | None",
 
 
 def _validate_cli_virtualization_specs(
-        raw_specs: list[tuple[str, int, int]]) -> tuple[tuple[str, int, int], ...]:
+        raw_specs: list[
+            tuple[str, int, int]
+            | tuple[str, int, int, tuple[tuple[int, int], ...]]
+        ]
+) -> tuple[tuple[str, int, int, tuple[tuple[int, int], ...]], ...]:
     names: set[str] = set()
     starts: set[int] = set()
-    ordered = sorted(raw_specs, key=lambda item: item[1])
-    for name, rva, _size in ordered:
+    normalized = []
+    for item in raw_specs:
+        if len(item) == 3:
+            name, rva, size = item
+            item = (name, rva, size, ((rva, size),))
+        if len(item) != 4:
+            raise ValueError("invalid --virtualize-function record")
+        normalized.append(item)
+    ordered = sorted(normalized, key=lambda item: item[1])
+    for name, rva, _size, _ranges in ordered:
         if name in names or rva in starts:
             raise ValueError(
                 f"duplicate --virtualize-function name or entry RVA: {name!r}")
         names.add(name)
         starts.add(rva)
-    for left, right in zip(ordered, ordered[1:]):
-        if left[1] + left[2] > right[1]:
+    owned = sorted(
+        (range_rva, range_size, item)
+        for item in ordered
+        for range_rva, range_size in item[3]
+    )
+    for left, right in zip(owned, owned[1:]):
+        if left[0] + left[1] > right[0]:
             raise ValueError(
-                f"overlapping --virtualize-function ranges: {left[0]!r} and "
-                f"{right[0]!r}")
+                f"overlapping --virtualize-function ranges: {left[2][0]!r} and "
+                f"{right[2][0]!r}")
     return tuple(ordered)
 
 
@@ -807,8 +854,8 @@ def main(argv: "list[str] | None" = None) -> int:
                        or os.environ.get("LETHE_SHARD_PIN_PEM")),
         stub_path=args.stub_path,
         virtualization_specs=tuple(
-            VirtualizationSpec(name, rva, size)
-            for name, rva, size in virtualization_specs
+            VirtualizationSpec(name, rva, size, ranges=ranges)
+            for name, rva, size, ranges in virtualization_specs
         ),
         virtualization_source_sha256=selection_source_sha256,
         virtualization_gap_acknowledgements=tuple(

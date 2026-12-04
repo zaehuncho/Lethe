@@ -59,13 +59,36 @@ class CoverageGapError(DirectControlFlowError):
 
 @dataclass(frozen=True, order=True)
 class SelectedFunctionRange:
+    """One logical selected function and all of its owned byte ranges.
+
+    ``rva``/``size`` are the primary entry range. ``ranges`` contains sorted
+    ``(rva, size)`` pairs and always includes that primary range; ordinary
+    functions have exactly one.
+    """
+
     name: str
     rva: int
     size: int
+    ranges: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        ranges = self.ranges or ((self.rva, self.size),)
+        try:
+            normalized = tuple(sorted((rva, size) for rva, size in ranges))
+        except (TypeError, ValueError):
+            normalized = tuple(ranges) if isinstance(ranges, tuple) else ranges
+        object.__setattr__(self, "ranges", normalized)
 
     @property
     def end_rva(self) -> int:
         return self.rva + self.size
+
+    @property
+    def range_bounds(self) -> tuple[tuple[int, int], ...]:
+        return tuple((rva, rva + size) for rva, size in self.ranges)
+
+    def contains(self, rva: int) -> bool:
+        return any(begin <= rva < end for begin, end in self.range_bounds)
 
 
 @dataclass(frozen=True, order=True)
@@ -292,11 +315,37 @@ def _normalize_selected(specs: Sequence[Any]) -> tuple[SelectedFunctionRange, ..
             or type(size) is not int
         ):
             raise DirectControlFlowError("invalid selected function record")
+        ranges = getattr(spec, "ranges", ()) or ((rva, size),)
+        if not isinstance(ranges, tuple):
+            raise DirectControlFlowError("invalid selected function ranges")
+        normalized_ranges = []
+        for item in ranges:
+            if (
+                not isinstance(item, tuple)
+                or len(item) != 2
+                or type(item[0]) is not int
+                or type(item[1]) is not int
+            ):
+                raise DirectControlFlowError("invalid selected function ranges")
+            _validate_range(item[0], item[1], f"function {name!r} range")
+            normalized_ranges.append(item)
+        normalized_ranges.sort()
+        if normalized_ranges != list(ranges):
+            raise DirectControlFlowError("selected function ranges are not canonical")
+        if (rva, size) not in normalized_ranges:
+            raise DirectControlFlowError(
+                "selected function primary RVA/size is not one of its ranges"
+            )
+        for previous_range, current_range in zip(
+                normalized_ranges, normalized_ranges[1:]):
+            if current_range[0] < previous_range[0] + previous_range[1]:
+                raise DirectControlFlowError("selected function ranges overlap")
         try:
             selected = SelectedFunctionRange(
                 name=name,
                 rva=rva,
                 size=size,
+                ranges=tuple(normalized_ranges),
             )
         except (TypeError, ValueError) as exc:
             raise DirectControlFlowError("invalid selected function record") from exc
@@ -307,10 +356,15 @@ def _normalize_selected(specs: Sequence[Any]) -> tuple[SelectedFunctionRange, ..
         _validate_range(selected.rva, selected.size, f"function {selected.name!r}")
         normalized.append(selected)
     normalized.sort(key=lambda item: (item.rva, item.size, item.name))
-    for previous, current in zip(normalized, normalized[1:]):
-        if current.rva < previous.end_rva:
+    owned = sorted(
+        (rva, size, spec)
+        for spec in normalized
+        for rva, size in spec.ranges
+    )
+    for previous, current in zip(owned, owned[1:]):
+        if current[0] < previous[0] + previous[1]:
             raise DirectControlFlowError(
-                f"selected functions {previous.name!r} and {current.name!r} overlap"
+                f"selected functions {previous[2].name!r} and {current[2].name!r} overlap"
             )
     return tuple(normalized)
 

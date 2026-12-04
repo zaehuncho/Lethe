@@ -117,6 +117,11 @@ class FunctionCandidate:
     native_call_count: int = 0
     module: str = ""
     aliases: tuple[str, ...] = ()
+    ranges: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        ranges = self.ranges or ((self.rva, self.size),)
+        object.__setattr__(self, "ranges", tuple(sorted(ranges)))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -147,6 +152,12 @@ class FunctionCandidate:
             "source": self.source,
             "unwind_flag_names": list(self.unwind_flag_names),
             "unwind_flags": self.unwind_flags,
+            **(
+                {"ranges": [
+                    {"rva": rva, "size": size} for rva, size in self.ranges
+                ]}
+                if len(self.ranges) > 1 else {}
+            ),
         }
 
 
@@ -186,7 +197,17 @@ class FunctionDiscoveryReport:
 
     def starter_selection_manifest(self) -> dict[str, Any]:
         functions = [
-            {"name": item.name, "rva": item.rva, "size": item.size}
+            {
+                "name": item.name,
+                "rva": item.rva,
+                "size": item.size,
+                **(
+                    {"ranges": [
+                        {"rva": rva, "size": size} for rva, size in item.ranges
+                    ]}
+                    if len(item.ranges) > 1 else {}
+                ),
+            }
             for item in self.candidates
             if (
                 item.exact_extent
@@ -224,6 +245,11 @@ class _Extent:
     unwind_info_rva: int = 0
     module: str = ""
     aliases: tuple[str, ...] = ()
+    ranges: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        ranges = self.ranges or ((self.rva, self.size),)
+        object.__setattr__(self, "ranges", tuple(sorted(ranges)))
 
 
 @dataclass(frozen=True)
@@ -973,6 +999,7 @@ def discover_functions(
             native_call_count=native_call_count,
             module=extent.module,
             aliases=extent.aliases,
+            ranges=extent.ranges,
         ))
 
     return FunctionDiscoveryReport(

@@ -282,6 +282,32 @@ def test_parsed_section_adapter_reads_only_explicit_records() -> None:
             ],
             "overlap",
         ),
+        (
+            [
+                plan.FunctionSpec(
+                    "chain", 0x1000, 8,
+                    ranges=((0x1000, 8), (0x1004, 8)),
+                ),
+            ],
+            "selected ranges overlap",
+        ),
+        (
+            [plan.FunctionSpec("chain", 0x1000, 8, ranges=((0x2000, 8),))],
+            "primary RVA/size is not one of its ranges",
+        ),
+        (
+            [
+                plan.FunctionSpec(
+                    "one", 0x1000, 8,
+                    ranges=((0x1000, 8), (0x2000, 8)),
+                ),
+                plan.FunctionSpec(
+                    "two", 0x3000, 8,
+                    ranges=((0x2004, 8), (0x3000, 8)),
+                ),
+            ],
+            "overlap",
+        ),
     ],
 )
 def test_spec_boundaries_reject(specs, message: str) -> None:
@@ -289,6 +315,38 @@ def test_spec_boundaries_reject(specs, message: str) -> None:
         plan.compile_virtualization_manifest(
             specs,
             _image(b"\xC3" * 32),
+            generated_text_rva=0x5000,
+            generated_data_rva=0x7000,
+        )
+
+
+def test_function_spec_normalizes_single_and_multi_range_plumbing() -> None:
+    single = plan.FunctionSpec("leaf", 0x1000, 0x20)
+    assert single.ranges == ((0x1000, 0x20),)
+    assert single.range_bounds == ((0x1000, 0x1020),)
+    assert single.code_size == 0x20
+    assert single.owns_rva(0x101F) and not single.owns_rva(0x1020)
+
+    multi = plan.FunctionSpec(
+        "chain", 0x1200, 0x30,
+        ranges=((0x2000, 0x18), (0x1200, 0x30)),
+    )
+    assert multi.ranges == ((0x1200, 0x30), (0x2000, 0x18))
+    assert multi.range_bounds == ((0x1200, 0x1230), (0x2000, 0x2018))
+    assert multi.code_size == 0x48
+    assert multi.owns_rva(0x2008) and not multi.owns_rva(0x1230)
+    assert plan._validate_specs([multi]) == (multi,)
+
+
+def test_multi_range_specs_are_safe_noop_rejections_until_lifter_support() -> None:
+    spec = plan.FunctionSpec(
+        "chain", 0x1000, 0x20,
+        ranges=((0x1000, 0x20), (0x2000, 0x10)),
+    )
+    with pytest.raises(plan.VirtualizationPlanError, match="multi-range lifting"):
+        plan.compile_virtualization_manifest(
+            [spec],
+            _image(b"\xC3" * 0x30),
             generated_text_rva=0x5000,
             generated_data_rva=0x7000,
         )

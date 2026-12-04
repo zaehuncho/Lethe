@@ -73,6 +73,69 @@ def test_virtualization_specs_accept_decimal_and_hex():
     ]
 
 
+def test_virtualization_spec_accepts_canonical_multi_range_encoding():
+    parsed = lethe._virtualization_spec(
+        "Chain:0x1200:0x40:0x1200+0x40,0x2000+0x18"
+    )
+    assert parsed == (
+        "Chain", 0x1200, 0x40,
+        ((0x1200, 0x40), (0x2000, 0x18)),
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Chain:0x1200:0x40:0x2000+0x18",
+        "Chain:0x1200:0x40:0x1200+0x40,0x1210+0x10",
+        "Chain:0x1200:0x40:0x1200+0x40,0x1200+0x40",
+        "Chain:0x1200:0x40:not-a-range",
+    ],
+)
+def test_virtualization_spec_rejects_invalid_multi_range_encoding(value):
+    with pytest.raises(SystemExit):
+        lethe.build_parser().parse_args([
+            "input.exe", "--virtualize-function", value,
+        ])
+
+
+def test_virtualization_cli_validation_detects_cross_function_fragment_overlap():
+    with pytest.raises(ValueError, match="overlapping --virtualize-function"):
+        lethe._validate_cli_virtualization_specs([
+            ("First", 0x1000, 0x20, ((0x1000, 0x20), (0x2000, 0x20))),
+            ("Second", 0x3000, 0x20, ((0x2010, 0x10), (0x3000, 0x20))),
+        ])
+
+
+def test_orchestrator_virtualization_spec_range_plumbing_is_canonical():
+    single = orchestrator.VirtualizationSpec("leaf", 0x1000, 0x20)
+    assert single.ranges == ((0x1000, 0x20),)
+    multi = orchestrator.VirtualizationSpec(
+        "chain", 0x1200, 0x30,
+        ranges=((0x2000, 0x18), (0x1200, 0x30)),
+    )
+    assert multi.ranges == ((0x1200, 0x30), (0x2000, 0x18))
+    assert orchestrator._validate_virtualization_specs((multi,)) == (multi,)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        orchestrator.VirtualizationSpec(
+            "overlap", 0x1200, 0x30,
+            ranges=((0x1200, 0x30), (0x1208, 0x10)),
+        ),
+        orchestrator.VirtualizationSpec(
+            "missing", 0x1200, 0x30,
+            ranges=((0x2000, 0x18),),
+        ),
+    ],
+)
+def test_orchestrator_virtualization_spec_rejects_invalid_ranges(spec):
+    with pytest.raises(ValueError, match="virtualization"):
+        orchestrator._validate_virtualization_specs((spec,))
+
+
 def test_virtualization_proof_options_accept_decimal_hex_and_colon_rationales():
     args = lethe.build_parser().parse_args([
         "input.exe",

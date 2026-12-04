@@ -78,6 +78,35 @@ def test_cli_names_are_unique_and_parse_with_the_packer_cli():
         assert parsed == (name, rva, 0x20)
 
 
+def test_selected_function_range_plumbing_serializes_only_when_multi_range():
+    single = selection.SelectedFunction(
+        name="Leaf", source_name="Leaf", rva=0x1000, size=0x20,
+        score=1, work_instructions=2, native_calls=0, internal_calls=0,
+        tail_exits=0, handler="-", program_bytes=10, envelope_bytes=16,
+    )
+    assert single.ranges == ((0x1000, 0x20),)
+    assert single.cli_spec() == "Leaf:0x1000:0x20"
+    assert "ranges" not in single.to_dict()
+
+    multi = selection.SelectedFunction(
+        name="Chain", source_name="Chain", rva=0x1200, size=0x30,
+        score=1, work_instructions=2, native_calls=0, internal_calls=0,
+        tail_exits=0, handler="-", program_bytes=10, envelope_bytes=16,
+        ranges=((0x2000, 0x18), (0x1200, 0x30)),
+    )
+    assert multi.ranges == ((0x1200, 0x30), (0x2000, 0x18))
+    assert multi.cli_spec() == (
+        "Chain:0x1200:0x30:0x1200+0x30,0x2000+0x18"
+    )
+    assert lethe._virtualization_spec(multi.cli_spec()) == (
+        "Chain", 0x1200, 0x30, multi.ranges,
+    )
+    assert multi.to_dict()["ranges"] == [
+        {"rva": 0x1200, "size": 0x30},
+        {"rva": 0x2000, "size": 0x18},
+    ]
+
+
 def test_tool_writes_json_and_argument_file(monkeypatch, tmp_path):
     input_path = tmp_path / "input.exe"
     input_path.write_bytes(b"input remains unchanged")
