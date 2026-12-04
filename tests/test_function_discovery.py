@@ -85,6 +85,24 @@ def test_exact_runtime_candidates_report_lift_rejection_and_handler_flags():
     assert all(item.indirect_target_closure_proven is False for item in report.candidates)
 
 
+def test_chained_runtime_fragments_are_one_liftable_candidate():
+    primary = _asm("mov eax, 1; jmp 0x1200", 0x1000)
+    cold = _asm("add eax, 2; ret", 0x1200)
+    parsed = _parsed([(0x1000, primary, 0), (0x1200, cold, 4)])
+    records = list(parsed.runtime_functions)
+    records[1].chain_parent = records[0]
+    records[0].chain_parent = None
+    parsed.runtime_functions = tuple(records)
+
+    report = discovery.discover_functions(parsed, exports=())
+
+    assert len(report.candidates) == 1
+    candidate = report.candidates[0]
+    assert candidate.ranges == ((0x1000, len(primary)), (0x1200, len(cold)))
+    assert candidate.liftable, candidate.rejection_reason
+    assert candidate.direct_control_proof_status == "passed"
+
+
 def test_export_without_pdata_is_bounded_plain_ret_heuristic():
     code = _asm("mov eax, 3; ret", 0x1000)
     parsed = _parsed([(0x1000, code, 0)])

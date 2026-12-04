@@ -338,18 +338,45 @@ def test_function_spec_normalizes_single_and_multi_range_plumbing() -> None:
     assert plan._validate_specs([multi]) == (multi,)
 
 
-def test_multi_range_specs_are_safe_noop_rejections_until_lifter_support() -> None:
-    spec = plan.FunctionSpec(
-        "chain", 0x1000, 0x20,
-        ranges=((0x1000, 0x20), (0x2000, 0x10)),
+def test_multi_range_chain_compiles_with_gap_preserving_fragment_tombstone() -> None:
+    primary = _asm("mov eax, 1; jmp 0x2000", rva=0x1000)
+    cold = _asm("add eax, 2; ret", rva=0x2000)
+    raw = bytearray(b"\xCC" * 0x2000)
+    raw[:len(primary)] = primary
+    raw[0x1000:0x1000 + len(cold)] = cold
+    reader = plan.SectionImage([
+        plan.SectionBytes(".text", 0x1000, len(raw), bytes(raw), _EXEC)
+    ])
+    parent = (0x1000, 0x1000 + len(primary), 0x6000)
+    child = (0x2000, 0x2000 + len(cold), 0x6010)
+    metadata = plan.SourceExceptionMetadata(
+        0x4000,
+        (
+            plan.SourceRuntimeFunction(*parent, 0),
+            plan.SourceRuntimeFunction(*child, 4, chain_parent=parent),
+        ),
     )
-    with pytest.raises(plan.VirtualizationPlanError, match="multi-range lifting"):
-        plan.compile_virtualization_manifest(
-            [spec],
-            _image(b"\xC3" * 0x30),
-            generated_text_rva=0x5000,
-            generated_data_rva=0x7000,
-        )
+    spec = plan.FunctionSpec(
+        "chain", 0x1000, len(primary),
+        ranges=((0x1000, len(primary)), (0x2000, len(cold))),
+    )
+
+    manifest = plan.compile_virtualization_manifest(
+        [spec], reader,
+        generated_text_rva=0x8000, generated_data_rva=0x10000,
+        source_exception_metadata=metadata,
+        require_source_exception_metadata=True,
+        source_policy=lambda *args: None,
+    )
+
+    function = manifest.functions[0]
+    assert function.target_ranges == spec.ranges
+    assert len(function.target_entry_patch.patch) == len(primary)
+    assert function.target_entry_patch.fragment_patches == (
+        plan.TargetFragmentPatch(0x2000, b"\xCC" * len(cold), len(cold)),
+    )
+    assert len(manifest.exception_table.retained) == 0
+    assert len(manifest.exception_table.removed) == 2
 
 
 def test_section_reader_rejects_nonexec_virtual_tail_crossing_and_overlap() -> None:
@@ -661,9 +688,9 @@ def test_source_policy_rejection_rejects_the_whole_function() -> None:
         )
 
 
-def test_source_policy_never_admits_chained_records() -> None:
+def test_chained_records_require_their_parent_inventory() -> None:
     raw = _leaf()
-    with pytest.raises(plan.FunctionRejected, match="CHAININFO"):
+    with pytest.raises(plan.VirtualizationPlanError, match="CHAININFO parent"):
         plan.compile_virtualization_manifest(
             [plan.FunctionSpec("leaf", 0x1000, len(raw))],
             _image(raw),

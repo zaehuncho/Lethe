@@ -211,13 +211,63 @@ def classify_unwind(read: Reader, unwind_info_rva: int,
     version = head[0] & 7
     flags = head[0] >> 3
     prolog = head[1]
+    current_rva = unwind_info_rva
+    if flags & UNW_FLAG_CHAININFO:
+        # A chained fragment carries no handler itself. Its UNWIND_INFO tail
+        # embeds the parent RUNTIME_FUNCTION; follow that bounded, acyclic
+        # chain and classify the terminal fragment's unwind data. Version 3
+        # has a different payload alignment and remains outside Tier 1.
+        seen = {unwind_info_rva}
+        current_rva = unwind_info_rva
+        for _depth in range(64):
+            if version not in (1, 2):
+                return HandlerVerdict(
+                    flags, "-", False,
+                    f"UNWIND_INFO version {version}", prolog,
+                )
+            if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER):
+                return HandlerVerdict(
+                    flags, "-", False,
+                    "CHAININFO fragment illegally carries a handler", prolog,
+                )
+            tail = current_rva + 4 + 2 * ((head[2] + 1) & ~1)
+            try:
+                _cbegin, _cend, parent_rva = struct.unpack(
+                    "<III", read(tail, 12)
+                )
+            except (ValueError, KeyError, IndexError, struct.error) as exc:
+                return HandlerVerdict(
+                    flags, "-", False,
+                    f"unreadable chained RUNTIME_FUNCTION: {exc}", prolog,
+                )
+            if not parent_rva or parent_rva & 3 or parent_rva in seen:
+                return HandlerVerdict(
+                    flags, "-", False,
+                    "malformed or cyclic chained RUNTIME_FUNCTION", prolog,
+                )
+            seen.add(parent_rva)
+            try:
+                head = bytes(read(parent_rva, 4))
+            except (ValueError, KeyError, IndexError) as exc:
+                return HandlerVerdict(
+                    flags, "-", False,
+                    f"unreadable chained UNWIND_INFO: {exc}", prolog,
+                )
+            current_rva = parent_rva
+            version = head[0] & 7
+            flags = head[0] >> 3
+            prolog = head[1]
+            if not flags & UNW_FLAG_CHAININFO:
+                break
+        else:
+            return HandlerVerdict(
+                flags, "-", False, "CHAININFO chain exceeds the depth bound", prolog
+            )
     if not flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO):
         return HandlerVerdict(flags, "none", True, "no language handler", prolog)
-    if flags & UNW_FLAG_CHAININFO:
-        return HandlerVerdict(flags, "-", False, "CHAININFO fragments are not supported", prolog)
     if version not in (1, 2):
         return HandlerVerdict(flags, "-", False, f"UNWIND_INFO version {version}", prolog)
-    tail = unwind_info_rva + 4 + 2 * ((head[2] + 1) & ~1)
+    tail = current_rva + 4 + 2 * ((head[2] + 1) & ~1)
     identifier = identifier or _Identifier(read, import_names)
     try:
         handler_rva, = struct.unpack("<I", read(tail, 4))

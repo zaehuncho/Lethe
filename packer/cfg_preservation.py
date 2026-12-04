@@ -274,8 +274,13 @@ def build_cfg_preservation_plan(parsed: Any, manifest: Any = None
     if manifest is not None:
         try:
             selected_extents = [
-                (function.target_rva, function.target_rva + function.target_size)
-                for function in manifest.functions]
+                (range_rva, range_rva + range_size)
+                for function in manifest.functions
+                for range_rva, range_size in getattr(
+                    function, "target_ranges",
+                    ((function.target_rva, function.target_size),),
+                )
+            ]
         except (AttributeError, TypeError) as exc:
             raise ValueError("virtualization manifest target extents are required") from exc
 

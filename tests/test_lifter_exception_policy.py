@@ -195,12 +195,31 @@ def test_unknown_handlers_chained_and_new_versions_are_rejected():
     verdict = image.classify(EH, 0x1F00, b"\0" * 8)     # zero bytes: unknown
     assert not verdict.accepted and verdict.handler.startswith("unknown@")
     verdict = image.classify(policy.UNW_FLAG_CHAININFO, 0, b"\0" * 12)
-    assert not verdict.accepted and "CHAININFO" in verdict.reason
+    assert not verdict.accepted and "chained RUNTIME_FUNCTION" in verdict.reason
     image.put(FUNCINFO, b"\x08")
     verdict = image.classify(UH, HANDLER_THUNK, struct.pack("<I", FUNCINFO), version=3)
     assert not verdict.accepted and "version 3" in verdict.reason
     verdict = image.classify(0, 0, b"")
     assert verdict.accepted and verdict.handler == "none"
+
+
+def test_chaininfo_walks_to_the_terminal_handler() -> None:
+    image = _Image()
+    image.put(FUNCINFO, b"\x08")
+    parent = UNWIND + 0x80
+    parent_info = bytes([1 | (EH << 3), 4, 1, 0]) + b"\x04\x42\0\0"
+    parent_info += struct.pack("<I", HANDLER_THUNK) + struct.pack("<I", FUNCINFO)
+    image.put(parent, parent_info)
+    child_info = bytes([1 | (policy.UNW_FLAG_CHAININFO << 3), 0, 1, 0])
+    child_info += b"\x04\x42\0\0" + struct.pack("<III", 0x2000, 0x2010, parent)
+    image.put(UNWIND, child_info)
+
+    verdict = policy.classify_unwind(image.read, UNWIND, NAMES)
+
+    assert verdict.accepted
+    assert verdict.handler == "__CxxFrameHandler4"
+    assert verdict.flags == EH
+    assert verdict.prolog_size == 4
 
 
 def test_handler_data_pointing_outside_the_image_is_rejected():

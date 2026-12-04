@@ -194,6 +194,14 @@ def _planner_exceptions(
                 end_rva=item.end_rva,
                 unwind_info_rva=item.unwind_info_rva,
                 unwind_flags=item.unwind_flags,
+                chain_parent=(
+                    (
+                        item.chain_parent.begin_rva,
+                        item.chain_parent.end_rva,
+                        item.chain_parent.unwind_info_rva,
+                    )
+                    if item.chain_parent is not None else None
+                ),
             )
             for item in records
         ),
@@ -618,6 +626,15 @@ def _validate_function_artifacts(
     expected_patch = b"\xE9" + struct.pack("<i", expected_displacement) + b"\xCC" * (
         function.target_size - plan.TARGET_ENTRY_PATCH_SIZE
     )
+    expected_fragments = tuple(
+        plan.TargetFragmentPatch(
+            patch_rva=range_rva,
+            patch=b"\xCC" * range_size,
+            original_extent_size=range_size,
+        )
+        for range_rva, range_size in function.target_ranges
+        if (range_rva, range_size) != (function.target_rva, function.target_size)
+    )
     if (
         patch.patch_rva != function.target_rva
         or patch.destination_rva != generated.rva
@@ -626,6 +643,7 @@ def _validate_function_artifacts(
         or patch.patch != expected_patch
         or patch.tombstone_policy != plan.TARGET_TOMBSTONE_POLICY
         or patch.external_entry_assumption != plan.EXTERNAL_ENTRY_ASSUMPTION
+        or patch.fragment_patches != expected_fragments
     ):
         raise _fail(f"function {function.name!r} target patch contract is invalid")
 
@@ -760,26 +778,48 @@ def _patch_selected_functions(
 ) -> None:
     reader = plan.SectionImage.from_parsed_sections(parsed.sections)
     for function in manifest.functions:
+        pieces = []
         try:
-            current = reader.read_file_backed_executable(
-                function.target_rva, function.target_size
-            )
+            for range_rva, range_size in function.target_ranges:
+                pieces.append(bytes(reader.read_file_backed_executable(
+                    range_rva, range_size
+                )))
         except plan.VirtualizationPlanError as exc:
             raise _fail(f"selected source extent became invalid: {exc}") from exc
+        current = b"".join(pieces)
         if hashlib.sha256(current).hexdigest() != function.original_sha256:
             raise _fail(
                 f"selected function {function.name!r} changed after manifest compilation"
             )
-        owner = next(
-            section
-            for section in parsed.sections
-            if section.rva <= function.target_rva
-            and function.target_rva + function.target_size <= section.rva + len(section.raw)
-        )
-        offset = function.target_rva - owner.rva
-        updated = bytearray(owner.raw)
-        updated[offset : offset + function.target_size] = function.target_entry_patch.patch
-        owner.raw = bytes(updated)
+        fragment_patches = {
+            item.patch_rva: item.patch
+            for item in function.target_entry_patch.fragment_patches
+        }
+        for range_rva, range_size in function.target_ranges:
+            if (range_rva, range_size) == (function.target_rva, function.target_size):
+                patch = function.target_entry_patch.patch
+            else:
+                patch = fragment_patches.get(range_rva)
+            if patch is None or len(patch) != range_size:
+                raise _fail(
+                    f"selected function {function.name!r} has an invalid fragment tombstone"
+                )
+            owner = next(
+                (
+                    section for section in parsed.sections
+                    if section.rva <= range_rva
+                    and range_rva + range_size <= section.rva + len(section.raw)
+                ),
+                None,
+            )
+            if owner is None:
+                raise _fail(
+                    f"selected function {function.name!r} fragment is not file-backed"
+                )
+            offset = range_rva - owner.rva
+            updated = bytearray(owner.raw)
+            updated[offset : offset + range_size] = patch
+            owner.raw = bytes(updated)
 
 
 def _canonical_relocation_blob(target_rvas: Iterable[int]) -> bytes:

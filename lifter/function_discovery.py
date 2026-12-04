@@ -123,6 +123,10 @@ class FunctionCandidate:
         ranges = self.ranges or ((self.rva, self.size),)
         object.__setattr__(self, "ranges", tuple(sorted(ranges)))
 
+    @property
+    def code_size(self) -> int:
+        return sum(size for _rva, size in self.ranges)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "aliases": list(self.aliases),
@@ -229,6 +233,7 @@ class _RuntimeRange:
     end: int
     unwind_flags: int
     unwind_info_rva: int = 0
+    chain_parent: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -328,8 +333,15 @@ def _runtime_ranges(parsed: Any, sections: Sequence[Any]) -> tuple[_RuntimeRange
         if begin < previous_end:
             raise FunctionDiscoveryError("runtime-function ranges overlap or are unsorted")
         _read_executable(sections, begin, end - begin, "runtime function")
+        parent = getattr(record, "chain_parent", None)
+        parent_identity = None
+        if parent is not None:
+            parent_identity = (
+                parent.begin_rva, parent.end_rva, parent.unwind_info_rva,
+            )
         result.append(_RuntimeRange(
-            begin, end, flags, int(getattr(record, "unwind_info_rva", 0) or 0)))
+            begin, end, flags, int(getattr(record, "unwind_info_rva", 0) or 0),
+            parent_identity))
         previous_end = end
     return tuple(result)
 
@@ -592,35 +604,49 @@ def _flag_names(flags: int) -> tuple[str, ...]:
 
 
 def _strict_decode(
-        code: bytes, rva: int
+        code: bytes, rva: int,
+        ranges: tuple[tuple[int, int], ...] | None = None,
 ) -> tuple[tuple[Any, ...], str | None, UnsupportedInstruction | None]:
-    instructions = tuple(Decoder(64, code, ip=rva))
-    if not instructions:
-        return (), "declared extent contains no instructions", None
-    cursor = rva
+    ranges = ranges or ((rva, len(code)),)
+    instructions = []
     starts = set()
-    for instruction in instructions:
-        if instruction.ip != cursor or instruction.code == 0 or instruction.len <= 0:
+    finals = []
+    offset = 0
+    for begin, size in ranges:
+        fragment = tuple(Decoder(64, code[offset:offset + size], ip=begin))
+        if not fragment:
+            return (), "declared extent contains no instructions", None
+        cursor = begin
+        for instruction in fragment:
+            if instruction.ip != cursor or instruction.code == 0 or instruction.len <= 0:
+                return (
+                    tuple(instructions),
+                    f"invalid instruction at RVA 0x{cursor:X}",
+                    UnsupportedInstruction(instruction.ip, str(instruction)),
+                )
+            starts.add(instruction.ip)
+            cursor += instruction.len
+        if cursor != begin + size:
             return (
-                instructions,
-                f"invalid instruction at RVA 0x{cursor:X}",
-                UnsupportedInstruction(instruction.ip, str(instruction)),
+                tuple(instructions),
+                f"decoder consumed 0x{cursor - begin:X} bytes, expected 0x{size:X}",
+                None,
             )
-        starts.add(instruction.ip)
-        cursor += instruction.len
-    if cursor != rva + len(code):
-        return (
-            instructions,
-            f"decoder consumed 0x{cursor - rva:X} bytes, expected 0x{len(code):X}",
-            None,
-        )
+        instructions.extend(fragment)
+        finals.append((begin + size, fragment[-1], fragment[-2] if len(fragment) > 1 else None))
+        offset += size
+    instructions = tuple(instructions)
+
+    def owned(target: int) -> bool:
+        return any(begin <= target < begin + size for begin, size in ranges)
     for instruction in instructions:
         if instruction.mnemonic == Mnemonic.JMP:
             # A top-level tail jump to another function (direct, or through
             # an image pointer slot): the lift proves the frame is torn down
             # and the direct-control proof requires an approved target.
             try:
-                if x64_lifter._tail_exit_kind(instruction, rva, rva + len(code)):
+                if x64_lifter._tail_exit_kind(
+                        instruction, rva, rva + len(code), contains=owned):
                     continue
             except x64_lifter.LiftUnsupported as exc:
                 return (
@@ -635,7 +661,7 @@ def _strict_decode(
                     UnsupportedInstruction(instruction.ip, str(instruction)),
                 )
             target = instruction.near_branch_target
-            if not rva <= target < rva + len(code):
+            if not owned(target):
                 # A tail jump to another function or a jump into a separate
                 # (chained) fragment of this one: the extent is not closed.
                 kind = "jump" if instruction.mnemonic == Mnemonic.JMP else "conditional jump"
@@ -652,20 +678,17 @@ def _strict_decode(
                     "not an instruction boundary",
                     UnsupportedInstruction(instruction.ip, str(instruction)),
                 )
-    final = instructions[-1]
-    previous = instructions[-2] if len(instructions) > 1 else None
-    # The extent must not fall off its end. A plain RET guarantees that, and so
-    # does a terminal unconditional near JMP: the loop above already proved its
-    # target is an instruction boundary inside this extent (the usual shape of a
-    # function whose epilogue is laid out before a loop or cold tail). An INT3
-    # right after a CALL is MSVC's no-return padding and lifts to a fail-fast.
-    if not x64_lifter.is_closed_terminator(final, previous):
-        return (
-            instructions,
-            "declared extent must end in a plain RET, an in-extent near JMP, "
-            "or INT3 padding after a CALL",
-            UnsupportedInstruction(final.ip, str(final)),
-        )
+    range_starts = {begin for begin, _size in ranges}
+    for end, final, previous in finals:
+        if end in range_starts:
+            continue
+        if not x64_lifter.is_closed_terminator(final, previous):
+            return (
+                instructions,
+                "declared extent must end in a plain RET, an in-extent near JMP, "
+                "or INT3 padding after a CALL",
+                UnsupportedInstruction(final.ip, str(final)),
+            )
     return instructions, None, None
 
 
@@ -701,15 +724,24 @@ def _lift_status(
     if extent.size < 5:
         return False, "function is too small for a five-byte near-JMP entry patch", None
     try:
-        code = _read_executable(sections, extent.rva, extent.size, "candidate")
+        code = b"".join(
+            _read_executable(sections, range_rva, range_size, "candidate")
+            for range_rva, range_size in extent.ranges
+        )
     except FunctionDiscoveryError as exc:
         return False, str(exc), None
-    _instructions, decode_error, decode_instruction = _strict_decode(code, extent.rva)
+    _instructions, decode_error, decode_instruction = _strict_decode(
+        code, extent.rva, extent.ranges
+    )
     if decode_error:
         return False, decode_error, decode_instruction
     try:
-        analysis = x64_lifter.analyze_internal_calls(code, base=extent.rva)
-        assembly = x64_lifter.lift_function(code, base=extent.rva, strict_frame=True)
+        analysis = x64_lifter.analyze_internal_calls(
+            code, base=extent.rva, ranges=extent.ranges
+        )
+        assembly = x64_lifter.lift_function(
+            code, base=extent.rva, strict_frame=True, ranges=extent.ranges
+        )
         daedalus_asm.assemble(assembly)
         if policy is not None:
             read, names, identifier = policy
@@ -837,16 +869,50 @@ def _build_extents(
         raise FunctionDiscoveryError("duplicate or ambiguous MSVC MAP binding")
     used_names: dict[str, int] = {}
     extents = []
+
+    def identity(record: _RuntimeRange) -> tuple[int, int, int]:
+        return (record.begin, record.end, record.unwind_info_rva)
+
+    by_identity = {identity(record): record for record in runtime}
+    if len(by_identity) != len(runtime):
+        raise FunctionDiscoveryError("duplicate runtime-function identity")
+    grouped: dict[tuple[int, int, int], list[_RuntimeRange]] = {}
     for record in runtime:
-        export = exports_by_rva.pop(record.begin, None)
-        mapped = maps_by_rva.get(record.begin)
+        current = record
+        seen = {identity(record)}
+        while current.unwind_flags & 0x4:  # UNW_FLAG_CHAININFO
+            parent = current.chain_parent
+            if parent is None or parent not in by_identity:
+                raise FunctionDiscoveryError(
+                    "runtime-function CHAININFO parent is missing")
+            if parent in seen:
+                raise FunctionDiscoveryError("runtime-function CHAININFO is cyclic")
+            seen.add(parent)
+            current = by_identity[parent]
+        grouped.setdefault(identity(current), []).append(record)
+
+    for terminal_id, members in sorted(
+            grouped.items(), key=lambda item: item[0][0]):
+        members = sorted(members, key=lambda item: item.begin)
+        primary = by_identity[terminal_id]
+        symbols = []
+        for member in members:
+            export = exports_by_rva.pop(member.begin, None)
+            mapped = maps_by_rva.get(member.begin)
+            if export is not None or mapped is not None:
+                symbols.append((member.begin, export, mapped))
+        if len(symbols) > 1:
+            raise FunctionDiscoveryError(
+                "ambiguous symbols across chained runtime-function fragments")
+        export = symbols[0][1] if symbols else None
+        mapped = symbols[0][2] if symbols else None
         mapped_names = (mapped.name, *mapped.aliases) if mapped else ()
         if export and mapped and export.name not in mapped_names:
             raise FunctionDiscoveryError(
-                f"ambiguous export/MAP names at RVA 0x{record.begin:X}: "
+                f"ambiguous export/MAP names at RVA 0x{symbols[0][0]:X}: "
                 + ", ".join(sorted((export.name, *mapped_names)))
             )
-        name = export.name if export else mapped.name if mapped else f"sub_{record.begin:08X}"
+        name = export.name if export else mapped.name if mapped else f"sub_{primary.begin:08X}"
         source_parts = []
         if export:
             source_parts.append("export")
@@ -854,11 +920,14 @@ def _build_extents(
             source_parts.append("map")
         source_parts.append("pdata")
         extents.append(_Extent(
-            name, "+".join(source_parts), record.begin, record.end - record.begin,
-            "runtime_function", True, False, record.unwind_flags,
-            unwind_info_rva=record.unwind_info_rva,
+            name, "+".join(source_parts), primary.begin, primary.end - primary.begin,
+            "runtime_function", True, False, primary.unwind_flags,
+            unwind_info_rva=primary.unwind_info_rva,
             module=mapped.module if mapped else "",
             aliases=tuple(alias for alias in mapped_names if alias != name),
+            ranges=tuple(
+                sorted((member.begin, member.end - member.begin) for member in members)
+            ),
         ))
 
     for symbol in exports_by_rva.values():
@@ -944,15 +1013,23 @@ def discover_functions(
         max_internal_call_depth = 0
         native_call_count = 0
         if liftable:
-            code = _read_executable(sections, extent.rva, extent.size, "candidate")
-            call_analysis = x64_lifter.analyze_internal_calls(code, base=extent.rva)
+            code = b"".join(
+                _read_executable(sections, range_rva, range_size, "candidate")
+                for range_rva, range_size in extent.ranges
+            )
+            call_analysis = x64_lifter.analyze_internal_calls(
+                code, base=extent.rva, ranges=extent.ranges
+            )
             internal_call_count = len(call_analysis.internal_call_rvas)
             max_internal_call_depth = call_analysis.max_call_depth
             native_call_count = len(call_analysis.external_calls)
         candidate_gaps = global_gaps
         if extent.heuristic:
             candidate_gaps = _coverage_gaps(
-                sections, (*runtime_pairs, (extent.rva, extent.rva + extent.size))
+                sections, (
+                    *runtime_pairs,
+                    *((begin, begin + size) for begin, size in extent.ranges),
+                )
             )
         control_reason = None
         control_status = "not_run" if extent.size == 0 else "passed"
@@ -960,13 +1037,18 @@ def discover_functions(
             control_status = "rejected"
             control_reason = "global direct-control analysis rejected: " + direct_error
         elif extent.size:
-            end = extent.rva + extent.size
-            lo = bisect.bisect_right(target_keys, extent.rva)
-            hi = bisect.bisect_left(target_keys, end)
-            # Same answer as the original first-match scan: the lowest-index
-            # transfer that enters this candidate from outside it.
-            entering = [idx for _, idx in indexed_targets[lo:hi]
-                        if not extent.rva <= direct_transfers[idx].source_rva < end]
+            entering = []
+            for range_rva, range_size in extent.ranges:
+                end = range_rva + range_size
+                lo = bisect.bisect_right(target_keys, range_rva)
+                hi = bisect.bisect_left(target_keys, end)
+                entering.extend(
+                    idx for _, idx in indexed_targets[lo:hi]
+                    if not any(
+                        begin <= direct_transfers[idx].source_rva < begin + size
+                        for begin, size in extent.ranges
+                    )
+                )
             if entering:
                 transfer = direct_transfers[min(entering)]
                 control_status = "rejected"

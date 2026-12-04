@@ -338,6 +338,24 @@ class RelocationRequirement:
 
 
 @dataclass(frozen=True)
+class TargetFragmentPatch:
+    """INT3 tombstone for one non-primary fragment; gaps are never touched."""
+
+    patch_rva: int
+    patch: bytes
+    original_extent_size: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "patch_rva": self.patch_rva,
+            "patch_size": len(self.patch),
+            "patch_hex": self.patch.hex(),
+            "patch_sha256": hashlib.sha256(self.patch).hexdigest(),
+            "original_extent_size": self.original_extent_size,
+        }
+
+
+@dataclass(frozen=True)
 class TargetEntryPatch:
     patch_rva: int
     destination_rva: int
@@ -346,9 +364,10 @@ class TargetEntryPatch:
     original_extent_size: int
     external_entry_assumption: str = EXTERNAL_ENTRY_ASSUMPTION
     tombstone_policy: str = TARGET_TOMBSTONE_POLICY
+    fragment_patches: tuple[TargetFragmentPatch, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        encoded = {
             "patch_rva": self.patch_rva,
             "destination_rva": self.destination_rva,
             "displacement": self.displacement,
@@ -359,6 +378,11 @@ class TargetEntryPatch:
             "external_entry_assumption": self.external_entry_assumption,
             "tombstone_policy": self.tombstone_policy,
         }
+        if self.fragment_patches:
+            encoded["fragment_patches"] = [
+                fragment.to_dict() for fragment in self.fragment_patches
+            ]
+        return encoded
 
 
 @dataclass(frozen=True, order=True)
@@ -377,6 +401,11 @@ class SourceRuntimeFunction:
     end_rva: int
     unwind_info_rva: int
     unwind_flags: int = 0
+    chain_parent: tuple[int, int, int] | None = None
+
+    @property
+    def identity(self) -> tuple[int, int, int]:
+        return (self.begin_rva, self.end_rva, self.unwind_info_rva)
 
 
 @dataclass(frozen=True)
@@ -507,9 +536,14 @@ class VirtualizedFunction:
     capabilities: dict[str, bool]
     internal_call_rvas: tuple[int, ...]
     max_internal_call_depth: int
+    target_ranges: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        ranges = self.target_ranges or ((self.target_rva, self.target_size),)
+        object.__setattr__(self, "target_ranges", tuple(sorted(ranges)))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        encoded = {
             "name": self.name,
             "target_rva": self.target_rva,
             "target_size": self.target_size,
@@ -540,6 +574,11 @@ class VirtualizedFunction:
             "internal_call_rvas": list(self.internal_call_rvas),
             "max_internal_call_depth": self.max_internal_call_depth,
         }
+        if len(self.target_ranges) > 1:
+            encoded["target_ranges"] = [
+                {"rva": rva, "size": size} for rva, size in self.target_ranges
+            ]
+        return encoded
 
 
 @dataclass(frozen=True)
@@ -787,6 +826,12 @@ def _validate_source_exceptions(
 
     retained = []
     removed = []
+    selected_by_spec: dict[str, list[SourceRuntimeFunction]] = {
+        spec.name: [] for spec in specs
+    }
+    exact_range_records: dict[str, set[tuple[int, int]]] = {
+        spec.name: set() for spec in specs
+    }
     previous: SourceRuntimeFunction | None = None
     for index, record in enumerate(metadata.records):
         if not isinstance(record, SourceRuntimeFunction):
@@ -838,30 +883,92 @@ def _validate_source_exceptions(
             source_record_rva=source_record_rva,
         )
         selected = None
+        exact_range = None
         for spec in specs:
-            if record.begin_rva < spec.rva + spec.size and spec.rva < record.end_rva:
-                selected = spec
+            for range_rva, range_size in spec.ranges:
+                if record.begin_rva < range_rva + range_size and range_rva < record.end_rva:
+                    selected = spec
+                    if (record.begin_rva, record.end_rva) == (
+                            range_rva, range_rva + range_size):
+                        exact_range = (range_rva, range_size)
+                    break
+            if selected is not None:
                 break
         if selected is None:
             retained.append(planned)
             continue
-        if (
-            record.begin_rva != selected.rva
-            or record.end_rva != selected.rva + selected.size
-        ):
+        if exact_range is None:
             raise FunctionRejected(
                 selected,
                 "source runtime-function only partially matches the selected extent",
             )
-        if record.unwind_flags and (
-            not allow_handlers or record.unwind_flags & UNW_FLAG_CHAININFO
-        ):
+        if record.unwind_flags and not allow_handlers:
             raise FunctionRejected(
                 selected,
                 "source runtime-function uses unsupported unwind flags "
                 + _unwind_flag_names(record.unwind_flags),
             )
+        selected_by_spec[selected.name].append(record)
+        exact_range_records[selected.name].add(exact_range)
         removed.append(replace(planned, function_name=selected.name))
+
+    by_identity = {record.identity: record for record in metadata.records}
+    if len(by_identity) != len(metadata.records):
+        raise VirtualizationPlanError("duplicate source runtime-function identity")
+    terminal_by_identity = {}
+    children_by_terminal: dict[tuple[int, int, int], list[tuple[int, int, int]]] = {}
+    for record in metadata.records:
+        identity = record.identity
+        seen = set()
+        current = record
+        while current.unwind_flags & UNW_FLAG_CHAININFO:
+            parent = current.chain_parent
+            if parent is None or parent not in by_identity:
+                raise VirtualizationPlanError(
+                    "source CHAININFO parent is missing from the runtime-function inventory"
+                )
+            if parent in seen or parent == identity:
+                raise VirtualizationPlanError("source CHAININFO linkage is cyclic")
+            seen.add(parent)
+            current = by_identity[parent]
+        terminal = current.identity
+        terminal_by_identity[identity] = terminal
+        children_by_terminal.setdefault(terminal, []).append(identity)
+
+    specs_by_name = {spec.name: spec for spec in specs}
+    for name, records in selected_by_spec.items():
+        spec = specs_by_name[name]
+        if len(spec.ranges) > 1:
+            missing_exact = set(spec.ranges) - exact_range_records[name]
+            if missing_exact:
+                rva, _size = sorted(missing_exact)[0]
+                raise FunctionRejected(
+                    spec,
+                    "multi-range selection requires every fragment to match an "
+                    f"exact source RUNTIME_FUNCTION (missing RVA 0x{rva:X})",
+                )
+        if not records:
+            continue
+        terminals = {terminal_by_identity[record.identity] for record in records}
+        if len(terminals) != 1:
+            raise FunctionRejected(
+                spec, "selected ranges mix independent exception/unwind chains"
+            )
+        terminal = next(iter(terminals))
+        required = set(children_by_terminal.get(terminal, ()))
+        present = {record.identity for record in records}
+        if required != present:
+            raise FunctionRejected(
+                spec,
+                "CHAININFO fragments must be selected and retained as one whole chain",
+            )
+        terminal_record = by_identity[terminal]
+        if ((terminal_record.begin_rva, terminal_record.end_rva)
+                != (spec.rva, spec.rva + spec.size)):
+            raise FunctionRejected(
+                spec,
+                "the primary selected range must be the terminal CHAININFO fragment",
+            )
     return tuple(retained), tuple(removed)
 
 
@@ -947,29 +1054,40 @@ def _allocate_exception_table(
 
 
 def _decode_exact(spec: FunctionSpec, code: bytes):
-    decoder = Decoder(64, code, ip=spec.rva)
-    instructions = list(decoder)
-    if not instructions:
-        raise FunctionRejected(spec, "declared extent contains no instructions")
-    cursor = spec.rva
+    instructions = []
     starts = set()
-    for instruction in instructions:
-        if instruction.ip != cursor or instruction.code == 0 or instruction.len <= 0:
-            raise FunctionRejected(spec, f"invalid instruction at RVA 0x{cursor:X}")
-        starts.add(instruction.ip)
-        cursor += instruction.len
-    if cursor != spec.rva + spec.size:
-        raise FunctionRejected(
-            spec,
-            f"decoder consumed 0x{cursor - spec.rva:X} bytes, expected 0x{spec.size:X}",
-        )
+    fragment_finals = []
+    offset = 0
+    for range_rva, range_size in spec.ranges:
+        fragment_code = code[offset:offset + range_size]
+        fragment = list(Decoder(64, fragment_code, ip=range_rva))
+        if not fragment:
+            raise FunctionRejected(spec, "declared extent contains no instructions")
+        cursor = range_rva
+        for instruction in fragment:
+            if instruction.ip != cursor or instruction.code == 0 or instruction.len <= 0:
+                raise FunctionRejected(spec, f"invalid instruction at RVA 0x{cursor:X}")
+            starts.add(instruction.ip)
+            cursor += instruction.len
+        if cursor != range_rva + range_size:
+            raise FunctionRejected(
+                spec,
+                f"decoder consumed 0x{cursor - range_rva:X} bytes, expected 0x{range_size:X}",
+            )
+        instructions.extend(fragment)
+        fragment_finals.append((range_rva + range_size, fragment[-1],
+                                fragment[-2] if len(fragment) > 1 else None))
+        offset += range_size
+    if offset != len(code):
+        raise FunctionRejected(spec, "range layout sizes do not match the selected bytes")
     for instruction in instructions:
         if instruction.mnemonic == Mnemonic.JMP:
             # Top-level tail exit (validated by the lift and by the
             # direct-control proof's tail-exit approvals).
             try:
                 if x64_lifter._tail_exit_kind(
-                        instruction, spec.rva, spec.rva + spec.size):
+                        instruction, spec.rva, spec.primary_end_rva,
+                        contains=spec.owns_rva):
                     continue
             except x64_lifter.LiftUnsupported as exc:
                 raise FunctionRejected(spec, str(exc)) from exc
@@ -977,7 +1095,7 @@ def _decode_exact(spec: FunctionSpec, code: bytes):
             if instruction.op_kind(0) != OpKind.NEAR_BRANCH64:
                 raise FunctionRejected(spec, "indirect or non-near branch")
             target = instruction.near_branch_target
-            if not spec.rva <= target < spec.rva + spec.size:
+            if not spec.owns_rva(target):
                 kind = "jump" if instruction.mnemonic == Mnemonic.JMP else "conditional jump"
                 raise FunctionRejected(
                     spec,
@@ -989,17 +1107,21 @@ def _decode_exact(spec: FunctionSpec, code: bytes):
                     spec,
                     f"branch target RVA 0x{target:X} is not an instruction boundary",
                 )
-    final = instructions[-1]
-    previous = instructions[-2] if len(instructions) > 1 else None
-    # No fall-through off the extent: a plain RET, a terminal unconditional
-    # near JMP whose in-extent instruction-boundary target was proven above, or
-    # INT3 padding right after a CALL (lifted as a fail-fast HALT).
-    if not x64_lifter.is_closed_terminator(final, previous):
-        raise FunctionRejected(
-            spec,
-            "declared extent must end in a plain RET, an in-extent near JMP, "
-            "or INT3 padding after a CALL",
-        )
+    range_starts = {rva for rva, _size in spec.ranges}
+    for range_end, final, previous in fragment_finals:
+        if range_end in range_starts:
+            # Adjacent runtime records remain physically contiguous; falling
+            # through that boundary is ordinary intra-function control flow.
+            continue
+        # No fall-through off a non-adjacent fragment: a plain RET, a terminal
+        # unconditional near JMP whose in-extent target was proven above, or
+        # padding lifted as a fail-fast HALT.
+        if not x64_lifter.is_closed_terminator(final, previous):
+            raise FunctionRejected(
+                spec,
+                "declared extent must end in a plain RET, an in-extent near JMP, "
+                "or INT3 padding after a CALL",
+            )
     return instructions
 
 
@@ -1013,22 +1135,29 @@ def _compile_one(
     mutate_level: int = 0,
     mutate_master: bytes | None = None,
 ) -> _Compiled:
+    pieces = []
     try:
-        original = bytes(reader.read_file_backed_executable(spec.rva, spec.size))
+        for range_rva, range_size in spec.ranges:
+            pieces.append(bytes(
+                reader.read_file_backed_executable(range_rva, range_size)
+            ))
     except FunctionRejected:
         raise
     except (TypeError, ValueError, VirtualizationPlanError) as exc:
         raise FunctionRejected(spec, str(exc)) from exc
-    if len(original) != spec.size:
+    original = b"".join(pieces)
+    if len(original) != spec.code_size:
         raise FunctionRejected(
             spec,
-            f"strict reader returned {len(original)} bytes, expected {spec.size}",
+            f"strict reader returned {len(original)} bytes, expected {spec.code_size}",
         )
     _decode_exact(spec, original)
     try:
-        call_analysis = x64_lifter.analyze_internal_calls(original, base=spec.rva)
+        call_analysis = x64_lifter.analyze_internal_calls(
+            original, base=spec.rva, ranges=spec.ranges
+        )
         assembly = x64_lifter.lift_function(
-            original, base=spec.rva, strict_frame=True
+            original, base=spec.rva, strict_frame=True, ranges=spec.ranges
         )
         # OPTIONAL, DEFAULT-OFF metamorphic mutation of the lifted .vasm between
         # lift and assembly. At mutate_level 0 (the default) the lifter/oracle
@@ -1123,11 +1252,6 @@ def compile_virtualization_manifest(
     native calls; without it every source record with unwind flags is rejected.
     """
     ordered = _validate_specs(specs)
-    for spec in ordered:
-        if len(spec.ranges) != 1:
-            raise VirtualizationPlanError(
-                f"function {spec.name!r} multi-range lifting is not implemented"
-            )
     supplied_opcode_table = opcode_table
     if opcode_table is None:
         opcode_table = OpcodeTable.canonical()
@@ -1257,9 +1381,12 @@ def compile_virtualization_manifest(
                     "native call-outs require complete source exception metadata"
                 )
             native_call_targets = set()
+        native_call_names = {
+            item.spec.name for item in compiled if item.spec.rva in native_call_targets
+        }
         kept = tuple(
             record for record in removed_runtime_functions
-            if record.begin_rva in native_call_targets
+            if record.function_name in native_call_names
         )
         # A function without a source record is a leaf natively too: the
         # unwinder takes its return address from [RSP] at a presented fault,
@@ -1348,6 +1475,15 @@ def compile_virtualization_manifest(
                 + b"\xCC" * (item.spec.size - TARGET_ENTRY_PATCH_SIZE)
             ),
             original_extent_size=item.spec.size,
+            fragment_patches=tuple(
+                TargetFragmentPatch(
+                    patch_rva=range_rva,
+                    patch=b"\xCC" * range_size,
+                    original_extent_size=range_size,
+                )
+                for range_rva, range_size in item.spec.ranges
+                if (range_rva, range_size) != (item.spec.rva, item.spec.size)
+            ),
         )
         if runtime_common_rva is not None:
             common_displacement = runtime_common_rva - (
@@ -1491,6 +1627,7 @@ def compile_virtualization_manifest(
                 capabilities=capabilities,
                 internal_call_rvas=item.call_analysis.internal_call_rvas,
                 max_internal_call_depth=item.call_analysis.max_call_depth,
+                target_ranges=item.spec.ranges,
             )
         )
 

@@ -339,10 +339,17 @@ class _Profile:
 
 
 def _profile(candidate, sections, read, names, identifier, records) -> _Profile:
-    code = function_discovery._read_executable(
-        sections, candidate.rva, candidate.size, candidate.name)
-    instructions = tuple(Decoder(64, code, ip=candidate.rva))
-    analysis = x64_lifter.analyze_internal_calls(code, base=candidate.rva)
+    code = b"".join(
+        function_discovery._read_executable(
+            sections, range_rva, range_size, candidate.name)
+        for range_rva, range_size in candidate.ranges
+    )
+    instructions, _ranges = x64_lifter._decode_exact_ranges(
+        code, candidate.rva, candidate.ranges
+    )
+    analysis = x64_lifter.analyze_internal_calls(
+        code, base=candidate.rva, ranges=candidate.ranges
+    )
     dead = set(analysis.dead_rvas)
     live = [ins for ins in instructions if ins.ip not in dead]
     work = sum(1 for ins in live if not is_plumbing(ins))
@@ -350,7 +357,10 @@ def _profile(candidate, sections, read, names, identifier, records) -> _Profile:
                  + len(analysis.tail_exits))
     wrapper = work == 0 and transfers <= 1
     program = daedalus_asm.assemble(
-        x64_lifter.lift_function(code, base=candidate.rva, strict_frame=True))
+        x64_lifter.lift_function(
+            code, base=candidate.rva, strict_frame=True,
+            ranges=candidate.ranges,
+        ))
     handler = "none"
     record = records.get(candidate.rva)
     if candidate.unwind_flags and record is not None:
@@ -546,7 +556,7 @@ def select_functions(parsed: Any, *, options: SelectionOptions = SelectionOption
                 if covered >= required_coverage and not forced:
                     break
                 chosen.append(entry)
-                covered += target.measure(1, profile.candidate.size)
+                covered += target.measure(1, profile.candidate.code_size)
         used: set[str] = set()
         specs = []
         by_rva = {}
