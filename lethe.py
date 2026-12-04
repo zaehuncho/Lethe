@@ -228,6 +228,21 @@ def build_parser() -> argparse.ArgumentParser:
         help=("explicitly acknowledge the unsupported DLL loader-lock path; "
               "never use for a release build"),
     )
+    export_group = parser.add_mutually_exclusive_group()
+    export_group.add_argument(
+        "--dll-export-name",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help=("for DLLs, retain only these exact named exports (repeatable); "
+              "other exports remain available by ordinal"),
+    )
+    export_group.add_argument(
+        "--dll-export-ordinal-only",
+        action="store_true",
+        help=("for DLLs, remove all export-name strings while preserving the "
+              "ordinal address table"),
+    )
     parser.add_argument(
         "--anti-debug",
         choices=("on", "off"),
@@ -244,6 +259,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=("opt in to irreversible EXE process mitigations and restricted "
               "default DLL search directories"),
+    )
+    parser.add_argument(
+        "--tamper-monitor",
+        action="store_true",
+        help=("EXPERIMENTAL opt-in runtime tamper monitor: a background worker "
+              "periodically re-runs the anti-debug battery plus code/VM-page "
+              "integrity checks and fails closed on tamper (EXE-only, off until "
+              "acceptance-tested)"),
     )
     parser.add_argument(
         "--level",
@@ -336,6 +359,25 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help=("strict canonical source-bound selection manifest emitted by "
               "tools/virtualization_report.py"),
+    )
+    parser.add_argument(
+        "--virtualization-native-import-contract",
+        default=None,
+        metavar="PATH",
+        help=("exact-source, exact-dependency contract for narrowly proven "
+              "normal-import leaf calls"),
+    )
+    parser.add_argument(
+        "--virtualization-pdb", metavar="PATH", default=None,
+        help="exact source PDB for RSDS-bound executable coverage proof",
+    )
+    parser.add_argument(
+        "--virtualization-dia-helper", metavar="PATH", default=None,
+        help="tracked pdb_function_dump.exe DIA inventory helper",
+    )
+    parser.add_argument(
+        "--virtualization-msdia", metavar="PATH", default=None,
+        help="DIA runtime DLL used by the inventory helper",
     )
     parser.add_argument(
         "--enable-experimental-virtualization",
@@ -450,6 +492,12 @@ def main(
         return EXIT_USAGE
     has_virtualization_selection = bool(
         args.virtualize_function or args.virtualization_selection_manifest)
+    if args.virtualization_native_import_contract and (
+            not args.virtualize_function or args.virtualization_selection_manifest):
+        print("error: --virtualization-native-import-contract requires explicit "
+              "--virtualize-function selections and cannot be combined with a "
+              "selection manifest", file=sys.stderr)
+        return EXIT_USAGE
     if has_virtualization_selection and not args.enable_experimental_virtualization:
         print("error: selected-function virtualization requires "
               "--enable-experimental-virtualization", file=sys.stderr)
@@ -462,6 +510,21 @@ def main(
     if has_virtualization_selection and not args.stub_path:
         print("error: selected-function virtualization requires an explicit fresh "
               "--stub-path", file=sys.stderr)
+        return EXIT_USAGE
+    pdb_coverage_args = (
+        args.virtualization_pdb,
+        args.virtualization_dia_helper,
+        args.virtualization_msdia,
+    )
+    if any(item is not None for item in pdb_coverage_args) and (
+            not all(pdb_coverage_args)
+            or not args.virtualize_function
+            or args.virtualization_selection_manifest
+            or args.virtualization_gap):
+        print("error: PDB coverage requires --virtualization-pdb, "
+              "--virtualization-dia-helper, --virtualization-msdia, explicit "
+              "--virtualize-function, and no manual gap or selection manifest",
+              file=sys.stderr)
         return EXIT_USAGE
     if args.virtualization_selection_manifest and (
             args.virtualize_function or args.virtualization_gap
@@ -509,9 +572,14 @@ def main(
         anti_debug=(args.anti_debug == "on"),
         memory_guard=args.memory_guard,
         process_hardening=args.process_hardening,
+        tamper_monitor=args.tamper_monitor,
         compression_level=args.level,
         output_path=output_path,
         is_dll=(True if args.dll else None),  # None => auto-detect from the header
+        dll_export_name_allowlist=(
+            tuple(args.dll_export_name) if args.dll_export_name is not None
+            else (() if args.dll_export_ordinal_only else None)
+        ),
         server_shard=args.server_shard,
         shard_url=args.shard_url,
         shard_auth=(args.shard_auth or os.environ.get("LETHE_SHARD_AUTH")),
@@ -525,6 +593,11 @@ def main(
         stub_path=args.stub_path,
         virtualization_selection_manifest=(
             args.virtualization_selection_manifest),
+        virtualization_native_import_contract_path=(
+            args.virtualization_native_import_contract),
+        virtualization_pdb_path=args.virtualization_pdb,
+        virtualization_dia_helper_path=args.virtualization_dia_helper,
+        virtualization_msdia_path=args.virtualization_msdia,
         virtualization_specs=tuple(
             VirtualizationSpec(name, rva, size)
             for name, rva, size in virtualization_specs

@@ -100,9 +100,13 @@ class PackOptions:
     anti_debug: bool = False
     memory_guard: bool = False          # opt-in; AV-test first (see plan §8)
     process_hardening: bool = False     # opt-in irreversible EXE process policy
+    tamper_monitor: bool = False        # opt-in EXE-only runtime tamper monitor
     compression_level: int = 9
     output_path: Optional[str] = None   # default: <input>.packed<ext>
     is_dll: Optional[bool] = None       # None => auto-detect from the PE header
+    # None preserves the complete source export-name table; () keeps ordinal
+    # exports only; otherwise only these exact named DLL exports remain visible.
+    dll_export_name_allowlist: Optional[tuple[str, ...]] = None
     server_shard: bool = False          # Tier 3: XOR a server-held shard into the key
     shard_url: Optional[str] = None     # experimental shard gate base URL
     shard_auth: Optional[str] = None    # Bearer token for shard upload
@@ -123,7 +127,15 @@ class PackOptions:
     acknowledge_unproven_indirect_targets: bool = False
     # Internal harness capability. The public CLI never exposes or derives it.
     _allow_unverified_stub_for_tests: bool = False
+    # Internal promotion-only capability for a pre-runtime, source-bound stub.
+    # It is distinct from the test-only raw-stub escape hatch above.
+    _promotion_runtime_capability_path: Optional[str] = None
+    _promotion_runtime_capability_nonce: Optional[str] = None
     virtualization_selection_manifest: Optional[str] = None
+    virtualization_pdb_path: Optional[str] = None
+    virtualization_dia_helper_path: Optional[str] = None
+    virtualization_msdia_path: Optional[str] = None
+    virtualization_native_import_contract_path: Optional[str] = None
 
 
 @dataclass
@@ -311,15 +323,26 @@ def _same_file_or_path(left: str, right: str) -> bool:
 
 
 def detect_is_dll(input_path: str) -> bool:
-    """Auto-detect EXE vs DLL straight from the COFF Characteristics field."""
+    """Classify a bounded PE header; leave full image validation to the parser."""
     with open(input_path, "rb") as f:
-        f.seek(0x3C)
-        (e_lfanew,) = struct.unpack("<I", f.read(4))
+        dos_header = f.read(0x40)
+        if len(dos_header) != 0x40:
+            raise ValueError(f"{input_path} is not a valid PE (truncated DOS header)")
+        if dos_header[:2] != b"MZ":
+            raise ValueError(f"{input_path} is not a valid PE (no DOS signature)")
+        (e_lfanew,) = struct.unpack_from("<I", dos_header, 0x3C)
+        if e_lfanew < 0x40:
+            raise ValueError(f"{input_path} is not a valid PE (PE header overlaps DOS header)")
+        # Four signature bytes plus the complete twenty-byte COFF header.
+        if e_lfanew > os.fstat(f.fileno()).st_size - 24:
+            raise ValueError(f"{input_path} is not a valid PE (truncated PE/COFF header)")
         f.seek(e_lfanew)
-        if f.read(4) != b"PE\x00\x00":
+        pe_header = f.read(24)
+        if len(pe_header) != 24:
+            raise ValueError(f"{input_path} is not a valid PE (truncated PE/COFF header)")
+        if pe_header[:4] != b"PE\x00\x00":
             raise ValueError(f"{input_path} is not a valid PE (no PE signature)")
-        f.seek(e_lfanew + 4 + 18)        # file header + offset of Characteristics
-        (characteristics,) = struct.unpack("<H", f.read(2))
+        (characteristics,) = struct.unpack_from("<H", pe_header, 22)
     return bool(characteristics & _IMAGE_FILE_DLL)
 
 
@@ -548,10 +571,310 @@ def _validate_virtualization_controls(
     return tuple(sorted(normalized_gaps)), tuple(sorted(normalized_tails))
 
 
+def _bind_verified_tail_exit_specs(
+    parsed,
+    specs,
+    *,
+    tail_policy,
+    proof,
+    direct_control_flow,
+    virtualization_plan,
+):
+    """Attach tail metadata only after a consumed source-flow proof.
+
+    A :class:`TailExitApproval` is intentionally only a review request.  It
+    becomes a planner-visible ``TailExitSpec`` here only after the direct-flow
+    analyzer has reported the exact reachable edge as consumed.  The derived
+    identity also binds the native destination to one unchanged, retained PDATA
+    record and its exact file-backed executable bytes.  This keeps raw caller
+    requests from becoming tail exits merely by reaching materialization.
+
+    Normal RET-ending selections have no tail approvals and retain their exact
+    historical ``FunctionSpec`` objects.
+    """
+
+    if type(specs) is not tuple:
+        raise ValueError("virtualization function specs must be an immutable tuple")
+    if any(type(spec) is not virtualization_plan.FunctionSpec for spec in specs):
+        raise ValueError("virtualization function specs are malformed")
+    if any(spec.tail_exit is not None for spec in specs):
+        raise ValueError(
+            "terminal tail exits must be derived from a consumed "
+            "direct-control proof"
+        )
+    if type(tail_policy) is not direct_control_flow.TailExitPolicy:
+        raise ValueError("terminal tail exits require a direct-flow tail policy")
+    approvals = tail_policy.approvals
+    if type(approvals) is not tuple:
+        raise ValueError("terminal tail policy approvals are malformed")
+    if not approvals:
+        return specs
+    if type(proof) is not direct_control_flow.DirectControlFlowProof:
+        raise ValueError(
+            "terminal tail exits require a completed direct-control proof"
+        )
+    if (
+        proof.version != direct_control_flow.PROOF_VERSION
+        or proof.direct_reference_gate_passed is not True
+    ):
+        raise ValueError(
+            "terminal tail exits require a production-valid direct-control proof"
+        )
+
+    specs_by_rva = {spec.rva: spec for spec in specs}
+    if len(specs_by_rva) != len(specs):
+        raise ValueError("virtualization function specs have duplicate RVAs")
+    policy_set = set(approvals)
+    if len(policy_set) != len(approvals):
+        raise ValueError("terminal tail policy approvals are duplicated")
+    if any(type(item) is not direct_control_flow.TailExitApproval
+           for item in approvals):
+        raise ValueError("terminal tail policy approvals are malformed")
+
+    # Bind the proof to the same selected identities before looking at any tail
+    # edge.  This is deliberately stricter than a matching source RVA alone:
+    # a proof over a trimmed body or another source name cannot authorize this
+    # materialization request.
+    selected = proof.selected_functions
+    if type(selected) is not tuple:
+        raise ValueError("direct-control proof selected-function inventory is malformed")
+    expected_selected = {
+        (spec.name, spec.rva, spec.size, spec.body_size)
+        for spec in specs
+    }
+    observed_selected = set()
+    for item in selected:
+        if type(item) is not direct_control_flow.SelectedFunctionRange:
+            raise ValueError("direct-control proof selected-function entry is malformed")
+        identity = (item.name, item.rva, item.size, item.body_size)
+        if identity not in expected_selected or identity in observed_selected:
+            raise ValueError("direct-control proof selected functions differ from request")
+        observed_selected.add(identity)
+    if observed_selected != expected_selected:
+        raise ValueError("direct-control proof selected functions differ from request")
+
+    flows = proof.selected_flows
+    if type(flows) is not tuple:
+        raise ValueError("direct-control proof selected-flow inventory is malformed")
+    flows_by_rva = {}
+    consumed = set()
+    for flow in flows:
+        if type(flow) is not direct_control_flow.SelectedFunctionFlow:
+            raise ValueError("direct-control proof selected-flow entry is malformed")
+        spec = specs_by_rva.get(flow.rva)
+        if (
+            spec is None
+            or (flow.name, flow.rva, flow.size, flow.lifted_body_size)
+            != (spec.name, spec.rva, spec.size, spec.body_size)
+            or flow.rva in flows_by_rva
+        ):
+            raise ValueError("direct-control proof selected flows differ from request")
+        if (
+            type(flow.reachable_instruction_rvas) is not tuple
+            or any(type(rva) is not int for rva in flow.reachable_instruction_rvas)
+            or type(flow.approved_tail_exits) is not tuple
+        ):
+            raise ValueError("direct-control proof tail-flow evidence is malformed")
+        reachable = set(flow.reachable_instruction_rvas)
+        flow_approvals = set()
+        for approval in flow.approved_tail_exits:
+            if (
+                type(approval) is not direct_control_flow.TailExitApproval
+                or approval not in policy_set
+                or approval.function_rva != spec.rva
+                or approval.instruction_rva not in reachable
+                or approval in flow_approvals
+            ):
+                raise ValueError("direct-control proof tail-flow evidence is malformed")
+            flow_approvals.add(approval)
+        flows_by_rva[flow.rva] = flow_approvals
+        consumed.update(flow_approvals)
+    if set(flows_by_rva) != set(specs_by_rva):
+        raise ValueError("direct-control proof selected flows differ from request")
+    if consumed != policy_set:
+        raise ValueError(
+            "terminal tail approval was not consumed by the direct-control proof"
+        )
+    if any(len(items) > 1 for items in flows_by_rva.values()):
+        raise ValueError(
+            "each selected function may have at most one consumed terminal tail exit"
+        )
+
+    try:
+        sections = tuple(parsed.sections)
+        runtime_functions = tuple(parsed.runtime_functions)
+    except (AttributeError, TypeError) as exc:
+        raise ValueError(
+            "terminal tail exits require parsed source section and PDATA inventories"
+        ) from exc
+    if not sections or not runtime_functions:
+        raise ValueError(
+            "terminal tail exits require retained source PDATA and section inventories"
+        )
+
+    rva_limit = 0x1_0000_0000
+
+    def raw_span(rva, size, *, label):
+        if (
+            type(rva) is not int
+            or type(size) is not int
+            or rva <= 0
+            or size <= 0
+            or rva + size > rva_limit
+        ):
+            raise ValueError(f"{label} has an invalid RVA span")
+        matches = []
+        for section in sections:
+            try:
+                section_rva = section.rva
+                raw = section.raw
+                characteristics = section.characteristics
+            except AttributeError as exc:
+                raise ValueError("source section inventory is malformed") from exc
+            if (
+                type(section_rva) is not int
+                or type(characteristics) is not int
+                or not isinstance(raw, bytes)
+            ):
+                raise ValueError("source section inventory is malformed")
+            if section_rva <= rva and rva + size <= section_rva + len(raw):
+                matches.append((section, raw[rva - section_rva : rva - section_rva + size]))
+        if len(matches) != 1:
+            raise ValueError(f"{label} is not wholly file-backed by one source section")
+        return matches[0]
+
+    # A selected flow only proves that a reachable direct edge was consumed.
+    # The tail ABI is narrower: it admits a final raw E9, and only with a full
+    # source body.  Re-read it here rather than trusting the caller's request.
+    approvals_by_source = {
+        rva: next(iter(items))
+        for rva, items in flows_by_rva.items()
+        if items
+    }
+    direct_transfers = proof.direct_transfers
+    if type(direct_transfers) is not tuple:
+        raise ValueError("direct-control proof transfer inventory is malformed")
+    result = []
+    for spec in specs:
+        approval = approvals_by_source.get(spec.rva)
+        if approval is None:
+            result.append(spec)
+            continue
+        if spec.size < 5:
+            raise ValueError(
+                f"terminal tail exit for {spec.name!r} is smaller than its final E9"
+            )
+        if spec.body_size != spec.size:
+            raise ValueError(
+                f"terminal tail exit for {spec.name!r} requires the full selected body"
+            )
+        expected_instruction = spec.rva + spec.size - 5
+        if approval.instruction_rva != expected_instruction:
+            raise ValueError(
+                f"terminal tail approval for {spec.name!r} is not its final E9"
+            )
+        _source_section, source_body = raw_span(
+            spec.rva, spec.size, label=f"selected tail source {spec.name!r}"
+        )
+        if source_body[-5] != 0xE9:
+            raise ValueError(
+                f"terminal tail approval for {spec.name!r} does not name a raw E9"
+            )
+        decoded_target = (
+            approval.instruction_rva
+            + 5
+            + int.from_bytes(source_body[-4:], "little", signed=True)
+        )
+        if decoded_target != approval.target_rva:
+            raise ValueError(
+                f"terminal tail approval for {spec.name!r} target differs from raw E9"
+            )
+        transfer_matches = [
+            transfer
+            for transfer in direct_transfers
+            if (
+                type(transfer) is direct_control_flow.DirectControlTransfer
+                and transfer.kind == "jump"
+                and transfer.source_rva == approval.instruction_rva
+                and transfer.source_range_begin_rva == spec.rva
+                and transfer.target_rva == approval.target_rva
+                and transfer.source_selected_name == spec.name
+                and transfer.reachable_from_selected_entry is True
+            )
+        ]
+        if len(transfer_matches) != 1:
+            raise ValueError(
+                f"terminal tail approval for {spec.name!r} lacks one proven direct jump"
+            )
+
+        target_records = []
+        for record in runtime_functions:
+            try:
+                begin = record.begin_rva
+                end = record.end_rva
+                unwind = record.unwind_info_rva
+                flags = record.unwind_flags
+                chain_primary = record.chain_primary_rva
+            except AttributeError as exc:
+                raise ValueError("source PDATA inventory is malformed") from exc
+            if any(type(value) is not int for value in (
+                    begin, end, unwind, flags, chain_primary)):
+                raise ValueError("source PDATA inventory is malformed")
+            if begin == approval.target_rva:
+                target_records.append(record)
+        if len(target_records) != 1:
+            raise ValueError(
+                f"terminal tail target for {spec.name!r} lacks one exact PDATA record"
+            )
+        target = target_records[0]
+        target_size = target.end_rva - target.begin_rva
+        if (
+            target_size <= 0
+            or target.end_rva > rva_limit
+            or target.unwind_info_rva <= 0
+            or target.unwind_info_rva % 4
+        ):
+            raise ValueError("terminal tail target PDATA record is malformed")
+        if target.unwind_flags or target.chain_primary_rva:
+            raise ValueError(
+                "terminal tail target must be a handler-free primary PDATA function"
+            )
+        target_end = target.begin_rva + target_size
+        if any(
+            target.begin_rva < selected.rva + selected.size
+            and selected.rva < target_end
+            for selected in specs
+        ):
+            raise ValueError(
+                "terminal tail target overlaps a selected function"
+            )
+        owner, target_body = raw_span(
+            target.begin_rva, target_size,
+            label=f"terminal tail target for {spec.name!r}",
+        )
+        if not (owner.characteristics & virtualization_plan.IMAGE_SCN_MEM_EXECUTE):
+            raise ValueError("terminal tail target is not executable")
+        if owner.characteristics & virtualization_plan.IMAGE_SCN_MEM_DISCARDABLE:
+            raise ValueError("terminal tail target lies in a discardable section")
+        result.append(replace(
+            spec,
+            tail_exit=virtualization_plan.TailExitSpec(
+                instruction_rva=approval.instruction_rva,
+                target_rva=target.begin_rva,
+                target_size=target_size,
+                target_unwind_info_rva=target.unwind_info_rva,
+                target_body_sha256=hashlib.sha256(target_body).hexdigest(),
+            ),
+        ))
+    return tuple(result)
+
+
 def _load_virtualization_build(
     stub_path: str,
     *,
     allow_unverified_stub_for_tests: bool = False,
+    promotion_runtime_capability_path: Optional[str] = None,
+    promotion_runtime_capability_nonce: Optional[str] = None,
 ):
     """Load one exact candidate stub and reconstruct its immutable opcode map."""
     if __package__:
@@ -561,10 +884,42 @@ def _load_virtualization_build(
     candidate_path = Path(stub_path).with_suffix(".manifest.json")
     runtime_path = Path(stub_path + ".manifest.json")
     verified_candidate = False
-    if candidate_path.is_file():
+    if (promotion_runtime_capability_path is None) != (
+            promotion_runtime_capability_nonce is None):
+        raise ValueError(
+            "promotion runtime capability path and nonce must be supplied together")
+    if promotion_runtime_capability_path is not None:
+        if (not isinstance(promotion_runtime_capability_path, str)
+                or not promotion_runtime_capability_path
+                or "\0" in promotion_runtime_capability_path
+                or not isinstance(promotion_runtime_capability_nonce, str)
+                or not promotion_runtime_capability_nonce):
+            raise ValueError("promotion runtime capability path is invalid")
+        if allow_unverified_stub_for_tests:
+            raise ValueError(
+                "promotion runtime capability cannot combine with the test-only "
+                "unverified-stub override")
+        try:
+            metadata = release_attestation.validate_promotion_runtime_provisional_candidate(
+                Path(stub_path), Path(promotion_runtime_capability_path),
+                promotion_runtime_capability_nonce,
+                candidate_path,
+            )
+        except release_attestation.ReleaseAttestationError as exc:
+            raise ValueError(
+                f"promotion runtime provisional candidate is invalid: {exc}") from exc
+        verified_candidate = True
+    elif candidate_path.is_file():
         try:
             metadata = release_attestation.validate_candidate_identity(
                 Path(stub_path), candidate_path)
+            if not allow_unverified_stub_for_tests:
+                try:
+                    release_attestation.validate_current_candidate_source(
+                        metadata, candidate_root=Path(stub_path).parent)
+                except release_attestation.ReleaseAttestationError as exc:
+                    raise ValueError(
+                        f"verified candidate source is invalid: {exc}") from exc
             verified_candidate = True
         except release_attestation.ReleaseAttestationError as exc:
             if not allow_unverified_stub_for_tests or not runtime_path.is_file():
@@ -702,8 +1057,36 @@ def pack_file(input_path: str, options: PackOptions,
             raise ValueError(
                 "virtualization selection manifest is incompatible with explicit "
                 "function/proof options")
+        native_import_contract_path = getattr(
+            options, "virtualization_native_import_contract_path", None)
+        if native_import_contract_path is not None and (
+                not isinstance(native_import_contract_path, str)
+                or not native_import_contract_path or "\0" in native_import_contract_path):
+            raise ValueError(
+                "virtualization_native_import_contract_path must be a nonempty path")
+        if native_import_contract_path is not None and (
+                not virtualization_specs or selection_manifest):
+            raise ValueError(
+                "native import call contracts require explicit selected functions")
         has_virtualization_selection = bool(
             virtualization_specs or selection_manifest)
+        pdb_inputs = (
+            getattr(options, "virtualization_pdb_path", None),
+            getattr(options, "virtualization_dia_helper_path", None),
+            getattr(options, "virtualization_msdia_path", None),
+        )
+        if any(item is not None for item in pdb_inputs):
+            if (
+                not all(isinstance(item, str) and item and "\0" not in item
+                        for item in pdb_inputs)
+                or not virtualization_specs
+                or selection_manifest
+                or getattr(options, "virtualization_gap_acknowledgements", ())
+            ):
+                raise ValueError(
+                    "PDB coverage requires three nonempty paths, explicit selected "
+                    "functions, and no manual gap or selection manifest"
+                )
         virtualization_enabled = os.environ.get(_VIRTUALIZATION_GATE) == "1"
         if has_virtualization_selection and not virtualization_enabled:
             raise ValueError(
@@ -767,6 +1150,26 @@ def pack_file(input_path: str, options: PackOptions,
             raise ValueError(
                 "input and output resolve to the same file; refusing to overwrite "
                 "the source binary")
+        if all(pdb_inputs):
+            for path, label in zip(
+                pdb_inputs, ("PDB", "DIA helper", "DIA runtime")
+            ):
+                if _same_file_or_path(path, input_path) or _same_file_or_path(path, output_path):
+                    raise ValueError(f"{label} must not alias input or output")
+            if (
+                _same_file_or_path(pdb_inputs[0], pdb_inputs[1])
+                or _same_file_or_path(pdb_inputs[0], pdb_inputs[2])
+                or _same_file_or_path(pdb_inputs[1], pdb_inputs[2])
+            ):
+                raise ValueError("PDB coverage inputs must be distinct files")
+        if native_import_contract_path is not None:
+            for other_path, label in (
+                    (input_path, "input"), (output_path, "output"),
+                    (getattr(options, "stub_path", None), "stub")):
+                if other_path and _same_file_or_path(
+                        native_import_contract_path, other_path):
+                    raise ValueError(
+                        f"native import contract must not alias {label}")
         out_dir = os.path.dirname(os.path.abspath(output_path))
         os.makedirs(out_dir, exist_ok=True)
 
@@ -781,6 +1184,19 @@ def pack_file(input_path: str, options: PackOptions,
             _emit(progress, "detecting PE type")
             is_dll = detect_is_dll(source_snapshot_path)
         eff = replace(options, is_dll=is_dll, output_path=output_path)
+        if eff.dll_export_name_allowlist is not None:
+            if not is_dll:
+                raise ValueError(
+                    "DLL export-name filtering is supported only for DLL inputs")
+            names = eff.dll_export_name_allowlist
+            if not isinstance(names, tuple):
+                raise ValueError("dll_export_name_allowlist must be a tuple or None")
+            if any(not isinstance(name, str) or not name or "\0" in name
+                   for name in names):
+                raise ValueError(
+                    "DLL export names must be nonempty strings without NUL")
+            if len(set(names)) != len(names):
+                raise ValueError("DLL export-name allowlist contains duplicates")
         if is_dll and eff.memory_guard:
             raise ValueError(
                 "memory guard is unsupported for DLLs because loader-lock "
@@ -788,6 +1204,10 @@ def pack_file(input_path: str, options: PackOptions,
         if is_dll and eff.process_hardening:
             raise ValueError(
                 "process hardening is EXE-only and must not mutate a DLL host")
+        if is_dll and eff.tamper_monitor:
+            raise ValueError(
+                "the runtime tamper monitor is EXE-only; a DLL cannot safely own "
+                "its background worker thread under the loader lock")
 
         # --- 1. analyze ------------------------------------------------------
         _emit(progress, f"analyzing {os.path.basename(input_path)} "
@@ -873,37 +1293,79 @@ def pack_file(input_path: str, options: PackOptions,
                 )
                 for spec in virtualization_specs
             )
-            proof = direct_control_flow.analyze_direct_control_flow(
+            tail_policy = direct_control_flow.TailExitPolicy(tuple(
+                direct_control_flow.TailExitApproval(
+                    approval.function_rva,
+                    approval.instruction_rva,
+                    approval.target_rva,
+                    approval.rationale,
+                )
+                for approval in virtualization_tail_exit_approvals
+            ))
+            if all(pdb_inputs):
+                from pathlib import Path
+                from lifter import pdb_coverage
+
+                coverage = pdb_coverage.prove_pdb_executable_coverage(
+                    parsed,
+                    Path(source_snapshot_path),
+                    Path(pdb_inputs[0]),
+                    Path(pdb_inputs[1]),
+                    Path(pdb_inputs[2]),
+                    function_specs,
+                    tail_exit_policy=tail_policy,
+                )
+                proof = coverage.direct_flow
+                _emit(
+                    progress,
+                    "PDB coverage source pins: "
+                    f"image={coverage.inventory.image_sha256} "
+                    f"pdb={coverage.inventory.pdb_sha256} "
+                    f"helper={coverage.inventory.helper_sha256} "
+                    f"dia={coverage.inventory.msdia_sha256}",
+                )
+                _emit(
+                    progress,
+                    "PDB-bound virtualization control-flow proof: "
+                    f"{len(coverage.inventory.supplemental_ranges)} exact "
+                    "PDB function(s), "
+                    f"{len(coverage.residual_ranges)} fully classified "
+                    "residual range(s), "
+                    f"{len(proof.direct_transfers)} direct transfer(s); "
+                    "indirect closure remains unproven",
+                )
+            else:
+                proof = direct_control_flow.analyze_direct_control_flow(
+                    parsed,
+                    function_specs,
+                    tail_exit_policy=tail_policy,
+                    coverage_acknowledgements=tuple(
+                        direct_control_flow.CoverageGapAcknowledgement(
+                            acknowledgement.rva,
+                            acknowledgement.size,
+                            acknowledgement.rationale,
+                        )
+                        for acknowledgement in virtualization_gap_acknowledgements
+                    ),
+                    production=True,
+                )
+                _emit(
+                    progress,
+                    "virtualization control-flow proof: "
+                    f"{len(proof.direct_transfers)} direct transfer(s), "
+                    f"{len(proof.coverage_gaps)} coverage gap(s) "
+                    f"({len(proof.acknowledged_coverage_gaps)} acknowledged, "
+                    "not proven), "
+                    f"{len(proof.indirect_transfers)} indirect transfer(s) "
+                    "(closure unproven, acknowledged)",
+                )
+            function_specs = _bind_verified_tail_exit_specs(
                 parsed,
                 function_specs,
-                tail_exit_policy=direct_control_flow.TailExitPolicy(tuple(
-                    direct_control_flow.TailExitApproval(
-                        approval.function_rva,
-                        approval.instruction_rva,
-                        approval.target_rva,
-                        approval.rationale,
-                    )
-                    for approval in virtualization_tail_exit_approvals
-                )),
-                coverage_acknowledgements=tuple(
-                    direct_control_flow.CoverageGapAcknowledgement(
-                        acknowledgement.rva,
-                        acknowledgement.size,
-                        acknowledgement.rationale,
-                    )
-                    for acknowledgement in virtualization_gap_acknowledgements
-                ),
-                production=True,
-            )
-            _emit(
-                progress,
-                "virtualization control-flow proof: "
-                f"{len(proof.direct_transfers)} direct transfer(s), "
-                f"{len(proof.coverage_gaps)} coverage gap(s) "
-                f"({len(proof.acknowledged_coverage_gaps)} acknowledged, "
-                "not proven), "
-                f"{len(proof.indirect_transfers)} indirect transfer(s) "
-                "(closure unproven, acknowledged)",
+                tail_policy=tail_policy,
+                proof=proof,
+                direct_control_flow=direct_control_flow,
+                virtualization_plan=virtualization_plan,
             )
             _emit(
                 progress,
@@ -916,6 +1378,10 @@ def pack_file(input_path: str, options: PackOptions,
                     eff.stub_path,
                     allow_unverified_stub_for_tests=(
                         eff._allow_unverified_stub_for_tests),
+                    promotion_runtime_capability_path=(
+                        eff._promotion_runtime_capability_path),
+                    promotion_runtime_capability_nonce=(
+                        eff._promotion_runtime_capability_nonce),
                 )
             if rolling:
                 _emit(
@@ -931,19 +1397,38 @@ def pack_file(input_path: str, options: PackOptions,
                 opcode_table=opcode_table,
                 expected_handler_variant_sha256=handler_variant_sha256,
                 page_master_key=pack_master_key,
-                # Temporary materializer compatibility gate. The proof above
-                # covers decoded direct transfers only; executable gaps were
-                # explicitly acknowledged and indirect closure remains unproven.
+                # Temporary materializer compatibility gate. The legacy path
+                # can retain acknowledged gaps; the PDB path strictly decodes
+                # every admitted executable byte. Neither proves indirect or
+                # address-taken target closure.
                 acknowledge_no_interior_entries=True,
                 rolling=False,
                 rolling_seed=None,
+                pdb_coverage_proof=(coverage if all(pdb_inputs) else None),
+                native_import_contract_path=native_import_contract_path,
+                tail_exit_proof=proof,
             )
             parsed = materialized.parsed
+            if materialized.manifest.native_import_call_proofs:
+                _emit(
+                    progress,
+                    "verified "
+                    f"{len(materialized.manifest.native_import_call_proofs)} "
+                    "native import leaf call site(s) against exact dependency hashes",
+                )
             _emit(
                 progress,
                 f"virtualized {len(materialized.manifest.functions)} selected "
                 "function(s)",
             )
+
+        # The optional exact DLL export allowlist changes the authenticated
+        # plaintext as well as the loader-visible pre-entry snapshot. Applying
+        # it here, after source-bound analysis/materialization and before payload
+        # construction, means dropped names do not reappear after decryption.
+        if eff.dll_export_name_allowlist is not None:
+            assemble.filter_dll_export_names(
+                parsed, eff.dll_export_name_allowlist)
 
         # --- 2. build payload (compress + encrypt + serialize metadata) ------
         _emit(progress, "building payload (compress + AES-256-GCM)")
@@ -978,6 +1463,10 @@ def pack_file(input_path: str, options: PackOptions,
             stub_path=eff.stub_path,
             allow_unverified_stub_for_tests=(
                 eff._allow_unverified_stub_for_tests),
+            promotion_runtime_capability_path=(
+                eff._promotion_runtime_capability_path),
+            promotion_runtime_capability_nonce=(
+                eff._promotion_runtime_capability_nonce),
             **assembly_pins)
 
         # Reject a corrupt, truncated, or unpopulated staged PE before deriving

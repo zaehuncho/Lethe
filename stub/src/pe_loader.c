@@ -120,6 +120,24 @@ static int decrypt_section(const uint8_t key[32], uint8_t *base,
                            target_old, &ignored);
         return 1;
     }
+    /* VirtualLock keeps the decrypted-plaintext scratch out of the pagefile,
+       but the number of pages a process may lock is bounded by its MINIMUM
+       working-set size, which is small by default. A large section's stored
+       size exceeds it, so VirtualLock fails with ERROR_WORKING_SET_QUOTA and
+       would reject a perfectly valid image. Raise the working-set floor to
+       cover this buffer (plus slack for the already-locked metadata buffers)
+       before locking. This does NOT relax the fail-closed contract below: if
+       the lock still fails, startup is still rejected. */
+    {
+        SIZE_T ws_min = 0, ws_max = 0;
+        SIZE_T need = (SIZE_T)sd->stored_size + (SIZE_T)0x200000; /* +2 MiB */
+        if (GetProcessWorkingSetSize(GetCurrentProcess(), &ws_min, &ws_max) &&
+            ws_min < need) {
+            SIZE_T new_max = (ws_max > need + (SIZE_T)0x100000)
+                           ? ws_max : need + (SIZE_T)0x100000;
+            SetProcessWorkingSetSize(GetCurrentProcess(), need, new_max);
+        }
+    }
     if (!VirtualLock(scratch, sd->stored_size)) {
         VirtualFree(scratch, 0, MEM_RELEASE);
         if (target_writable)
@@ -174,7 +192,7 @@ static int pl_all_zero(const uint8_t *p, size_t n)
     return accumulator == 0;
 }
 
-static int verify_dll_export_snapshot(
+static int verify_export_snapshot(
     const uint8_t *base, uint32_t packed_image_size, const PackInfo *pi)
 {
     uint8_t actual_hash[32];
@@ -182,15 +200,36 @@ static int verify_dll_export_snapshot(
     uint32_t e_lfanew;
     uint32_t export_rva;
     uint32_t export_size;
+    uint32_t directory_count;
     uint16_t optional_size;
     size_t i;
     int rc;
 
-    if (!(pi->flags & LETHE_FLAG_DLL_PRELOAD_IAT)) {
-        return (pi->dll_export_rva == 0 && pi->dll_export_size == 0 &&
-                pl_all_zero(pi->dll_export_sha256_128,
-                            sizeof(pi->dll_export_sha256_128))) ? 0 : 1;
-    }
+    /* Bind the loader-visible PE directory to the authenticated PackInfo.
+       This comparison is required even for an authenticated absent directory.
+       The DLL-prefixed ABI fields are shared by both image types. */
+    if (packed_image_size < 0x40u)
+        return 1;
+    e_lfanew = *(const uint32_t *)(base + 0x3cu);
+    if ((uint64_t)e_lfanew + 24u + 120u > packed_image_size ||
+        *(const uint32_t *)(base + e_lfanew) != IMAGE_NT_SIGNATURE ||
+        *(const uint16_t *)(base + e_lfanew + 24u) !=
+            IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return 1;
+    optional_size = *(const uint16_t *)(base + e_lfanew + 20u);
+    if (optional_size < 120u ||
+        (uint64_t)e_lfanew + 24u + optional_size > packed_image_size)
+        return 1;
+    directory_count = *(const uint32_t *)(base + e_lfanew + 24u + 108u);
+    if (directory_count > (uint32_t)(optional_size - 112u) / 8u)
+        return 1;
+    export_rva = directory_count ?
+        *(const uint32_t *)(base + e_lfanew + 24u + 112u) : 0u;
+    export_size = directory_count ?
+        *(const uint32_t *)(base + e_lfanew + 24u + 116u) : 0u;
+    if (export_rva != pi->dll_export_rva ||
+        export_size != pi->dll_export_size)
+        return 1;
 
     if (pi->dll_export_rva == 0 || pi->dll_export_size == 0) {
         return (pi->dll_export_rva == 0 && pi->dll_export_size == 0 &&
@@ -201,25 +240,6 @@ static int verify_dll_export_snapshot(
         (uint64_t)pi->dll_export_rva + pi->dll_export_size >
             pi->original_size_of_image ||
         (uint64_t)pi->dll_export_rva + pi->dll_export_size > packed_image_size)
-        return 1;
-
-    /* Bind the loader-visible PE directory to the authenticated PackInfo.
-       Windows has already consumed this directory for static consumers. */
-    if (packed_image_size < 0x40u)
-        return 1;
-    e_lfanew = *(const uint32_t *)(base + 0x3cu);
-    if ((uint64_t)e_lfanew + 24u + 120u > packed_image_size ||
-        *(const uint32_t *)(base + e_lfanew) != IMAGE_NT_SIGNATURE ||
-        *(const uint16_t *)(base + e_lfanew + 24u) !=
-            IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-        return 1;
-    optional_size = *(const uint16_t *)(base + e_lfanew + 20u);
-    if (optional_size < 120u)
-        return 1;
-    export_rva = *(const uint32_t *)(base + e_lfanew + 24u + 112u);
-    export_size = *(const uint32_t *)(base + e_lfanew + 24u + 116u);
-    if (export_rva != pi->dll_export_rva ||
-        export_size != pi->dll_export_size)
         return 1;
 
     rc = crypto_sha256(base + pi->dll_export_rva,
@@ -739,10 +759,14 @@ static int register_load_config_targets(uint8_t *base,
 {
     typedef BOOL (WINAPI *SetValidTargetsFn)(
         HANDLE, PVOID, SIZE_T, ULONG, PCFG_CALL_TARGET_INFO);
+    typedef BOOL (WINAPI *GetMitigationPolicyFn)(
+        HANDLE, PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
     const uint8_t *recipe;
     const uint8_t *targets;
     void *kernelbase;
     SetValidTargetsFn set_valid_targets;
+    GetMitigationPolicyFn get_mitigation_policy;
+    PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY cfg_policy;
     uint32_t slot_count;
     uint32_t target_count;
     uint32_t relocation_count;
@@ -757,24 +781,46 @@ static int register_load_config_targets(uint8_t *base,
         return 0x1001;
     (void)relocation_count;
     (void)recipe_size;
+    targets = recipe + LCFG_RUNTIME_HDR_SIZE +
+              (uint64_t)slot_count * LCFG_RUNTIME_ENTRY_SIZE;
+    /* Validate the entire authenticated GFID inventory before consulting the
+       host policy. CFG-disabled hosts still reject malformed target records. */
+    for (i = 0; i < target_count; ++i) {
+        const uint8_t *entry = targets + i * LCFG_RUNTIME_TARGET_SIZE;
+        uint32_t target_rva = *(const uint32_t *)(const void *)entry;
+        uint8_t metadata_flags = entry[4];
+        if (target_rva == 0 || target_rva >= pi->original_size_of_image ||
+            (metadata_flags & 0xF4u) != 0)
+            return 0x2000 | (int)(i & 0x0FFFu);
+    }
+    if (target_count == 0)
+        return 0;
     kernelbase = find_module_by_hash(0xBD6D247Au); /* hash("kernelbase.dll") */
     if (!kernelbase)
         return 0x1002;
+    get_mitigation_policy = (GetMitigationPolicyFn)(uintptr_t)GetProcAddress(
+        (HMODULE)kernelbase, "GetProcessMitigationPolicy");
+    if (!get_mitigation_policy)
+        return 0x1004;
+    cfg_policy.Flags = 0;
+    if (!get_mitigation_policy(GetCurrentProcess(),
+                               ProcessControlFlowGuardPolicy, &cfg_policy,
+                               sizeof(cfg_policy)))
+        return 0x1005;
+    /* SetProcessValidCallTargets rejects these calls in a CFG-disabled host.
+       With CFG off, the validated GFIDs need no process target registration. */
+    if (!cfg_policy.EnableControlFlowGuard)
+        return 0;
     set_valid_targets = (SetValidTargetsFn)(uintptr_t)GetProcAddress(
         (HMODULE)kernelbase, "SetProcessValidCallTargets");
     if (!set_valid_targets)
         return 0x1003;
-    targets = recipe + LCFG_RUNTIME_HDR_SIZE +
-              (uint64_t)slot_count * LCFG_RUNTIME_ENTRY_SIZE;
     for (i = 0; i < target_count; ++i) {
         const uint8_t *entry = targets + i * LCFG_RUNTIME_TARGET_SIZE;
         uint32_t target_rva = *(const uint32_t *)(const void *)entry;
         uint8_t metadata_flags = entry[4];
         uintptr_t page_rva;
         CFG_CALL_TARGET_INFO info;
-        if (target_rva == 0 || target_rva >= pi->original_size_of_image ||
-            (metadata_flags & 0xF4u) != 0)
-            return 0x2000 | (int)(i & 0x0FFFu);
         /* Suppressed and export-suppressed GFIDs were installed from the
            byte-exact outer table by the Windows image loader. Re-registering
            either as VALID would silently destroy that policy. */
@@ -1448,13 +1494,18 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
                        LETHE_FLAG_ANTIDEBUG | LETHE_FLAG_MEMGUARD |
                        LETHE_FLAG_PAGED_DVM | LETHE_FLAG_LOAD_CONFIG |
                        LETHE_FLAG_DLL_PRELOAD_IAT |
-                       LETHE_FLAG_PROCESS_HARDENING))
+                       LETHE_FLAG_PROCESS_HARDENING |
+                       LETHE_FLAG_TAMPER_MONITOR))
         return 1;
     if (!!(cpi->flags & LETHE_FLAG_DLL_PRELOAD_IAT) != !!cpi->is_dll)
         return 1;
     if (cpi->is_dll &&
         (cpi->flags & (LETHE_FLAG_MEMGUARD |
                        LETHE_FLAG_PROCESS_HARDENING)))
+        return 1;
+    /* The tamper monitor owns a background worker thread, which is unsafe to spawn
+       under the loader lock for a DLL; it is EXE-only, rejected here fail-closed. */
+    if (cpi->is_dll && (cpi->flags & LETHE_FLAG_TAMPER_MONITOR))
         return 1;
     DIAG(1);
 
@@ -1546,7 +1597,7 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
     DIAG(23);
     if (rc != 0)
         goto fail;
-    if (verify_dll_export_snapshot(base, packed_image_size, cpi) != 0)
+    if (verify_export_snapshot(base, packed_image_size, cpi) != 0)
         goto fail;
     DIAG(3);
 
@@ -1846,6 +1897,17 @@ int pe_loader_run(void *image_base, volatile PackInfo *pi, void **out_oep)
             goto fail;
     }
     DIAG(11);
+
+    /* 12b. Opt-in runtime tamper monitor (EXE-only). Installed at the same late
+       phase as TLS process-attach: every final page protection is set, the
+       metadata envelope is wiped, and the stub .text is stable RX, so the
+       self-integrity baseline and the periodic battery see the steady state the
+       OEP will run in. Fail-closed like memguard: a requested monitor that
+       cannot arm rejects startup rather than running unprotected. */
+    if (cpi->flags & LETHE_FLAG_TAMPER_MONITOR) {
+        if (tamperguard_install(image_base, cpi) != 0)
+            goto fail;
+    }
 
     /* 13. cleanup */
     pl_zero(key, sizeof(key));

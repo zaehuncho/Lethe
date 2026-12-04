@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -56,8 +57,17 @@ REQUIRED_LOCKED_FILES = ("pyproject.toml", "uv.lock")
 REQUIRED_NATIVE_RUNTIME_TESTS = (
     "test_native_runtime_hardening_stress.py",
     "test_native_virtualization_runtime.py",
+    "test_native_terminal_tail_exit_materialized.py",
+    "test_chain_group_materialized.py",
     "test_xmm_store128_native.py",
     "test_xfg_virtualization_preflight.py",
+    "test_native_exe_exports.py",
+    "test_lifter_frame_call_native.py",
+    "test_native_import_call_contract.py",
+    "test_native_fp_frame_materialized.py",
+    "test_native_known_references.py",
+    "test_native_entry_metadata.py",
+    "test_candidate_native_contract.py",
 )
 REQUIRED_NATIVE_RUNTIME_NODE_IDS = (
     "tests/test_native_runtime_hardening_stress.py::"
@@ -75,9 +85,25 @@ REQUIRED_NATIVE_RUNTIME_NODE_IDS = (
     "tests/test_native_virtualization_runtime.py::"
     "test_packed_executable_calls_virtualized_leaf[memguard]",
     "tests/test_native_virtualization_runtime.py::"
+    "test_retained_native_callee_discovery_rejects_forced_aslr_exe",
+    "tests/test_native_virtualization_runtime.py::"
     "test_packed_dll_calls_source_bound_virtualized_padded_leaf",
+    "tests/test_native_virtualization_runtime.py::"
+    "test_padded_dll_address_taken_entry_rejects_before_output",
+    "tests/test_native_terminal_tail_exit_materialized.py::"
+    "test_materialized_terminal_direct_e9_tail_preserves_state_exe_and_dll[exe]",
+    "tests/test_native_terminal_tail_exit_materialized.py::"
+    "test_materialized_terminal_direct_e9_tail_preserves_state_exe_and_dll[dll]",
+    "tests/test_chain_group_materialized.py::"
+    "test_complete_chain_group_materializes_and_runs[exe]",
+    "tests/test_chain_group_materialized.py::"
+    "test_complete_chain_group_materializes_and_runs[dll]",
+    "tests/test_chain_group_materialized.py::"
+    "test_address_taken_chain_group_rejects_before_output",
     "tests/test_xmm_store128_native.py::"
     "test_store128_helper_is_one_movdqu_and_guard_fault_is_atomic",
+    "tests/test_xmm_store128_native.py::"
+    "test_aligned128_helpers_enforce_alignment_and_one_instruction_boundaries",
     "tests/test_xmm_store128_native.py::"
     "test_shuffled_rolling_store128_dispatch_and_guard_fault_are_atomic",
     "tests/test_xfg_virtualization_preflight.py::"
@@ -88,6 +114,65 @@ REQUIRED_NATIVE_RUNTIME_NODE_IDS = (
     "test_real_xfg_selected_function_pack_preserves_indirect_call_parity",
     "tests/test_xfg_virtualization_preflight.py::"
     "test_real_xfg_dll_selected_signatures_preserve_indirect_call_parity",
+    "tests/test_xfg_virtualization_preflight.py::"
+    "test_real_xfg_exe_encoded_entry_pointer_rejects_before_output",
+    "tests/test_xfg_virtualization_preflight.py::"
+    "test_real_xfg_dll_encoded_entry_pointer_rejects_before_output",
+    "tests/test_native_exe_exports.py::"
+    "test_packed_exe_preserves_exports_after_startup",
+    "tests/test_native_exe_exports.py::"
+    "test_packed_exe_rejects_visible_export_tamper[directory-count]",
+    "tests/test_native_exe_exports.py::"
+    "test_packed_exe_rejects_visible_export_tamper[directory-size]",
+    "tests/test_native_exe_exports.py::"
+    "test_packed_exe_rejects_visible_export_tamper[function-count]",
+    "tests/test_native_exe_exports.py::"
+    "test_packed_exe_rejects_visible_export_tamper[eat-target]",
+    "tests/test_native_exe_exports.py::"
+    "test_packed_exe_rejects_visible_export_tamper[forwarder-name]",
+    "tests/test_lifter_frame_call_native.py::"
+    "test_native_frame_call_boundary[float]",
+    "tests/test_lifter_frame_call_native.py::"
+    "test_native_frame_call_boundary[state]",
+    "tests/test_lifter_frame_call_native.py::"
+    "test_native_frame_call_boundary[guard]",
+    "tests/test_lifter_frame_call_native.py::"
+    "test_native_frame_call_boundary[invalid]",
+    "tests/test_lifter_frame_call_native.py::"
+    "test_native_frame_call_boundary[aligned]",
+    "tests/test_lifter_frame_call_native.py::"
+    "test_native_frame_call_boundary[unwind]",
+    "tests/test_native_import_call_contract.py::"
+    "test_materialized_generated_import_leaf_exe_and_dll[exe]",
+    "tests/test_native_import_call_contract.py::"
+    "test_materialized_generated_import_leaf_exe_and_dll[dll]",
+    "tests/test_native_import_call_contract.py::"
+    "test_materialized_xfg_member_hidden_sret_import_call",
+    "tests/test_native_import_call_contract.py::"
+    "test_materialized_xfg_member_hidden_sret_two_imported_stringlike_copy_ctors",
+    "tests/test_native_import_call_contract.py::"
+    "test_materialized_xfg_member_hidden_sret_qstrlike_two_imported_copy_ctors",
+    "tests/test_native_import_call_contract.py::"
+    "test_materialized_generated_fp_import_leaf_exe_and_dll[exe]",
+    "tests/test_native_import_call_contract.py::"
+    "test_materialized_generated_fp_import_leaf_exe_and_dll[dll]",
+    "tests/test_native_fp_frame_materialized.py::"
+    "test_materialized_frame_aliases_and_native_callers_exe_dll",
+    "tests/test_native_fp_frame_materialized.py::"
+    "test_fp_frame_old_address_taken_exe_rejects_before_output",
+    "tests/test_native_known_references.py::"
+    "test_materialized_known_reference_admission_exe_and_dll",
+    "tests/test_native_entry_metadata.py::"
+    "test_materialized_export_entry_metadata_exe_and_dll",
+    "tests/test_candidate_native_contract.py::"
+    "test_materialized_internal_vm_call_exe_and_dll_parity",
+    "tests/test_candidate_native_contract.py::"
+    "test_native_callee_without_physical_frame_rejects_exe_and_dll[direct_pdata]",
+    "tests/test_candidate_native_contract.py::"
+    "test_native_callee_without_physical_frame_rejects_exe_and_dll[return_site]",
+    "tests/test_candidate_native_contract.py::"
+    "test_native_callee_without_physical_frame_rejects_exe_and_dll[home_write]",
+
 )
 REQUIRED_NATIVE_RUNTIME_PASS_COUNT = len(REQUIRED_NATIVE_RUNTIME_NODE_IDS)
 REQUIRED_NATIVE_ROUNDTRIP_PASS_COUNT = 19
@@ -118,6 +203,15 @@ REQUIRED_CANDIDATE_EVIDENCE = frozenset({
     "evidence/production-corpus.json",
     "evidence/production-evidence.json",
     "evidence/production-gate.json",
+})
+PROMOTION_RUNTIME_DIRNAME = "runtime-provisional"
+PROMOTION_RUNTIME_CAPABILITY_FILENAME = ".lethe-promotion-runtime-capability.json"
+PROMOTION_RUNTIME_RECORD_NAMES = frozenset({
+    "uv-sync.json",
+    "cmake-configure.json",
+    "cmake-build.json",
+    "ctest-inventory.json",
+    "ctest.json",
 })
 
 
@@ -164,6 +258,90 @@ def _promotion_configure_argv(
     ]
 
 
+def _runtime_hardening_basetemp(stage_dir: Path) -> Path:
+    identity = hashlib.sha256(
+        str(stage_dir.resolve()).encode("utf-8")
+    ).hexdigest()[:12]
+    return Path.home() / ".lethe-pytest" / identity
+
+
+def _runtime_hardening_environment(
+    stub: Path,
+    *,
+    promotion_runtime_capability_path: Path | None = None,
+    promotion_runtime_capability_nonce: str | None = None,
+) -> dict[str, str]:
+    """Enable the same artifact-bound mandatory gates in promotion and replay."""
+    if ((promotion_runtime_capability_path is None) != (
+            promotion_runtime_capability_nonce is None)):
+        raise PromotionError(
+            "promotion runtime capability path and nonce must be supplied together")
+    environment = {
+        "LETHE_RUN_NATIVE_RUNTIME_STRESS": "1",
+        "LETHE_RUN_NATIVE_VM_E2E": "1",
+        "LETHE_RUN_NATIVE_EXE_EXPORTS": "1",
+        "LETHE_RUN_NATIVE_IMPORT_CALL_E2E": "1",
+        # The import-call fixtures prefer this variable when it is present.  A
+        # parent shell may hold an older candidate, so explicitly clear it and
+        # force the runtime lane onto the exact fresh/provisional stub below.
+        "LETHE_STRICT_REFERENCE_STUB_PATH": "",
+        # Do not inherit a prior process's one-run capability into a normal
+        # replay.  The paired values are installed only below.
+        "LETHE_PROMOTION_RUNTIME_CAPABILITY_PATH": "",
+        "LETHE_PROMOTION_RUNTIME_CAPABILITY_NONCE": "",
+        "LETHE_CHAIN_GROUP_CANDIDATE_PATH": "",
+        "LETHE_NATIVE_RUNTIME_STUB_PATH": str(stub.resolve()),
+    }
+    if promotion_runtime_capability_path is not None:
+        if (not promotion_runtime_capability_path.is_file()
+                or not isinstance(promotion_runtime_capability_nonce, str)
+                or re.fullmatch(r"[0-9a-f]{64}", promotion_runtime_capability_nonce) is None):
+            raise PromotionError("promotion runtime capability is malformed")
+        environment["LETHE_PROMOTION_RUNTIME_CAPABILITY_PATH"] = str(
+            promotion_runtime_capability_path.resolve())
+        environment["LETHE_PROMOTION_RUNTIME_CAPABILITY_NONCE"] = (
+            promotion_runtime_capability_nonce)
+    return environment
+
+
+def _runtime_hardening_argv(
+    host: Mapping[str, str], stage_dir: Path,
+) -> list[str | os.PathLike[str]]:
+    """Build the candidate-bound pytest command with isolated temp state.
+
+    A machine-wide pytest base directory can be left unreadable by another
+    account or an interrupted elevated run. Candidate evidence must not depend
+    on that shared directory. A short user-profile path also avoids MSVC's
+    legacy path-length failures in the nested CMake fault-injection builds.
+    Key the directory to the fresh stage path so concurrent promotions remain
+    isolated.
+    """
+    return [
+        host["python"], "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        f"--basetemp={_runtime_hardening_basetemp(stage_dir)}",
+        *REQUIRED_NATIVE_RUNTIME_NODE_IDS,
+    ]
+
+
+def _validate_recorded_runtime_hardening_argv(argv: list[str]) -> None:
+    """Validate the portable form without rebinding it to a local stage path.
+
+    Candidate directories are intentionally relocatable and the release signer
+    snapshots one under a different parent before validation. The external
+    basetemp token therefore authenticates the recorded isolated run without
+    being recomputed from the verifier's current directory.
+    """
+    prefix = ["-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    if (len(argv) != 7 + len(REQUIRED_NATIVE_RUNTIME_NODE_IDS)
+            or argv[1:6] != prefix
+            or re.fullmatch(
+                r"--basetemp=external://[0-9a-f]{12}", argv[6]
+            ) is None
+            or argv[7:] != list(REQUIRED_NATIVE_RUNTIME_NODE_IDS)):
+        raise PromotionError(
+            "runtime-hardening evidence names an unexpected command")
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -191,6 +369,9 @@ def candidate_policy_payload() -> dict[str, Any]:
         "compile_policy": "/W4 /WX /Brepro",
         "link_policy": "/Brepro /INCREMENTAL:NO",
         "required_evidence": sorted(REQUIRED_CANDIDATE_EVIDENCE),
+        "required_native_runtime_count": REQUIRED_NATIVE_RUNTIME_PASS_COUNT,
+        "required_native_runtime_nodes_sha256": _canonical_sha256(
+            list(REQUIRED_NATIVE_RUNTIME_NODE_IDS)),
     }
 
 
@@ -281,6 +462,24 @@ def _git(root: Path, *args: str) -> str:
     return completed.stdout
 
 
+def _git_blob(root: Path, commit: str, relative: str) -> bytes:
+    """Read exact committed bytes without checkout filters or text conversion."""
+    completed = subprocess.run(
+        ["git", "-c", f"safe.directory={root.as_posix()}",
+         "cat-file", "blob", f"{commit}:{relative}"],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise PromotionError(
+            f"cannot read dependency input Git blob: {relative} "
+            f"({completed.returncode})"
+        )
+    return completed.stdout
+
+
 def inspect_repository(root: Path, expected_commit: str) -> dict[str, Any]:
     if COMMIT_RE.fullmatch(expected_commit) is None:
         raise PromotionError("--source-commit must be a full lowercase Git commit id")
@@ -300,17 +499,28 @@ def inspect_repository(root: Path, expected_commit: str) -> dict[str, Any]:
         raise PromotionError(f"source tree is not clean: {preview}{suffix}")
 
     locked: dict[str, str] = {}
+    locked_bytes: dict[str, bytes] = {}
     for relative in REQUIRED_LOCKED_FILES:
         _git(root, "ls-files", "--error-unmatch", "--", relative)
         path = root / relative
         if not path.is_file():
             raise PromotionError(f"required dependency input is missing: {relative}")
-        locked[relative] = sha256_file(path)
+        actual = path.read_bytes()
+        committed_bytes = _git_blob(root, expected_commit, relative)
+        # Git's clean status permits checkout filters and CRLF conversion.
+        # Candidate and release provenance bind byte hashes, not normalized text.
+        if actual != committed_bytes:
+            raise PromotionError(
+                f"dependency input does not match exact source Git blob: {relative}; "
+                "check checkout filters and line endings"
+            )
+        locked_bytes[relative] = actual
+        locked[relative] = hashlib.sha256(actual).hexdigest()
 
-    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    project = tomllib.loads(locked_bytes["pyproject.toml"].decode("utf-8"))
     if project.get("project", {}).get("requires-python") != ">=3.12,<3.13":
         raise PromotionError("pyproject.toml must pin the supported Python 3.12 line")
-    lock_header = (root / "uv.lock").read_text(encoding="utf-8").splitlines()[:8]
+    lock_header = locked_bytes["uv.lock"].decode("utf-8").splitlines()[:8]
     if 'requires-python = "==3.12.*"' not in lock_header:
         raise PromotionError("uv.lock must pin requires-python to ==3.12.*")
 
@@ -739,6 +949,171 @@ def _toolchain_binding(manifest: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def build_promotion_runtime_provisional_bundle(
+    *,
+    stage_dir: Path,
+    built_stub: Path,
+    source: dict[str, Any],
+    host: dict[str, str],
+    toolchain: dict[str, str],
+    dvm_provenance: dict[str, Any],
+    early_evidence_paths: Iterable[Path],
+    entrypoint_evidence_path: Path,
+    build_dir: Path,
+) -> tuple[Path, Path, str]:
+    """Create the private, one-run identity needed before runtime evidence exists.
+
+    The final candidate manifest is necessarily unavailable while the runtime
+    suite is producing its own receipt.  This function makes a distinct,
+    build-local schema-2 bundle tied to the already-completed configure/build/
+    CTest records.  Its high-entropy nonce is returned only to the caller for
+    an explicit internal PackOptions capability and must be deleted after that
+    one pytest process.  It is never staged as a final candidate.
+    """
+    stage_root = stage_dir.resolve()
+    build_root = build_dir.resolve()
+    try:
+        build_root.relative_to(stage_root)
+    except ValueError as exc:
+        raise PromotionError("runtime provisional build escapes the stage directory") from exc
+    runtime_root = (build_root / PROMOTION_RUNTIME_DIRNAME).resolve()
+    try:
+        runtime_root.relative_to(build_root)
+    except ValueError as exc:
+        raise PromotionError("runtime provisional bundle escapes the build directory") from exc
+    if runtime_root.exists():
+        raise PromotionError(f"runtime provisional directory already exists: {runtime_root}")
+    if (not built_stub.is_file() or not entrypoint_evidence_path.is_file()):
+        raise PromotionError("runtime provisional inputs are missing")
+    try:
+        inspect_repository(ROOT, str(source["source_commit"]))
+        runtime_root.mkdir(parents=True)
+        evidence_root = runtime_root / "evidence"
+        evidence_root.mkdir()
+        runtime_stub = runtime_root / built_stub.name
+        shutil.copyfile(built_stub, runtime_stub)
+        artifact_hash = sha256_file(built_stub)
+        if (sha256_file(runtime_stub) != artifact_hash
+                or runtime_stub.stat().st_size != built_stub.stat().st_size):
+            raise PromotionError("runtime provisional copy does not match the fresh stub")
+
+        copied_records: dict[str, Path] = {}
+        for path in early_evidence_paths:
+            resolved = path.resolve()
+            if resolved.name not in PROMOTION_RUNTIME_RECORD_NAMES:
+                continue
+            if not resolved.is_file() or resolved.name in copied_records:
+                raise PromotionError("runtime provisional records are malformed")
+            destination = evidence_root / resolved.name
+            shutil.copyfile(resolved, destination)
+            copied_records[resolved.name] = destination
+        if set(copied_records) != PROMOTION_RUNTIME_RECORD_NAMES:
+            raise PromotionError("runtime provisional records are incomplete")
+        entrypoint_snapshot = evidence_root / entrypoint_evidence_path.name
+        shutil.copyfile(entrypoint_evidence_path, entrypoint_snapshot)
+
+        policy_snapshot = evidence_root / "candidate-policy.json"
+        matrix_snapshot = evidence_root / "candidate-production-matrix.json"
+        promoter_snapshot = evidence_root / "candidate-promoter.py"
+        atomic_write_json(policy_snapshot, candidate_policy_payload())
+        shutil.copyfile(PRODUCTION_MATRIX, matrix_snapshot)
+        shutil.copyfile(Path(__file__), promoter_snapshot)
+        python_map = build_dir / "daedalus_opcodes_shuffled.py"
+        native_map = build_dir / "daedalus_opcodes_shuffled.h"
+        if not python_map.is_file() or not native_map.is_file():
+            raise PromotionError("runtime provisional DVM map inputs are missing")
+        python_map_snapshot = evidence_root / python_map.name
+        native_map_snapshot = evidence_root / native_map.name
+        shutil.copyfile(python_map, python_map_snapshot)
+        shutil.copyfile(native_map, native_map_snapshot)
+
+        evidence_paths = sorted(evidence_root.iterdir(), key=lambda path: path.name)
+        nonce = secrets.token_hex(32)
+        manifest: dict[str, Any] = {
+            "schema": 2,
+            "artifact_status": "candidate-runtime-provisional",
+            "production_ready": False,
+            "candidate_scope": "promotion-runtime",
+            "artifact": runtime_stub.name,
+            "sha256": artifact_hash,
+            "size_bytes": runtime_stub.stat().st_size,
+            "source_commit": source["source_commit"],
+            "source_dirty": False,
+            "provenance_status": "clean",
+            "configuration": "Release",
+            "cmake_generator": toolchain["cmake_generator"],
+            "cmake_platform": toolchain["cmake_platform"],
+            "compiler_id": toolchain["compiler_id"],
+            "compiler_version": toolchain["compiler_version"],
+            "warning_policy": toolchain["compile_policy"],
+            "reproducible_link": toolchain["link_policy"],
+            "python_version": host["python_version"],
+            "uv_version": host["uv_version"],
+            "cmake_version": host["cmake_version"],
+            "ctest_version": host["ctest_version"],
+            "dependency_locks": source["locked_files"],
+            **dvm_provenance,
+            "candidate_policy_id": CANDIDATE_POLICY_ID,
+            "candidate_policy_sha256": candidate_policy_sha256(),
+            "production_matrix_sha256": sha256_file(matrix_snapshot),
+            "promotion_tool_sha256": sha256_file(Path(__file__)),
+            "promotion_runtime_provisional": {
+                "schema": 1,
+                "capability_nonce_sha256": hashlib.sha256(
+                    nonce.encode("ascii")).hexdigest(),
+            },
+            "evidence": [{
+                "path": path.relative_to(runtime_root).as_posix(),
+                "sha256": sha256_file(path),
+            } for path in evidence_paths],
+        }
+        manifest["toolchain_binding_sha256"] = _canonical_sha256(
+            _toolchain_binding(manifest))
+        manifest_path = runtime_stub.with_suffix(".manifest.json")
+        atomic_write_json(manifest_path, manifest)
+        capability_path = runtime_root / PROMOTION_RUNTIME_CAPABILITY_FILENAME
+        atomic_write_json(capability_path, {
+            "schema": 1,
+            "kind": "lethe-promotion-runtime-capability",
+            "nonce_sha256": manifest["promotion_runtime_provisional"][
+                "capability_nonce_sha256"],
+            "source_commit": manifest["source_commit"],
+            "source_root": str(ROOT.resolve()),
+            "bundle_root": str(runtime_root),
+            "manifest_sha256": sha256_file(manifest_path),
+            "artifact": runtime_stub.name,
+            "artifact_sha256": artifact_hash,
+            "artifact_size_bytes": runtime_stub.stat().st_size,
+        })
+        return runtime_stub, capability_path, nonce
+    except OSError as exc:
+        if runtime_root.exists():
+            shutil.rmtree(runtime_root, ignore_errors=True)
+        raise PromotionError(
+            f"runtime provisional bundle construction failed: {exc}") from exc
+    except Exception:
+        if runtime_root.exists():
+            shutil.rmtree(runtime_root, ignore_errors=True)
+        raise
+
+
+def cleanup_promotion_runtime_provisional_bundle(build_dir: Path) -> None:
+    """Delete the one-run capability bundle and fail closed if it survives."""
+    build_root = build_dir.resolve()
+    runtime_root = (build_root / PROMOTION_RUNTIME_DIRNAME).resolve()
+    try:
+        runtime_root.relative_to(build_root)
+    except ValueError as exc:
+        raise PromotionError("runtime provisional cleanup escapes the build directory") from exc
+    try:
+        if runtime_root.exists():
+            shutil.rmtree(runtime_root)
+    except OSError as exc:
+        raise PromotionError(f"runtime provisional cleanup failed: {exc}") from exc
+    if runtime_root.exists():
+        raise PromotionError("runtime provisional bundle was not removed")
+
+
 def build_manifest(
     *,
     staged_stub: Path,
@@ -823,6 +1198,12 @@ def validate_candidate_bundle(stub: Path, manifest_path: Path) -> dict[str, Any]
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PromotionError(f"cannot read staged manifest: {exc}") from exc
+    if (isinstance(manifest, dict)
+            and ("promotion_runtime_provisional" in manifest
+                 or manifest.get("artifact_status") == "candidate-runtime-provisional"
+                 or manifest.get("candidate_scope") == "promotion-runtime")):
+        raise PromotionError(
+            "promotion-runtime provisional manifests cannot be final candidates")
     if not isinstance(manifest, dict) or manifest.get("schema") != 2:
         raise PromotionError("staged candidate manifest must use schema 2")
     if manifest.get("artifact_status") != "candidate-verified":
@@ -1086,12 +1467,7 @@ def validate_candidate_bundle(stub: Path, manifest_path: Path) -> dict[str, Any]
             "schema", "name", "argv", "exit_code", "stdout", "stderr",
             "source_commit", "artifact_sha256"}:
         raise PromotionError("runtime-hardening evidence has unexpected fields")
-    expected_runtime_argv = [
-        "-m", "pytest", "-q", "-p", "no:cacheprovider",
-        *REQUIRED_NATIVE_RUNTIME_NODE_IDS,
-    ]
-    if runtime_payload["argv"][1:] != expected_runtime_argv:
-        raise PromotionError("runtime-hardening evidence names an unexpected command")
+    _validate_recorded_runtime_hardening_argv(runtime_payload["argv"])
     runtime_record = CommandRecord(
         name=runtime_payload["name"],
         argv=runtime_payload["argv"],
@@ -1225,26 +1601,50 @@ def execute(args: argparse.Namespace) -> Path | None:
         failures.append(f"CTest failed with exit {ctest.exit_code}")
     _require_unchanged_artifact(built_stub, artifact_hash, "CTest")
 
-    runtime_hardening = run_recorded(
-        [
-            host["python"], "-m", "pytest", "-q", "-p", "no:cacheprovider",
-            *REQUIRED_NATIVE_RUNTIME_NODE_IDS,
-        ],
-        name="candidate-bound-native-runtime-hardening",
-        path_name="runtime-hardening.json",
-        artifact_hash=artifact_hash,
-        env_overrides={
-            "LETHE_RUN_NATIVE_RUNTIME_STRESS": "1",
-            "LETHE_RUN_NATIVE_VM_E2E": "1",
-            "LETHE_NATIVE_RUNTIME_STUB_PATH": str(built_stub.resolve()),
-        },
-    )
+    runtime_basetemp = _runtime_hardening_basetemp(stage_dir)
+    runtime_basetemp.parent.mkdir(parents=True, exist_ok=True)
+    runtime_stub: Path | None = None
+    runtime_capability: Path | None = None
     try:
-        validate_runtime_hardening_record(
-            runtime_hardening, artifact_hash,
-            expected_tests=REQUIRED_NATIVE_RUNTIME_PASS_COUNT)
+        runtime_stub, runtime_capability, runtime_nonce = (
+            build_promotion_runtime_provisional_bundle(
+                stage_dir=stage_dir,
+                built_stub=built_stub,
+                source=source,
+                host=host,
+                toolchain=toolchain,
+                dvm_provenance=dvm_provenance,
+                early_evidence_paths=(path for path, _record_item in records),
+                entrypoint_evidence_path=entrypoint_evidence_path,
+                build_dir=build_dir,
+            ))
+        runtime_hardening = run_recorded(
+            _runtime_hardening_argv(host, stage_dir),
+            name="candidate-bound-native-runtime-hardening",
+            path_name="runtime-hardening.json",
+            artifact_hash=artifact_hash,
+            env_overrides=_runtime_hardening_environment(
+                runtime_stub,
+                promotion_runtime_capability_path=runtime_capability,
+                promotion_runtime_capability_nonce=runtime_nonce,
+            ),
+        )
+        try:
+            validate_runtime_hardening_record(
+                runtime_hardening, artifact_hash,
+                expected_tests=REQUIRED_NATIVE_RUNTIME_PASS_COUNT)
+        except PromotionError as exc:
+            failures.append(str(exc))
+        _require_unchanged_artifact(
+            runtime_stub, artifact_hash,
+            "candidate-bound native runtime provisional copy")
     except PromotionError as exc:
         failures.append(str(exc))
+    finally:
+        try:
+            cleanup_promotion_runtime_provisional_bundle(build_dir)
+        except PromotionError as exc:
+            failures.append(str(exc))
     _require_unchanged_artifact(
         built_stub, artifact_hash, "candidate-bound native runtime hardening")
 

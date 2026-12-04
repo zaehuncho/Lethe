@@ -138,10 +138,22 @@ class RefVM:
     """
 
     def __init__(self, code: bytes, data: bytes, args=None,
-                 decoder=None, mem=None, mem_base=0):
+                 decoder=None, mem=None, mem_base=0, native_call_hook=None,
+                 native_frame_hook=None):
         self.code = code
         self.data = bytes(data)
         self.args = list(args or [])
+        # Optional, test-only model for the native ``n_call_ptr`` trampoline.
+        # Production and every existing caller leave this None, in which case a
+        # dispatched n_* op still raises NativeOpUnsupported exactly as before.
+        # When supplied it is invoked as hook(vm, func_ptr, argc, argv) -> u64,
+        # letting the differential harness model an external callee that both a
+        # Unicorn call-out and this reference interpreter drive identically.
+        self.native_call_hook = native_call_hook
+        # Explicit test-only frame model: same hook signature, but the hook
+        # must write volatile GPR/XMM and flag locals for the callee it models.
+        # No automatic fallback to a scalar-only hook is permitted.
+        self.native_frame_hook = native_frame_hook
         self.stack: list[int] = []
         self.ret_stack: list[int] = []
         self.locals = bytearray(DVM_LOCAL_SIZE)
@@ -270,6 +282,31 @@ class RefVM:
                     raise DaedalusError("store into read-only data")
                 value = low.to_bytes(8, 'little') + high.to_bytes(8, 'little')
                 buf[idx:idx + 16] = value
+            elif m == 'load128a':
+                if not self.stack:
+                    raise DaedalusError("stack underflow")
+                if len(self.stack) >= DVM_STACK_SIZE:
+                    raise DaedalusError("stack overflow")
+                addr = self.stack[-1]
+                if addr & 15:
+                    raise DaedalusError("aligned 128-bit load is unaligned")
+                buf, idx = self._mem_ref(addr, 16)
+                low = int.from_bytes(buf[idx:idx + 8], 'little')
+                high = int.from_bytes(buf[idx + 8:idx + 16], 'little')
+                self.stack[-1] = low
+                self.stack.append(high)
+            elif m == 'store128a':
+                if len(self.stack) < 3:
+                    raise DaedalusError("stack underflow")
+                addr, low, high = self.stack[-3:]
+                if addr & 15:
+                    raise DaedalusError("aligned 128-bit store is unaligned")
+                buf, idx = self._mem_ref(addr, 16)
+                if not isinstance(buf, bytearray):
+                    raise DaedalusError("store into read-only data")
+                value = low.to_bytes(8, 'little') + high.to_bytes(8, 'little')
+                buf[idx:idx + 16] = value
+                del self.stack[-3:]
             elif m == 'push_arg':
                 if operand >= len(self.args):
                     raise DaedalusError("arg index OOB")
@@ -313,6 +350,40 @@ class RefVM:
                     raise DaedalusError("ret stack underflow")
                 self.pc = self.ret_stack.pop()
                 continue
+            elif m == 'n_call_ptr' and self.native_call_hook is not None:
+                # Mirror daedalus_vm.c DVM_N_CALL_PTR: pop func_ptr, pop argc,
+                # then pop argc arguments (argv[argc-1] first). argc is bounded
+                # to the trampoline's 0..8 like the C guard.
+                func_ptr = self._pop()
+                argc = self._pop()
+                if argc > 8:
+                    raise DaedalusError("n_call_ptr argc out of range")
+                argv = [self._pop() for _ in range(argc)][::-1]
+                self._push(self.native_call_hook(self, func_ptr, argc, argv)
+                           & MASK64)
+            elif m == 'n_call_frame' and self.native_frame_hook is not None:
+                func_ptr = self._pop()
+                argc = self._pop()
+                if argc != 8 or func_ptr == 0:
+                    raise DaedalusError("n_call_frame requires non-null target and argc 8")
+                argv = [self._pop() for _ in range(argc)][::-1]
+                result = self.native_frame_hook(self, func_ptr, argc, argv) & MASK64
+                self.locals[0:8] = result.to_bytes(8, 'little')
+                self._push(result)
+            elif m == 'n_call_frame_span' and self.native_frame_hook is not None:
+                if len(self.stack) < 3:
+                    raise DaedalusError("n_call_frame_span stack underflow")
+                address, size, func_ptr = self.stack[-3:]
+                if not func_ptr or size > 480 or size % 8 or (size and not address) or address > MASK64-size:
+                    raise DaedalusError("invalid n_call_frame_span contract")
+                argv = [int.from_bytes(self.locals[n:n+8], 'little') for n in (8, 16, 64, 72)]
+                for offset in range(0, size, 8):
+                    buf, idx = self._mem_ref(address+offset, 8)
+                    argv.append(int.from_bytes(buf[idx:idx+8], 'little'))
+                del self.stack[-3:]
+                result = self.native_frame_hook(self, func_ptr, len(argv), argv) & MASK64
+                self.locals[0:8] = result.to_bytes(8, 'little')
+                self._push(result)
             elif m.startswith('n_'):
                 raise NativeOpUnsupported(m)
             else:

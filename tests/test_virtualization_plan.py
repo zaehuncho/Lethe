@@ -21,6 +21,7 @@ pytest.importorskip("keystone")
 
 import virtualization_plan as plan  # noqa: E402
 import win64_thunk  # noqa: E402
+import x64_lifter  # noqa: E402
 import daedalus_asm  # noqa: E402
 import daedalus_ref  # noqa: E402
 import daedalus_rolling  # noqa: E402
@@ -30,6 +31,216 @@ from keystone import KS_ARCH_X86, KS_MODE_64, Ks  # noqa: E402
 
 _KS = Ks(KS_ARCH_X86, KS_MODE_64)
 _EXEC = 0x60000020
+
+
+@pytest.mark.parametrize(
+    ("source", "maximum"),
+    [
+        ("sub rsp, 0x58; mov qword ptr [rsp+0x28], 13; add rsp, 0x58; ret", 0x58),
+        ("sub rsp, 0x200; mov qword ptr [rsp], 1; add rsp, 0x200; ret", 0x200),
+        ("push rbp; mov rbp, rsp; sub rsp, 0x58; add rsp, 0x58; pop rbp; ret", 0x60),
+    ],
+)
+def test_materialized_source_stack_window_proves_bounded_frames(
+    source: str, maximum: int
+) -> None:
+    code = _asm(source)
+    assert x64_lifter.validate_materialized_stack_window(
+        code, window_size=win64_thunk.STACK_WINDOW_SIZE
+    ) == maximum
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "sub rsp, 0x208; add rsp, 0x208; ret",
+        "mov rax, [rsp-0x220]; ret",
+        "lea rax, [rsp-0x220]; ret",
+        "mov rsp, rax; ret",
+        "and rsp, -16; ret",
+        "sub rsp, 0x58; ret",
+    ],
+)
+def test_materialized_source_stack_window_rejects_unproven_frames(
+    source: str,
+) -> None:
+    with pytest.raises(x64_lifter.LiftUnsupported):
+        x64_lifter.validate_materialized_stack_window(
+            _asm(source), window_size=win64_thunk.STACK_WINDOW_SIZE
+        )
+
+
+def test_selected_function_plan_rejects_stack_window_overflow() -> None:
+    source = _asm("sub rsp, 0x208; mov qword ptr [rsp], 13; "
+                  "add rsp, 0x208; ret")
+    with pytest.raises(plan.FunctionRejected, match="source stack depth"):
+        _compile(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "mov rax, [rsp+rcx*8]; ret",
+        "mov [rsp+rcx*8], rax; ret",
+        "lea rax, [rsp+rcx*8]; ret",
+        "mov [rsp+rcx], rax; ret",
+        "sub rsp, 0x40; mov rax, [rsp+rcx*8+0x20]; add rsp, 0x40; ret",
+        "test rdx, rdx; je done; mov [rsp+rcx*8], rax; done: ret",
+        "call inner; ret; inner: mov rax, [rsp+rcx*8]; ret",
+    ],
+)
+def test_materialized_stack_rejects_unbounded_index_in_validator_and_plan(
+    source: str,
+) -> None:
+    code = _asm(source)
+    with pytest.raises(x64_lifter.LiftUnsupported, match="unbounded source stack"):
+        x64_lifter.validate_materialized_stack_window(
+            code, window_size=win64_thunk.STACK_WINDOW_SIZE
+        )
+    with pytest.raises(plan.FunctionRejected, match="unbounded source stack"):
+        _compile(code)
+
+
+@pytest.mark.parametrize("source", [
+    "mov eax, [esp]; ret",
+    "lea eax, [esp-0x20]; ret",
+])
+def test_materialized_stack_rejects_truncated_stack_address(source: str) -> None:
+    with pytest.raises(x64_lifter.LiftUnsupported, match="unindexed 64-bit RSP"):
+        x64_lifter.validate_materialized_stack_window(
+            _asm(source), window_size=win64_thunk.STACK_WINDOW_SIZE
+        )
+
+
+@pytest.mark.parametrize(("source", "maximum"), [
+    ("mov rax, [rsp+0x28]; ret", 0),
+    ("mov rax, [rsp-0x200]; ret", 0),
+    ("sub rsp, 0x40; lea rcx, [rsp+0x20]; add rsp, 0x40; ret", 0x40),
+    ("mov rax, [rcx+rdx*8]; ret", 0),
+    ("lea rax, [rcx+rdx*8]; ret", 0),
+])
+def test_materialized_stack_keeps_fixed_arguments_and_nonstack_indexing(
+    source: str, maximum: int,
+) -> None:
+    code = _asm(source)
+    assert x64_lifter.validate_materialized_stack_window(
+        code, window_size=win64_thunk.STACK_WINDOW_SIZE
+    ) == maximum
+    assert len(_compile(code).functions) == 1
+
+
+@pytest.mark.parametrize("source", [
+    "mov rbp, rsp; mov rax, [rbp-0x220]; ret",
+    "mov r10, rsp; mov [r10+rcx*8], rax; ret",
+    "lea rdx, [rsp-0x200]; sub rdx, 0x20; mov [rdx], rax; ret",
+    "mov r10, rsp; mov r11, r10; mov rax, [r11-0x208]; ret",
+    "mov r10, rsp; sub r10, rcx; mov [r10], rax; ret",
+    "mov r10, rsp; lea r11, [r10+rcx]; ret",
+    "mov r10, rsp; mov rax, [r10d]; ret",
+    "mov r10, rsp; mov eax, r10d; ret",
+    "mov r10, rsp; mov r10b, 1; ret",
+    "mov r10, rsp; movq xmm0, r10; movq r11, xmm0; ret",
+    "mov r10, rsp; mov rax, gs:[r10]; ret",
+    "mov r10, rsp; cmovz rax, r10; mov rax, [rax-0x208]; ret",
+    "mov r10, rsp; mov [rcx], r10; ret",
+    "sub rsp, 0x28; mov r10, rsp; mov [rsp+8], r10; "
+    "mov r11, [rsp+8]; mov rax, [r11-0x208]; add rsp, 0x28; ret",
+    "sub rsp, 0x28; mov r10, rsp; mov [rsp+8], r10; "
+    "mov byte ptr [rsp+8], 1; add rsp, 0x28; ret",
+    "sub rsp, 0x28; mov r10, rsp; mov [rsp+8], r10; "
+    "movq xmm0, [rsp+8]; add rsp, 0x28; ret",
+    "mov r10, rsp; push r10; pop r11; mov rax, [r11-0x208]; ret",
+    "mov r10, rsp; test rcx, rcx; je good; sub r10, 0x208; "
+    "good: mov rax, [r10]; ret",
+    "mov r10, rsp; call inner; ret; inner: mov rax, [r10-0x208]; ret",
+    "call inner; mov rax, [r10-0x208]; ret; inner: mov r10, rsp; ret",
+    "mov r10, rsp; again: sub r10, 8; test rcx, rcx; jne again; ret",
+    "sub rsp, 0x28; mov r10, rsp; mov [rsp+8], r10; mov [rcx], rax; "
+    "mov r11, [rsp+8]; mov rax, [r11]; add rsp, 0x28; ret",
+])
+def test_materialized_stack_rejects_unbounded_or_unmodeled_derived_pointers(source):
+    code = _asm(source)
+    with pytest.raises(x64_lifter.LiftUnsupported, match="source stack"):
+        x64_lifter.validate_materialized_stack_window(
+            code, window_size=win64_thunk.STACK_WINDOW_SIZE
+        )
+    with pytest.raises(plan.FunctionRejected, match="source stack"):
+        _compile(code)
+
+
+@pytest.mark.parametrize(("source", "maximum"), [
+    ("mov r10, rsp; mov rax, [r10+0x28]; ret", 0),
+    ("sub rsp, 0x40; mov r10, rsp; mov [r10], rax; add rsp, 0x40; ret", 0x40),
+    ("mov r10, rsp; sub r10, 0x100; add r10, 0x20; mov rax, [r10]; ret", 0),
+    ("mov r10, rsp; mov r11, r10; lea rax, [r11-0x200]; ret", 0),
+    ("push rbp; mov rbp, rsp; sub rsp, 0x40; mov [rbp-0x20], rax; "
+     "mov rsp, rbp; pop rbp; ret", 0x48),
+    ("push rbp; mov rbp, rsp; sub rsp, 0x40; mov rax, [rbp+0x30]; leave; ret", 0x48),
+    ("sub rsp, 0x28; mov r10, rsp; mov [rsp+8], r10; mov r11, [rsp+8]; "
+     "mov rax, [r11]; add rsp, 0x28; ret", 0x28),
+    ("mov r10, rsp; push r10; pop r11; mov rax, [r11+0x28]; ret", 8),
+    ("sub rsp, 0x28; mov r10, rsp; push r10; pop qword ptr [rsp+8]; "
+     "mov r11, [rsp+8]; mov rax, [r11]; add rsp, 0x28; ret", 0x30),
+    ("mov r10, rsp; mov eax, 1; xchg r10, rax; mov rdx, [rax+0x28]; ret", 0),
+    ("mov r10, rsp; mov r10d, 1; add r10d, 2; ret", 0),
+    ("mov r10, rsp; cmovz rax, r10; ret", 0),
+    ("mov r10, rsp; xor r10d, r10d; ret", 0),
+    ("mov r10, rsp; mov r10, rcx; mov rax, [r10+rdx*8]; ret", 0),
+    ("mov r10, rsp; test rcx, rcx; je done; lea r10, [rsp-0x20]; "
+     "done: mov rax, [r10]; ret", 0),
+    ("mov r10, rsp; call inner; mov rax, [r10+0x28]; ret; "
+     "inner: push r10; pop r11; mov rax, [r11+0x28]; ret", 0x10),
+    ("sub rsp, 0x28; mov r10, rsp; mov [rsp+8], r10; "
+     "mov qword ptr [rsp+8], 1; mov rax, [rsp+8]; add rsp, 0x28; ret", 0x28),
+    ("mov rax, rcx; mov [rax+rdx*8], r8; ret", 0),
+    ("push rbp; mov rbp, rsp; sub rsp, 0x28; mov [rsp+8], rbp; "
+     "mov rsp, [rsp+8]; pop rbp; ret", 0x30),
+])
+def test_materialized_stack_tracks_bounded_aliases_and_preserves_opaque_inputs(source, maximum):
+    code = _asm(source)
+    assert x64_lifter.validate_materialized_stack_window(
+        code, window_size=win64_thunk.STACK_WINDOW_SIZE
+    ) == maximum
+    assert len(_compile(code).functions) == 1
+
+
+@pytest.mark.parametrize("source", [
+    "mov rcx, rsp; call 0x4000; ret",
+    "mov r11, rsp; call 0x4000; ret",
+    "sub rsp, 0x38; mov r10, rsp; mov [rsp+0x20], r10; call 0x4000; add rsp, 0x38; ret",
+])
+def test_materialized_stack_rejects_opaque_native_pointer_escape(source):
+    with pytest.raises(x64_lifter.LiftUnsupported, match="native source stack pointer escape"):
+        x64_lifter.validate_materialized_stack_window(
+            _asm(source), window_size=win64_thunk.STACK_WINDOW_SIZE,
+            native_call_targets={0x4000},
+        )
+
+
+def test_materialized_stack_keeps_nonargument_alias_spills_across_native_call():
+    code = _asm("sub rsp, 0x58; mov r10, rsp; mov [rsp+0x48], r10; "
+                "mov r10d, 0; call 0x4000; mov r11, [rsp+0x48]; "
+                "mov rax, [r11]; add rsp, 0x58; ret")
+    assert x64_lifter.validate_materialized_stack_window(
+        code, window_size=win64_thunk.STACK_WINDOW_SIZE,
+        native_call_targets={0x4000},
+    ) == 0x58
+
+
+@pytest.mark.parametrize("source", ["push word ptr [rsp]; ret", "push ax; ret"])
+def test_materialized_stack_rejects_unmodeled_push_width(source):
+    with pytest.raises(x64_lifter.LiftUnsupported, match="source stack PUSH width"):
+        x64_lifter.validate_materialized_stack_window(
+            _asm(source), window_size=win64_thunk.STACK_WINDOW_SIZE
+        )
+
+
+def test_materialized_stack_rejects_implicit_alias_pointer_adjustment():
+    with pytest.raises(x64_lifter.LiftUnsupported, match="source stack pointer transfer"):
+        x64_lifter.validate_materialized_stack_window(
+            _asm("mov rsi, rsp; mov rdi, rcx; movsq; ret"),
+            window_size=win64_thunk.STACK_WINDOW_SIZE,
+        )
 
 
 def _asm(source: str, *, rva: int = 0x1000) -> bytes:
@@ -186,7 +397,7 @@ def test_valid_local_branch_leaf_emits_complete_manifest() -> None:
         ("DIR64", function.descriptor_rva + 8),
         ("DIR64", function.descriptor_rva + 16),
     ]
-    assert relocations[0].target_symbol == "daedalus_x64_enter_common"
+    assert relocations[0].target_symbol == "daedalus_x64_enter_common_stack512"
     assert relocations[1].target_rva == function.descriptor_rva
     assert relocations[2].target_rva == function.program_rva
     assert relocations[3].target_rva == 0
@@ -197,6 +408,15 @@ def test_valid_local_branch_leaf_emits_complete_manifest() -> None:
         "direct_only_thunk": True,
         "exception_handlers_supported": False,
         "external_calls_supported": False,
+        "direct_native_calls_supported": False,
+        "rip_relative_import_calls_supported": False,
+        "guard_cf_dispatch_calls_supported": False,
+        "native_call_volatile_frame_round_trip": False,
+        "native_call_positional_fp_supported": False,
+        "native_call_bounded_eight_argument_abi": False,
+        "native_call_bounded_outgoing_span_abi": False,
+        "native_import_leaf_call_frame_proven": False,
+        "guard_cf_original_dispatch_invoked": False,
         "external_interior_entries_supported": False,
         "direct_internal_calls_supported": True,
         "leaf_only": True,
@@ -209,7 +429,13 @@ def test_valid_local_branch_leaf_emits_complete_manifest() -> None:
         "xfg_function_hash_emitted": False,
         "xmm_register_state_captured": True,
         "xmm_register_moves_and_xor_supported": True,
+        "xmm_and_or_family_supported": True,
+        "xmm_logical_memory_sources_supported": True,
+        "xmm_scalar_float_moves_supported": True,
+        "xmm_half_lane_moves_supported": True,
+        "xmm_byte_shifts_supported": True,
         "xmm_scalar_memory_transfers_supported": True,
+        "xmm_aligned_128bit_memory_transfers_supported": True,
         "xmm_unaligned_128bit_memory_transfers_supported": True,
         "simd_fp_arithmetic_supported": False,
         "return_address_shadow_validated": False,
@@ -902,3 +1128,10 @@ def test_rip_reference_cannot_address_another_selected_extent() -> None:
             generated_text_rva=0x5000,
             generated_data_rva=0x7000,
         )
+
+
+def test_pre_frame_runtime_mapping_is_rejected_instead_of_scalar_fallback():
+    old=dict(daedalus_asm.OPCODES)
+    old.pop("n_call_frame")
+    with pytest.raises(plan.VirtualizationPlanError,match="incomplete; missing n_call_frame"):
+        plan.OpcodeTable.from_mapping(old,identity="pre-frame-runtime")

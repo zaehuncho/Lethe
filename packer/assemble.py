@@ -637,8 +637,8 @@ def _read_original_header(input_path: Optional[str], parsed) -> _OrigHeader:
     h = _OrigHeader()
     # fallbacks from parsed (if pe_analyze surfaced them)
     h.subsystem = _get(parsed, "subsystem", default=h.subsystem)
-    h.export_rva = _get(parsed, "export_rva", "exports_rva", default=0)
-    h.export_size = _get(parsed, "export_size", "exports_size", default=0)
+    h.export_rva = _get(parsed, "export_directory_rva", "export_rva", "exports_rva", default=0)
+    h.export_size = _get(parsed, "export_directory_size", "export_size", "exports_size", default=0)
 
     path = input_path or _get(parsed, "input_path", "path", default=None)
     if path and os.path.isfile(path):
@@ -672,6 +672,17 @@ def _read_original_header(input_path: Optional[str], parsed) -> _OrigHeader:
     return h
 
 
+def _require_exe_export_support(stub, orig: _OrigHeader, *, is_dll: bool) -> None:
+    """Do not emit an exported EXE for a runtime that cannot verify its table."""
+    if is_dll or not (orig.export_rva or orig.export_size):
+        return
+    capability_rva = stub.find_export_rva("lethe_exe_export_abi")
+    if capability_rva is None or stub.cstr_at_rva(capability_rva) != "1":
+        raise AssembleError(
+            "EXE export preservation requires lethe_exe_export_abi=1; "
+            "rebuild the stub from matching sources")
+
+
 # ---------------------------------------------------------------------------
 # stub loading (LIEF mandated; guarded)
 # ---------------------------------------------------------------------------
@@ -698,7 +709,9 @@ def _validate_release_stub_manifest(stub_path: str, blob: bytes) -> None:
 
 def _load_stub(stub_path: str, *, require_release_manifest: bool = False,
                expected_sha256: Optional[str] = None,
-               allow_unverified_stub_for_tests: bool = False) -> _StubImage:
+                allow_unverified_stub_for_tests: bool = False,
+                promotion_runtime_capability_path: Optional[str] = None,
+                promotion_runtime_capability_nonce: Optional[str] = None) -> _StubImage:
     if not os.path.isfile(stub_path):
         raise AssembleError(
             f"prebuilt stub not found: {stub_path}\n"
@@ -707,6 +720,15 @@ def _load_stub(stub_path: str, *, require_release_manifest: bool = False,
             "production release.")
     with open(stub_path, "rb") as stub_file:
         blob = stub_file.read()
+    if ((promotion_runtime_capability_path is None) != (
+            promotion_runtime_capability_nonce is None)):
+        raise AssembleError(
+            "promotion runtime capability path and nonce must be supplied together")
+    if (allow_unverified_stub_for_tests
+            and promotion_runtime_capability_path is not None):
+        raise AssembleError(
+            "promotion runtime capability cannot combine with the test-only "
+            "unverified-stub override")
     if expected_sha256 is not None:
         normalized = expected_sha256.strip().lower()
         if (len(normalized) != 64
@@ -716,11 +738,19 @@ def _load_stub(stub_path: str, *, require_release_manifest: bool = False,
             raise AssembleError(
                 "stub changed after virtualization geometry was computed")
     if require_release_manifest:
+        if promotion_runtime_capability_path is not None:
+            raise AssembleError(
+                "promotion runtime capability cannot be used for a release stub")
         _validate_release_stub_manifest(stub_path, blob)
     else:
         if not allow_unverified_stub_for_tests:
             try:
-                release_attestation.validate_candidate_identity(Path(stub_path))
+                if promotion_runtime_capability_path is None:
+                    release_attestation.validate_candidate_identity(Path(stub_path))
+                else:
+                    provisional = release_attestation.validate_promotion_runtime_provisional_candidate(
+                        Path(stub_path), Path(promotion_runtime_capability_path),
+                        promotion_runtime_capability_nonce)
             except (OSError, release_attestation.ReleaseAttestationError) as exc:
                 raise AssembleError(
                     "explicit stub is not a verified candidate bundle; raw native "
@@ -774,7 +804,9 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
                     options=None,
                     stub_path: Optional[str] = None,
                     expected_stub_sha256: Optional[str] = None,
-                    allow_unverified_stub_for_tests: bool = False) -> AssembleResult:
+                    allow_unverified_stub_for_tests: bool = False,
+                    promotion_runtime_capability_path: Optional[str] = None,
+                    promotion_runtime_capability_nonce: Optional[str] = None) -> AssembleResult:
     """Assemble and write the packed output PE. Raises ``AssembleError`` on any
     unrecoverable problem (the orchestrator turns that into ``PackResult.ok=False``)."""
     # -- pull the semantic inputs (tolerant to field-name drift) -------------
@@ -806,7 +838,9 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
     stub = _load_stub(
         resolved_stub_path, require_release_manifest=(stub_path is None),
         expected_sha256=expected_stub_sha256,
-        allow_unverified_stub_for_tests=allow_unverified_stub_for_tests)
+        allow_unverified_stub_for_tests=allow_unverified_stub_for_tests,
+        promotion_runtime_capability_path=promotion_runtime_capability_path,
+        promotion_runtime_capability_nonce=promotion_runtime_capability_nonce)
     stub_packinfo_rva = stub.find_packinfo_rva()
     stub_packinfo_header = stub.read_at_rva(stub_packinfo_rva, 12)
     if len(stub_packinfo_header) != 12:
@@ -849,6 +883,7 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
     FA = 0x200      # FileAlignment    (output; MSVC default)
 
     orig = _read_original_header(input_path, parsed)
+    _require_exe_export_support(stub, orig, is_dll=is_dll)
 
     # -- 1. graft geometry: one constant delta for the whole stub -----------
     stub_secs = [s for s in stub.sections]
@@ -1028,7 +1063,9 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
     descs: List[container.SectionDesc] = [d for (_ct, d) in protected]
     (rsrc_rva, rsrc_bytes,
      rsrc_directory_rva, rsrc_directory_size) = _extract_rsrc(parsed)
-    dll_export_snapshot = _dll_export_snapshot(parsed, orig) if is_dll else {}
+    # The historical dll_export_* ABI slots also authenticate EXE exports.
+    # DLL_PRELOAD_IAT remains exclusively a DLL import-lifecycle flag.
+    dll_export_snapshot = _dll_export_snapshot(parsed, orig)
     dll_export_rva = int(orig.export_rva) if dll_export_snapshot else 0
     dll_export_size = int(orig.export_size) if dll_export_snapshot else 0
     dll_export_hash = bytes(16)
@@ -1318,6 +1355,23 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
     # Keep the real magic intact for deterministic post-pack validation.
     _patch_into_out_sections(out_sections, g_packinfo_rva, packinfo_bytes)
 
+    # Preserve the source module's supported extended DLL characteristics
+    # (e.g. CET Shadow Stack) by re-declaring them on the packed output. The
+    # output *is* the stub image, so refuse to declare a bit the resident stub
+    # cannot actually back -- rebuild the stub with the matching mitigation
+    # (/CETCOMPAT) rather than emit a false, faulting declaration.
+    ext_dll_characteristics = int(
+        _get(parsed, "extended_dll_characteristics", default=0))
+    if ext_dll_characteristics:
+        stub_ext = _stub_extended_dll_characteristics(stub)
+        missing = ext_dll_characteristics & ~stub_ext
+        if missing:
+            raise AssembleError(
+                "cannot preserve source extended DLL characteristics "
+                f"0x{ext_dll_characteristics:X}: the stub does not declare "
+                f"0x{missing:X}. Rebuild the stub with the matching mitigation "
+                "(e.g. /CETCOMPAT).")
+
     # -- 10. serialize the PE to disk ----------------------------------------
     out_sections.sort(key=lambda s: s.rva)
     _serialize(
@@ -1334,9 +1388,10 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
         delay_import_dir=(
             int(_get(parsed, "delay_import_rva", default=0)),
             int(_get(parsed, "delay_import_size", default=0))),
-        export_dir=(orig.export_rva, orig.export_size) if (is_dll and orig.export_rva) else (0, 0),
+        export_dir=(orig.export_rva, orig.export_size),
         load_config_dir=load_config_dir,
         guard_cf_enabled=cfg_plan.source_guard_cf_enabled,
+        ext_dll_characteristics=ext_dll_characteristics,
     )
 
     size_of_image = _align_up(
@@ -1352,6 +1407,39 @@ def build_output_pe(parsed, artifacts, output_path: str, *,
 def _grafted_dir(d: Tuple[int, int], delta: int) -> Tuple[int, int]:
     rva, size = d
     return (rva + delta, size) if rva else (0, 0)
+
+
+_IMAGE_DEBUG_DIRECTORY = struct.Struct("<IIHHIIII")  # 28 bytes
+_IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS = 20
+
+
+def _stub_extended_dll_characteristics(stub: "_StubImage") -> int:
+    """OR of the extended DLL characteristics the stub image itself declares.
+
+    The packed output is the stub image, so it may only declare a mitigation
+    (e.g. CET Shadow Stack) that the resident stub code actually supports. This
+    reads the stub's own IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS entries, built
+    from its link options (``/CETCOMPAT``).
+    """
+    rva, size = stub.dir(DIR_DEBUG)
+    if not rva or size < _IMAGE_DEBUG_DIRECTORY.size:
+        return 0
+    entry_count = size // _IMAGE_DEBUG_DIRECTORY.size
+    found = 0
+    try:
+        blob = stub.read_at_rva(rva, entry_count * _IMAGE_DEBUG_DIRECTORY.size)
+    except Exception:
+        return 0
+    for i in range(entry_count):
+        (_ch, _ts, _maj, _min, dtype, dsize, drva, _dptr) = \
+            _IMAGE_DEBUG_DIRECTORY.unpack_from(blob, i * _IMAGE_DEBUG_DIRECTORY.size)
+        if dtype != _IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS or dsize != 4 or not drva:
+            continue
+        try:
+            found |= struct.unpack("<I", stub.read_at_rva(drva, 4))[0]
+        except Exception:
+            continue
+    return found
 
 
 def _sec_name(name) -> str:
@@ -1406,8 +1494,15 @@ def _extract_rsrc(parsed) -> Tuple[int, bytes, int, int]:
     return (section_rva, section_bytes, directory_rva, directory_size)
 
 
-def _dll_export_snapshot(parsed, orig: _OrigHeader) -> dict[int, bytes]:
-    """Build the minimal file-backed export bytes Windows needs before DllMain.
+def _dll_export_snapshot(
+        parsed, orig: _OrigHeader, *,
+        export_name_allowlist: Optional[tuple[str, ...]] = None,
+) -> dict[int, bytes]:
+    """Build the minimal loader-visible export bytes for either EXEs or DLLs.
+
+    The helper and PackInfo fields retain their historical DLL names. For EXEs,
+    this preserves post-startup GetProcAddress and plugin callbacks; it does not
+    make original code callable before the protected runtime has initialized.
 
     A dependent image resolves a DLL's static imports *before* the dependency's
     entry point runs.  Protected sections are otherwise emitted as zero-backed
@@ -1420,6 +1515,11 @@ def _dll_export_snapshot(parsed, orig: _OrigHeader) -> dict[int, bytes]:
     ordinal arrays or strings escape the declared export directory instead of
     emitting a partial table that happens to work with ``GetProcAddress`` but
     fails when the Windows loader resolves a static consumer.
+
+    Direct targets must name a restored source section, including its raw tail
+    or zero-fill/BSS extent. Zero address-table entries remain ordinal holes.
+    Header targets and alignment padding are unsupported: output headers are
+    rebuilt, and bytes outside source section extents are not restored.
     """
     export_rva = int(orig.export_rva)
     export_size = int(orig.export_size)
@@ -1429,14 +1529,25 @@ def _dll_export_snapshot(parsed, orig: _OrigHeader) -> dict[int, bytes]:
         raise AssembleError(
             "DLL export directory must have a nonzero RVA and at least a "
             "40-byte IMAGE_EXPORT_DIRECTORY")
+    image_size = int(_get(parsed, "size_of_image", "sizeof_image"))
     export_end = export_rva + export_size
-    if export_end > int(_get(parsed, "size_of_image", "sizeof_image")):
+    if export_end > image_size:
         raise AssembleError("DLL export directory escapes SizeOfImage")
+
+    source_sections = list(_get(parsed, "sections", default=[]) or [])
+    mapped_ranges = []
+    for section in source_sections:
+        section_rva = int(_get(section, "rva", "virtual_address"))
+        section_span = max(
+            int(_get(section, "virtual_size", "vsize", default=0)),
+            len(_get(section, "raw", "content", "data", default=b"")))
+        if section_rva > 0 and section_span > 0 and section_rva + section_span <= image_size:
+            mapped_ranges.append((section_rva, section_rva + section_span))
 
     owner = None
     owner_raw = b""
     owner_rva = 0
-    for section in _get(parsed, "sections", default=[]) or []:
+    for section in source_sections:
         section_rva = int(_get(section, "rva", "virtual_address"))
         section_raw = bytes(_get(section, "raw", "content", "data", default=b""))
         if (section_rva <= export_rva and
@@ -1468,26 +1579,173 @@ def _dll_export_snapshot(parsed, orig: _OrigHeader) -> dict[int, bytes]:
     if function_count > export_size // 4 or name_count > export_size // 2:
         raise AssembleError("DLL export table count exceeds its declared span")
     export_cstr(module_name_rva, "module name")
-    functions = export_slice(
+    functions = (export_slice(
         functions_rva, function_count * 4, "address table")
-    names = export_slice(names_rva, name_count * 4, "name-pointer table")
-    ordinals = export_slice(
+        if function_count else b"")
+    names = (export_slice(
+        names_rva, name_count * 4, "name-pointer table")
+        if name_count else b"")
+    ordinals = (export_slice(
         ordinals_rva, name_count * 2, "name-ordinal table")
+        if name_count else b"")
+    name_records = []
     for index in range(name_count):
         ordinal = struct.unpack_from("<H", ordinals, index * 2)[0]
         if ordinal >= function_count:
             raise AssembleError("DLL export name ordinal exceeds address table")
         name_rva = struct.unpack_from("<I", names, index * 4)[0]
         export_cstr(name_rva, f"name[{index}]")
+        name_tail = export_slice(
+            name_rva, export_end - name_rva, f"name[{index}]")
+        nul = name_tail.find(b"\0")
+        if nul < 0:  # export_cstr above enforces this; keep indexing explicit.
+            raise AssembleError(f"DLL export name[{index}] is not NUL-terminated")
+        name_records.append((name_tail[:nul], name_rva, nul + 1, ordinal, index))
+    forwarder_ranges = []
     for index in range(function_count):
         target_rva = struct.unpack_from("<I", functions, index * 4)[0]
         if export_rva <= target_rva < export_end:
             export_cstr(target_rva, f"forwarder[{index}]")
+            forwarder_tail = export_slice(
+                target_rva, export_end - target_rva, f"forwarder[{index}]")
+            nul = forwarder_tail.find(b"\0")
+            forwarder_ranges.append((target_rva, target_rva + nul + 1))
+        elif target_rva and not any(
+                start <= target_rva < end for start, end in mapped_ranges):
+            raise AssembleError(
+                f"export direct target[{index}] does not name a mapped source section")
 
-    sparse = bytearray(len(owner_raw))
+    if export_name_allowlist is not None:
+        if not isinstance(export_name_allowlist, tuple):
+            raise AssembleError("DLL export-name allowlist must be a tuple")
+        requested = []
+        for name in export_name_allowlist:
+            if not isinstance(name, str) or not name or "\0" in name:
+                raise AssembleError(
+                    "DLL export names must be nonempty strings without NUL")
+            try:
+                encoded = name.encode("ascii")
+            except UnicodeEncodeError as exc:
+                raise AssembleError(
+                    "DLL export names must be ASCII") from exc
+            requested.append(encoded)
+        if len(set(requested)) != len(requested):
+            raise AssembleError("DLL export-name allowlist contains duplicates")
+        by_name = {}
+        for record in name_records:
+            by_name.setdefault(record[0], []).append(record)
+        if any(len(matches) > 1 for matches in by_name.values()):
+            raise AssembleError("cannot filter ambiguous duplicate DLL export names")
+        for name in requested:
+            matches = by_name.get(name, ())
+            if not matches:
+                raise AssembleError(
+                    "DLL export-name allowlist entry is absent: "
+                    f"{name.decode('ascii')!r}")
+            if len(matches) != 1:
+                raise AssembleError(
+                    "DLL export-name allowlist entry is ambiguous: "
+                    f"{name.decode('ascii')!r}")
+
+        selected = [by_name[name][0] for name in requested]
+        selected.sort(key=lambda record: record[0])
+        if any(not record[0] for record in name_records):
+            raise AssembleError("cannot filter an empty DLL export name")
+        string_ranges = sorted(
+            (record[1], record[1] + record[2]) for record in name_records)
+        for previous, current in zip(string_ranges, string_ranges[1:]):
+            if current[0] < previous[1]:
+                raise AssembleError(
+                    "cannot filter overlapping or aliased DLL export-name strings")
+        module_tail = export_slice(
+            module_name_rva, export_end - module_name_rva, "module name")
+        module_nul = module_tail.find(b"\0")
+        fixed_ranges = [(export_rva, export_rva + 40)]
+        if function_count:
+            fixed_ranges.append((functions_rva, functions_rva + function_count * 4))
+        if name_count:
+            fixed_ranges.extend((
+                (names_rva, names_rva + name_count * 4),
+                (ordinals_rva, ordinals_rva + name_count * 2),
+            ))
+        fixed_ranges.append((module_name_rva, module_name_rva + module_nul + 1))
+        fixed_ranges.extend(forwarder_ranges)
+        ordered_fixed = sorted(
+            (start, end) for start, end in fixed_ranges if end > start)
+        for previous, current in zip(ordered_fixed, ordered_fixed[1:]):
+            if current[0] < previous[1]:
+                raise AssembleError("cannot filter overlapping DLL export metadata")
+        for name_range in string_ranges:
+            if any(name_range[0] < end and start < name_range[1]
+                   for start, end in fixed_ranges):
+                raise AssembleError(
+                    "cannot filter DLL export-name string overlapping export metadata")
+
+        owner_mutable = bytearray(owner_raw)
+        for record in name_records:
+            if record not in selected:
+                offset = record[1] - owner_rva
+                owner_mutable[offset:offset + record[2]] = bytes(record[2])
+        if name_count:
+            name_table_offset = names_rva - owner_rva
+            ordinal_table_offset = ordinals_rva - owner_rva
+            compact_names = b"".join(struct.pack("<I", row[1]) for row in selected)
+            compact_ordinals = b"".join(struct.pack("<H", row[3]) for row in selected)
+            name_table_size = name_count * 4
+            ordinal_table_size = name_count * 2
+            owner_mutable[name_table_offset:name_table_offset + name_table_size] = (
+                compact_names + bytes(name_table_size - len(compact_names)))
+            owner_mutable[
+                ordinal_table_offset:ordinal_table_offset + ordinal_table_size
+            ] = compact_ordinals + bytes(
+                ordinal_table_size - len(compact_ordinals))
+        struct.pack_into(
+            "<I", owner_mutable, export_rva - owner_rva + 24, len(selected))
+        owner_raw = bytes(owner_mutable)
+
     start = export_rva - owner_rva
+    # Only the prefix through the authenticated export span needs file backing.
+    # The section retains its original mapped extent through VirtualSize in the
+    # caller; bytes after this prefix were already zero in the placeholder and
+    # the loader supplies that zero-fill without storing it in the packed file.
+    # Do not strip zeros inside the declared span or mutate the source payload.
+    sparse = bytearray(start + export_size)
     sparse[start:start + export_size] = owner_raw[start:start + export_size]
     return {owner_rva: bytes(sparse)}
+
+
+def filter_dll_export_names(parsed, allowlist: tuple[str, ...]) -> None:
+    """Apply an exact export-name allowlist to authenticated DLL plaintext.
+
+    Export ordinals and their address table remain intact. Only unlisted name
+    lookup strings are removed; callers must account for consumers that use
+    GetProcAddress by name. The edited section bytes then flow through payload
+    encryption and the loader-visible early-import snapshot.
+    """
+    export_rva = int(_get(
+        parsed, "export_directory_rva", "export_rva", default=0))
+    export_size = int(_get(
+        parsed, "export_directory_size", "export_size", default=0))
+    if not export_rva or not export_size:
+        raise AssembleError("cannot filter names from a DLL without exports")
+    orig = _read_original_header(None, parsed)
+    snapshot = _dll_export_snapshot(
+        parsed, orig, export_name_allowlist=allowlist)
+    if len(snapshot) != 1:
+        raise AssembleError("filtered DLL export snapshot has ambiguous ownership")
+    owner_rva, sparse = next(iter(snapshot.items()))
+    owner = next((section for section in
+                  _get(parsed, "sections", default=[]) or []
+                  if int(_get(section, "rva", "virtual_address")) == owner_rva), None)
+    if owner is None:
+        raise AssembleError("filtered DLL export owner section disappeared")
+    raw = bytearray(bytes(_get(owner, "raw", "content", "data", default=b"")))
+    offset = export_rva - owner_rva
+    if (offset < 0 or offset + export_size > len(raw)
+            or offset + export_size > len(sparse)):
+        raise AssembleError("filtered DLL export span is outside its owner section")
+    raw[offset:offset + export_size] = sparse[offset:offset + export_size]
+    owner.raw = bytes(raw)
 
 
 def _patch_into_out_sections(out_sections: List[_OutSection], rva: int,
@@ -1508,7 +1766,24 @@ def _serialize(path, sections: List[_OutSection], image_base: int, SA: int,
                base_of_code: int, import_dir, reloc_dir, iat_dir, rsrc_dir,
                export_dir, tls_dir, load_config_dir=(0, 0),
                guard_cf_enabled: bool = False,
-               delay_import_dir=(0, 0)) -> None:
+               delay_import_dir=(0, 0),
+               ext_dll_characteristics: int = 0) -> None:
+    # Synthesize an outer debug directory that re-declares the source module's
+    # supported extended DLL characteristics (CET Shadow Stack). It is one
+    # IMAGE_DEBUG_DIRECTORY (type 20) entry plus the 4-byte DWORD it points at,
+    # in a dedicated read-only section appended after every other section. The
+    # RVA/offset fields are backfilled once file layout is known.
+    debug_section = None
+    if ext_dll_characteristics:
+        dbg_rva = _align_up(max(s.rva + s.vsize for s in sections), SA)
+        debug_section = _OutSection(
+            name=".ldbg",
+            rva=dbg_rva,
+            vsize=_IMAGE_DEBUG_DIRECTORY.size + 4,
+            characteristics=IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            raw=b"\x00" * (_IMAGE_DEBUG_DIRECTORY.size + 4),
+        )
+        sections = list(sections) + [debug_section]
     num_sections = len(sections)
     e_lfanew = 0x80
     headers_end = e_lfanew + 4 + 20 + IMAGE_SIZEOF_OPTIONAL_HEADER64 + num_sections * 40
@@ -1533,6 +1808,26 @@ def _serialize(path, sections: List[_OutSection], image_base: int, SA: int,
             raw_sizes[id(s)] = 0
             raw_ptrs[id(s)] = 0
     size_of_image = _align_up(max(s.rva + s.vsize for s in sections), SA)
+
+    # Backfill the synthesized debug directory now that its RVA and file offset
+    # are fixed: a type-20 entry pointing at the trailing 4-byte characteristics
+    # DWORD within the same section.
+    debug_dir = (0, 0)
+    if debug_section is not None:
+        entry_off = raw_ptrs[id(debug_section)]
+        dword_rva = debug_section.rva + _IMAGE_DEBUG_DIRECTORY.size
+        dword_off = entry_off + _IMAGE_DEBUG_DIRECTORY.size
+        entry = _IMAGE_DEBUG_DIRECTORY.pack(
+            0,                              # Characteristics (must be 0)
+            orig.timestamp & 0xFFFFFFFF,    # TimeDateStamp
+            0, 0,                           # MajorVersion, MinorVersion
+            _IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS,
+            4,                              # SizeOfData
+            dword_rva,                      # AddressOfRawData
+            dword_off,                      # PointerToRawData
+        )
+        debug_section.raw = entry + struct.pack("<I", ext_dll_characteristics)
+        debug_dir = (debug_section.rva, _IMAGE_DEBUG_DIRECTORY.size)
 
     size_of_code = sum(raw_sizes[id(s)] for s in sections
                        if s.characteristics & IMAGE_SCN_CNT_CODE)
@@ -1595,6 +1890,7 @@ def _serialize(path, sections: List[_OutSection], image_base: int, SA: int,
     _dir(DIR_LOAD_CONFIG, load_config_dir)
     _dir(DIR_IAT, iat_dir)            # stub IAT (informational)
     _dir(DIR_DELAY_IMPORT, delay_import_dir)
+    _dir(DIR_DEBUG, debug_dir)        # synthesized CET Shadow Stack declaration
     # EXCEPTION is registered by the loader. LOAD_CONFIG is loader-visible and
     # points at the immutable outer clone when the source carried one.
 

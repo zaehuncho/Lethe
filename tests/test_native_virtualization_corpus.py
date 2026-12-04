@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -21,17 +22,77 @@ from daedalus import shuffle_opcodes
 from iced_x86 import Decoder, Mnemonic
 from lifter import direct_control_flow, virtualization_plan, x64_lifter
 from packer import assemble, orchestrator, pe_analyze, virtualize
+from packer.release_attestation import sha256_file
+from tools.promote_stub import validate_candidate_bundle
 
 
 ROOT = Path(__file__).resolve().parents[1]
 _RUN_GATE = "LETHE_RUN_NATIVE_VM_CORPUS"
+_CANDIDATE_GATE = "LETHE_NATIVE_CORPUS_STUB_PATH"
 _VIRTUALIZATION_GATE = "LETHE_ENABLE_EXPERIMENTAL_VIRTUALIZATION"
 _SHUFFLE_SEED = "5a" * 32
 _EXPECTED_STDOUT = (
     b"narrow=1122334455666634 select=20/29 "
     b"carry=0000000000000000 bswap=04030201 "
-    b"wide=ce8ece0ece8ecfad\r\n"
+    b"wide=ce8ece0ece8ecfad compare=passed\r\n"
 )
+
+
+@dataclass(frozen=True)
+class _CorpusRuntime:
+    stub: Path
+    sha256: str
+    opcode_table: object
+    handler_variant_sha256: str
+    rolling: bool
+    allow_unverified_stub_for_tests: bool
+    manifest_sha256: str | None = None
+
+
+def _load_corpus_runtime(stub: Path, *, allow_unverified: bool) -> _CorpusRuntime:
+    _blob, sha256, opcodes, handler_sha256, rolling = (
+        orchestrator._load_virtualization_build(
+            str(stub), allow_unverified_stub_for_tests=allow_unverified))
+    return _CorpusRuntime(stub, sha256, opcodes, handler_sha256, rolling,
+                          allow_unverified)
+
+
+def _candidate_runtime_from_environment() -> _CorpusRuntime | None:
+    """An explicit candidate must verify before any fixture build/execution.
+
+    Absence preserves the self-built test-only runtime. Empty, invalid or
+    changed explicit candidates never fall back to that test-only path.
+    """
+    raw = os.environ.get(_CANDIDATE_GATE)
+    if raw is None:
+        return None
+    if not raw or not raw.strip() or "\0" in raw:
+        raise ValueError(f"{_CANDIDATE_GATE} must name an intact candidate")
+    stub = Path(raw).absolute()
+    manifest_path = stub.with_suffix(".manifest.json")
+    manifest_hash = sha256_file(manifest_path)
+    manifest = validate_candidate_bundle(stub, manifest_path)
+    runtime = _load_corpus_runtime(stub, allow_unverified=False)
+    if runtime.sha256 != manifest["sha256"]:
+        raise ValueError("candidate artifact changed during corpus preflight")
+    if sha256_file(manifest_path) != manifest_hash:
+        raise ValueError("candidate manifest changed during corpus preflight")
+    return replace(runtime, manifest_sha256=manifest_hash)
+
+
+def _reload_candidate_runtime(candidate: _CorpusRuntime) -> _CorpusRuntime:
+    """Pin the same candidate after compilation and before packed execution."""
+    if candidate.allow_unverified_stub_for_tests or candidate.manifest_sha256 is None:
+        raise ValueError("candidate reload requires the verified preflight profile")
+    manifest_path = candidate.stub.with_suffix(".manifest.json")
+    if sha256_file(manifest_path) != candidate.manifest_sha256:
+        raise ValueError("candidate manifest changed after corpus preflight")
+    runtime = _load_corpus_runtime(candidate.stub, allow_unverified=False)
+    if runtime.sha256 != candidate.sha256:
+        raise ValueError("candidate artifact changed after corpus preflight")
+    if sha256_file(manifest_path) != candidate.manifest_sha256:
+        raise ValueError("candidate manifest changed during corpus reload")
+    return replace(runtime, manifest_sha256=candidate.manifest_sha256)
 
 
 def _visual_studio_available() -> bool:
@@ -87,13 +148,48 @@ uint32_t vm_select(int32_t x, int32_t y);
 uint64_t vm_carry(uint64_t x, uint64_t y, uint64_t carry, uint64_t sub);
 uint32_t vm_bswap_mem(const uint32_t *value, uint32_t mix);
 uint64_t vm_wide_mul(uint64_t x, uint64_t y);
+void vm_compare(const uint8_t *left, const uint8_t *right, uint8_t *output);
+
+static int check_comparisons(void)
+{
+    __declspec(align(16)) static const uint8_t left[16] = {
+        0x80,0x7f,0xff,0,1,2,3,4,5,6,7,8,9,0x80,0xff,0 };
+    __declspec(align(16)) static const uint8_t right[16] = {
+        0x7f,0x80,0xff,1,0,2,4,3,5,7,6,8,0x80,9,0,0xff };
+    __declspec(align(16)) uint8_t output[96];
+    unsigned int operation, offset, byte_index;
+    vm_compare(left, right, output);
+    for (operation = 0; operation < 6; operation++) {
+        const unsigned int bytes = 1U << (operation % 3U);
+        const unsigned int width = bytes * 8U;
+        for (offset = 0; offset < 16; offset += bytes) {
+            uint32_t a_bits = 0, b_bits = 0;
+            int64_t a, b;
+            uint8_t expected;
+            for (byte_index = 0; byte_index < bytes; byte_index++) {
+                a_bits |= (uint32_t)left[offset+byte_index] << (byte_index*8U);
+                b_bits |= (uint32_t)right[offset+byte_index] << (byte_index*8U);
+            }
+            a = (a_bits & (1U << (width-1U)))
+                ? (int64_t)a_bits - (INT64_C(1) << width) : (int64_t)a_bits;
+            b = (b_bits & (1U << (width-1U)))
+                ? (int64_t)b_bits - (INT64_C(1) << width) : (int64_t)b_bits;
+            expected = (operation < 3U ? a_bits == b_bits : a > b) ? 0xffU : 0U;
+            for (byte_index = 0; byte_index < bytes; byte_index++) {
+                if (output[operation*16U+offset+byte_index] != expected)
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
 
 __declspec(noreturn) void corpus_entry(void)
 {
     static const char ok[] =
         "narrow=1122334455666634 select=20/29 "
         "carry=0000000000000000 bswap=04030201 "
-        "wide=ce8ece0ece8ecfad\r\n";
+        "wide=ce8ece0ece8ecfad compare=passed\r\n";
     static const char mismatch[] = "corpus-mismatch\r\n";
     const uint32_t memory_value = 0x01020304UL;
     const uint64_t narrow = vm_narrow(0x80ULL, 0x1234ULL);
@@ -109,7 +205,7 @@ __declspec(noreturn) void corpus_entry(void)
         && select_high == 29UL
         && carry == 0ULL
         && swapped == 0x04030201UL
-        && wide == 0xce8ece0ece8ecfadULL;
+        && wide == 0xce8ece0ece8ecfadULL && check_comparisons();
     const char *message = valid ? ok : mismatch;
     const DWORD size = valid ? (DWORD)(sizeof(ok) - 1) : (DWORD)(sizeof(mismatch) - 1);
     DWORD written = 0;
@@ -219,6 +315,33 @@ vm_wide_mul PROC FRAME
     ret
 vm_wide_mul ENDP
 
+PUBLIC vm_compare
+vm_compare PROC FRAME
+    sub rsp, 28h
+    .allocstack 28h
+    .endprolog
+    movdqu xmm0, xmmword ptr [rcx]
+    pcmpeqb xmm0, xmmword ptr [rdx]
+    movdqu xmmword ptr [r8], xmm0
+    movdqu xmm0, xmmword ptr [rcx]
+    pcmpeqw xmm0, xmmword ptr [rdx]
+    movdqu xmmword ptr [r8+16], xmm0
+    movdqu xmm0, xmmword ptr [rcx]
+    pcmpeqd xmm0, xmmword ptr [rdx]
+    movdqu xmmword ptr [r8+32], xmm0
+    movdqu xmm0, xmmword ptr [rcx]
+    pcmpgtb xmm0, xmmword ptr [rdx]
+    movdqu xmmword ptr [r8+48], xmm0
+    movdqu xmm0, xmmword ptr [rcx]
+    pcmpgtw xmm0, xmmword ptr [rdx]
+    movdqu xmmword ptr [r8+64], xmm0
+    movdqu xmm0, xmmword ptr [rcx]
+    pcmpgtd xmm0, xmmword ptr [rdx]
+    movdqu xmmword ptr [r8+80], xmm0
+    add rsp, 28h
+    ret
+vm_compare ENDP
+
 END
 """.lstrip(),
         encoding="ascii",
@@ -234,7 +357,7 @@ target_link_options(vm_corpus PRIVATE
     /INCREMENTAL:NO /OPT:NOICF /FIXED /NXCOMPAT
     /CETCOMPAT:NO /NODEFAULTLIB /ENTRY:corpus_entry /SUBSYSTEM:CONSOLE
     /EXPORT:vm_narrow /EXPORT:vm_select /EXPORT:vm_carry
-    /EXPORT:vm_bswap_mem /EXPORT:vm_wide_mul)
+    /EXPORT:vm_bswap_mem /EXPORT:vm_wide_mul /EXPORT:vm_compare)
 target_link_libraries(vm_corpus PRIVATE kernel32.lib)
 """.lstrip(),
         encoding="ascii",
@@ -313,7 +436,7 @@ def _function_specs(
     image = assemble._StubImage(executable.read_bytes())
     specs = []
     for name in (
-        "vm_narrow", "vm_select", "vm_carry", "vm_bswap_mem", "vm_wide_mul"
+        "vm_narrow", "vm_select", "vm_carry", "vm_bswap_mem", "vm_wide_mul", "vm_compare"
     ):
         export_rva = image.find_export_rva(name)
         assert export_rva is not None, f"missing fixture export {name}"
@@ -365,6 +488,7 @@ def test_native_selected_function_corpus_matches_original(monkeypatch) -> None:
         pytest.skip(f"set {_RUN_GATE}=1 to run the native virtualization corpus")
     pytest.importorskip("lief")
     pytest.importorskip("iced_x86")
+    candidate = _candidate_runtime_from_environment()
     if not shutil.which("cmake") or not _visual_studio_available():
         pytest.skip("CMake + the Visual Studio C/ML64 x64 toolchain are required")
 
@@ -383,6 +507,8 @@ def test_native_selected_function_corpus_matches_original(monkeypatch) -> None:
         assert {Mnemonic.ADC, Mnemonic.SBB} <= by_name["vm_carry"]
         assert {Mnemonic.BSWAP, Mnemonic.XCHG} <= by_name["vm_bswap_mem"]
         assert {Mnemonic.MUL, Mnemonic.IMUL} <= by_name["vm_wide_mul"]
+        assert {Mnemonic.PCMPEQB, Mnemonic.PCMPEQW, Mnemonic.PCMPEQD,
+                Mnemonic.PCMPGTB, Mnemonic.PCMPGTW, Mnemonic.PCMPGTD} <= by_name["vm_compare"]
 
         proof = direct_control_flow.analyze_direct_control_flow(
             parsed, specs, production=False
@@ -407,16 +533,18 @@ def test_native_selected_function_corpus_matches_original(monkeypatch) -> None:
         assert original_run.stdout == _EXPECTED_STDOUT
         assert original_run.stderr == b""
 
-        stub = _build_stub(work)
-        (_stub_bytes, _stub_sha256, opcode_table,
-         handler_variant_sha256, rolling) = (
-            orchestrator._load_virtualization_build(
-                str(stub), allow_unverified_stub_for_tests=True)
-        )
-        shuffled = shuffle_opcodes.generate_shuffle(bytes.fromhex(_SHUFFLE_SEED))
-        assert not opcode_table.is_canonical
-        assert handler_variant_sha256 == shuffled["handler_variant_sha256"]
-        assert rolling is False
+        if candidate is None:
+            runtime = _load_corpus_runtime(_build_stub(work), allow_unverified=True)
+            shuffled = shuffle_opcodes.generate_shuffle(bytes.fromhex(_SHUFFLE_SEED))
+            assert runtime.handler_variant_sha256 == shuffled["handler_variant_sha256"]
+            assert runtime.rolling is False
+        else:
+            runtime = _reload_candidate_runtime(candidate)
+            assert runtime.allow_unverified_stub_for_tests is False
+            assert runtime.handler_variant_sha256 == candidate.handler_variant_sha256
+            assert runtime.rolling is candidate.rolling
+        assert not runtime.opcode_table.is_canonical
+        stub = runtime.stub
         captured = {}
         materialize = virtualize.materialize_selected_functions
 
@@ -445,14 +573,14 @@ def test_native_selected_function_corpus_matches_original(monkeypatch) -> None:
                 ),
                 virtualization_gap_acknowledgements=gap_acknowledgements,
                 acknowledge_unproven_indirect_targets=True,
-                _allow_unverified_stub_for_tests=True,
+                _allow_unverified_stub_for_tests=runtime.allow_unverified_stub_for_tests,
             ),
             progress.append,
         )
         assert result.ok, result.error
         assert packed.is_file()
         assert len(captured["result"].manifest.functions) == len(specs)
-        assert any("virtualized 5 selected function" in line for line in progress)
+        assert any("virtualized 6 selected function" in line for line in progress)
 
         packed_run = _run(packed)
         assert packed_run.returncode == original_run.returncode

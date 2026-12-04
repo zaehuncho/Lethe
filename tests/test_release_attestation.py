@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import struct
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -19,10 +20,14 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_COMMIT = "a" * 40
 RELEASE_COMMIT = "b" * 40
 REAL_VALIDATE_CANDIDATE_GIT = release_stub._validate_candidate_git_provenance
+ISSUED_AT_UTC = "2026-09-01T12:01:00Z"
 
 
 @pytest.fixture(autouse=True)
 def _release_source_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        release_attestation, "_utc_now",
+        lambda: datetime(2026, 9, 1, 12, 1, tzinfo=timezone.utc), raising=False)
     monkeypatch.setattr(
         release_stub, "_inspect_release_source", lambda _candidate: RELEASE_COMMIT)
     monkeypatch.setattr(
@@ -118,9 +123,13 @@ def _candidate(tmp_path: Path) -> tuple[Path, Path, dict]:
             stdout=json.dumps({"tests": [{"name": str(i)} for i in range(4)]}))
     command("ctest", "ctest.json", bound=True)
     command("candidate-bound-native-runtime-hardening", "runtime-hardening.json",
-            bound=True, stdout="14 passed in 1.00s\n",
+            bound=True,
+            stdout=(f"{promote_stub.REQUIRED_NATIVE_RUNTIME_PASS_COUNT} "
+                    "passed in 1.00s\n"),
             argv=["tool://python.exe", "-m", "pytest", "-q", "-p",
                   "no:cacheprovider",
+                  ("--basetemp=external://" +
+                   promote_stub._runtime_hardening_basetemp(candidate).name),
                   *promote_stub.REQUIRED_NATIVE_RUNTIME_NODE_IDS])
     command("roundtrip-fixture-build", "roundtrip-fixture-build.json", bound=True)
     command("exe-dll-roundtrip", "roundtrip.json", bound=True,
@@ -277,6 +286,39 @@ def _vm_cells(root: Path, subject_id: str) -> list[dict]:
     return cells
 
 
+def _scanner_receipt(scanner: dict, subject: dict, output_sha256: str) -> dict:
+    receipt = {
+        **scanner, "schema": 1, "kind": "lethe-scanner-receipt",
+        "subject_id": subject["subject_id"],
+        "subject_sha256_before": subject["subject_sha256"],
+        "subject_sha256_after": subject["subject_sha256"],
+        "subject_size_bytes_before": subject["subject_size_bytes"],
+        "subject_size_bytes_after": subject["subject_size_bytes"],
+        "source_commit": subject["source_commit"],
+        "candidate_manifest_sha256": subject["candidate_manifest_sha256"],
+        "protected_with_stub_sha256": subject["protected_with_stub_sha256"],
+        "scan_started_at_utc": "2026-09-01T11:59:00Z",
+        "scan_completed_at_utc": "2026-09-01T12:00:00Z",
+        "collected_at_utc": "2026-09-01T12:00:30Z",
+        "definitions_updated_at_utc": "2026-09-01T11:00:00Z",
+        "status": "completed", "verdict": "clean", "detections": 0,
+        "exit_code": 0, "output_sha256": output_sha256,
+    }
+    if scanner["scanner_id"] == "microsoft-defender":
+        state = {
+            "AMServiceEnabled": True, "AntivirusEnabled": True,
+            "RealTimeProtectionEnabled": True,
+            "AMEngineVersion": scanner["engine_version"],
+            "AntivirusSignatureVersion": scanner["definitions_version"],
+            "AntivirusSignatureLastUpdated": receipt["definitions_updated_at_utc"],
+        }
+        receipt["defender_before"] = {
+            **state, "observed_at_utc": "2026-09-01T11:58:50Z"}
+        receipt["defender_after"] = {
+            **state, "observed_at_utc": "2026-09-01T12:00:10Z"}
+    return receipt
+
+
 def _external(
     tmp_path: Path,
     stub: Path,
@@ -342,9 +384,11 @@ def _external(
         })
     scanners = [
         {"scanner_id": "microsoft-defender", "tool_name": "Microsoft Defender",
-         "tool_version": "4.18.26070.2004", "definitions_version": "1.437.42.0"},
+         "tool_version": "4.18.26070.2004", "engine_version": "1.1.26070.3",
+         "definitions_version": "1.437.42.0"},
         {"scanner_id": "independent-engine", "tool_name": "Independent Scanner",
-         "tool_version": "3.2.1", "definitions_version": "2026.09.01"},
+         "tool_version": "3.2.1", "engine_version": "3.2.1-engine",
+         "definitions_version": "2026.09.01"},
     ]
     common = {
         "schema": 1, "status": "passed", "source_commit": SOURCE_COMMIT,
@@ -362,7 +406,7 @@ def _external(
                 json.dumps({"status": "clean", "detections": 0}))
             receipt_path, receipt_hash = _backing(
                 root, f"scanner/{item['subject_id']}/{scanner_id}.receipt.json",
-                json.dumps({"scanner_id": scanner_id, "verified": True}))
+                json.dumps(_scanner_receipt(scanner, item, output_hash)))
             scans.append({
                 "scanner_id": scanner_id,
                 "status": "passed",
@@ -405,7 +449,7 @@ def _external(
                          for item in registry],
         },
         "scanner": {
-            **common, "scanners": scanners,
+            **common, "schema": 2, "scanners": scanners,
             "subjects": scanner_subjects,
         },
         "clean-vm": {
@@ -475,11 +519,11 @@ def _external(
     return external
 
 
-def _release(tmp_path: Path):
+def _release_arguments(tmp_path: Path, *, provider_key=None):
     stub, manifest, _candidate_payload = _candidate(tmp_path)
     matrix_path = tmp_path / "release-matrix.json"
     matrix = _green_matrix(matrix_path)
-    external = _external(tmp_path, stub, manifest, matrix)
+    external = _external(tmp_path, stub, manifest, matrix, provider_key=provider_key)
     key = Ed25519PrivateKey.generate()
     trust = _trust(tmp_path, key)
     private = tmp_path / "release-key.pem"
@@ -488,7 +532,7 @@ def _release(tmp_path: Path):
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ))
-    output = release_stub.create_release_bundle(
+    arguments = dict(
         candidate_dir=stub.parent,
         external_evidence_manifest=external,
         private_key_path=private,
@@ -497,6 +541,15 @@ def _release(tmp_path: Path):
         evidence_trust_store_path=_evidence_trust(external),
         release_matrix_path=matrix_path,
     )
+    return arguments, key
+
+
+def _release(tmp_path: Path, *, provider_key=None):
+    arguments, key = _release_arguments(tmp_path, provider_key=provider_key)
+    output = release_stub.create_release_bundle(**arguments)
+    trust = arguments["trust_store_path"]
+    matrix_path = arguments["release_matrix_path"]
+    external = arguments["external_evidence_manifest"]
     return output, trust, matrix_path, key, _evidence_trust(external)
 
 
@@ -512,6 +565,112 @@ def _evidence_trust(external: Path) -> Path:
     return external.parent.parent / "evidence-trust.json"
 
 
+def _rewrite_signed_scanner(external: Path, provider_key, evidence_trust: Path, mutation: str):
+    manifest = json.loads(external.read_text(encoding="utf-8"))
+    record = next(item for item in manifest["records"] if item["kind"] == "scanner")
+    document_path = external.parent / record["path"]
+    document = json.loads(document_path.read_text(encoding="utf-8"))
+    scan = next(item for item in document["subjects"][0]["scans"]
+                if item["scanner_id"] == "microsoft-defender")
+    receipt_path = external.parent / scan["receipt_path"]
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if mutation == "malformed-receipt":
+        receipt = {"verified": True}
+    elif mutation == "disabled-defender":
+        receipt["defender_before"]["AMServiceEnabled"] = False
+        receipt["defender_after"]["AMServiceEnabled"] = False
+    elif mutation in {"stale-definitions", "future-definitions"}:
+        timestamp = ("2026-08-01T11:00:00Z" if mutation == "stale-definitions"
+                     else "2026-09-02T11:00:00Z")
+        receipt["definitions_updated_at_utc"] = timestamp
+        for field in ("defender_before", "defender_after"):
+            receipt[field]["AntivirusSignatureLastUpdated"] = timestamp
+    elif mutation == "wrong-subject-binding":
+        receipt["subject_sha256_after"] = "f" * 64
+    elif mutation == "wrong-subject-size":
+        receipt["subject_size_bytes_after"] += 1
+    elif mutation == "engine-drift":
+        receipt["defender_after"]["AMEngineVersion"] = "different-engine"
+    elif mutation == "empty-raw-output":
+        output = external.parent / scan["output_path"]
+        output.write_bytes(b"")
+        scan["output_sha256"] = release_attestation.sha256_file(output)
+        receipt["output_sha256"] = scan["output_sha256"]
+    elif mutation == "legacy-scanner-schema":
+        document["schema"] = 1
+    elif mutation == "malformed-json":
+        pass
+    else:
+        raise AssertionError(mutation)
+    if mutation == "malformed-json":
+        receipt_path.write_bytes(b"{not-json")
+    else:
+        _json(receipt_path, receipt)
+    scan["receipt_sha256"] = release_attestation.sha256_file(receipt_path)
+    _json(document_path, document)
+    record["sha256"] = release_attestation.sha256_file(document_path)
+    raw = provider_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    signed = release_attestation.provider_signature_payload(
+        key_id=release_attestation.public_key_id(raw), evidence_kind="scanner", document=document)
+    signature_path = external.parent / record["provider_signature_path"]
+    _json(signature_path, {
+        "schema": 1, "payload": signed,
+        "signature_base64": base64.b64encode(provider_key.sign(
+            release_attestation.canonical_json_bytes(signed))).decode("ascii"),
+    })
+    record["provider_signature_sha256"] = release_attestation.sha256_file(signature_path)
+    _json(external, manifest)
+    # The semantic rejection below must not merely be a stale signature/hash.
+    verified = release_attestation.verify_provider_signature(
+        record, document, evidence_root=external.parent,
+        trust_policy=release_attestation.load_evidence_trust_store(evidence_trust))
+    assert verified == signed
+
+
+_INVALID_SCANNER_MUTATIONS = [
+    "malformed-receipt", "malformed-json", "disabled-defender",
+    "stale-definitions", "future-definitions",
+    "wrong-subject-binding", "wrong-subject-size", "engine-drift", "empty-raw-output",
+    "legacy-scanner-schema",
+]
+
+
+@pytest.mark.parametrize("mutation", _INVALID_SCANNER_MUTATIONS)
+def test_release_creation_rejects_freshly_resigned_invalid_scanner_receipt(tmp_path, mutation):
+    provider_key = Ed25519PrivateKey.generate()
+    arguments, _key = _release_arguments(tmp_path, provider_key=provider_key)
+    _rewrite_signed_scanner(
+        arguments["external_evidence_manifest"], provider_key,
+        arguments["evidence_trust_store_path"], mutation)
+    with pytest.raises(release_stub.ReleaseError, match="scanner|Defender") as failure:
+        release_stub.create_release_bundle(**arguments)
+    assert "signature" not in str(failure.value).lower()
+    assert not arguments["output_dir"].exists()
+
+
+@pytest.mark.parametrize("mutation", _INVALID_SCANNER_MUTATIONS)
+def test_release_verification_rejects_freshly_resigned_invalid_scanner_receipt(tmp_path, mutation):
+    provider_key = Ed25519PrivateKey.generate()
+    output, trust, matrix, key, evidence_trust = _release(tmp_path, provider_key=provider_key)
+    external = output / "release-evidence/external-manifest.json"
+    _rewrite_signed_scanner(external, provider_key, evidence_trust, mutation)
+    attestation = output / "lethe_stub_x64.release.json"
+    envelope = json.loads(attestation.read_text(encoding="utf-8"))
+    for record in envelope["payload"]["evidence"]:
+        if record["kind"] in {"scanner", "external-manifest"}:
+            record["sha256"] = release_attestation.sha256_file(output / record["path"])
+    signature = key.sign(release_attestation.canonical_json_bytes(envelope["payload"]))
+    envelope["signature_base64"] = base64.b64encode(signature).decode("ascii")
+    _json(attestation, envelope)
+    key.public_key().verify(signature, release_attestation.canonical_json_bytes(envelope["payload"]))
+    with pytest.raises(release_attestation.ReleaseAttestationError, match="scanner|Defender") as failure:
+        release_attestation.verify_release_bundle(
+            output / "lethe_stub_x64.dll", trust_store_path=trust,
+            evidence_trust_store_path=evidence_trust, matrix_path=matrix)
+    assert "signature" not in str(failure.value).lower()
+
+
 def test_signed_release_accepts_different_green_release_matrix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -520,6 +679,8 @@ def test_signed_release_accepts_different_green_release_matrix(
     payload = release_attestation.verify_release_bundle(
         stub, trust_store_path=trust, evidence_trust_store_path=evidence_trust,
         matrix_path=matrix)
+    assert payload["schema"] == 2
+    assert payload["issued_at_utc"] == ISSUED_AT_UTC
     assert payload["production_ready"] is True
     assert payload["candidate"]["candidate_matrix_sha256"] != payload["release_matrix_sha256"]
     assert payload["candidate"]["dvm_rolling"] is True
@@ -536,6 +697,73 @@ def test_signed_release_accepts_different_green_release_matrix(
         release_attestation, "DEFAULT_EVIDENCE_TRUST_STORE", evidence_trust)
     monkeypatch.setattr(release_attestation, "DEFAULT_MATRIX", matrix)
     assemble._validate_release_stub_manifest(str(stub), stub.read_bytes())
+
+
+@pytest.mark.parametrize("mutation", [
+    "legacy-payload", "missing-issuance", "future-issuance", "noncanonical-issuance",
+])
+def test_resigned_release_requires_canonical_nonfuture_issuance(tmp_path, mutation):
+    output, trust, matrix, key, evidence_trust = _release(tmp_path)
+    attestation = output / "lethe_stub_x64.release.json"
+    envelope = json.loads(attestation.read_text(encoding="utf-8"))
+    if mutation == "legacy-payload":
+        envelope["payload"]["schema"] = 1
+    elif mutation == "missing-issuance":
+        envelope["payload"].pop("issued_at_utc")
+    elif mutation == "future-issuance":
+        envelope["payload"]["issued_at_utc"] = "2026-10-01T12:01:00Z"
+    else:
+        envelope["payload"]["issued_at_utc"] = "2026-09-01T12:01:00+00:00"
+    payload_bytes = release_attestation.canonical_json_bytes(envelope["payload"])
+    signature = key.sign(payload_bytes)
+    envelope["signature_base64"] = base64.b64encode(signature).decode("ascii")
+    _json(attestation, envelope)
+    key.public_key().verify(signature, payload_bytes)
+    with pytest.raises(
+        release_attestation.ReleaseAttestationError, match="payload|issu|future|timestamp",
+    ) as failure:
+        release_attestation.verify_release_bundle(
+            output / "lethe_stub_x64.dll", trust_store_path=trust,
+            evidence_trust_store_path=evidence_trust, matrix_path=matrix)
+    assert "signature" not in str(failure.value).lower()
+
+
+def test_signed_release_scanner_freshness_is_as_of_issuance_not_current_time(tmp_path, monkeypatch):
+    output, trust, matrix, _key, evidence_trust = _release(tmp_path)
+    monkeypatch.setattr(
+        release_attestation, "_utc_now",
+        lambda: datetime(2027, 3, 1, 12, 1, tzinfo=timezone.utc))
+    payload = release_attestation.verify_release_bundle(
+        output / "lethe_stub_x64.dll", trust_store_path=trust,
+        evidence_trust_store_path=evidence_trust, matrix_path=matrix)
+    assert payload["schema"] == 2
+    assert payload["issued_at_utc"] == ISSUED_AT_UTC
+
+
+def test_release_creation_rechecks_scanner_freshness_at_final_issuance(tmp_path, monkeypatch):
+    arguments, _key = _release_arguments(tmp_path)
+    clock = {"now": datetime(2026, 9, 1, 12, 1, tzinfo=timezone.utc)}
+    preliminary_passed = []
+    real_validate = release_stub._validate_external_manifest
+
+    def validate_then_advance(*args, **kwargs):
+        result = real_validate(*args, **kwargs)
+        preliminary_passed.append(clock["now"])
+        # Collection is initially fresh, but expires while constructing the
+        # signed bundle. Final verification must reject before publication.
+        clock["now"] = datetime(2026, 9, 3, 12, 1, tzinfo=timezone.utc)
+        return result
+
+    monkeypatch.setattr(release_attestation, "_utc_now", lambda: clock["now"])
+    monkeypatch.setattr(release_stub, "_validate_external_manifest", validate_then_advance)
+    with pytest.raises(
+        release_attestation.ReleaseAttestationError,
+        match="scanner collection is outside the release issuance freshness window",
+    ):
+        release_stub.create_release_bundle(**arguments)
+    assert preliminary_passed == [datetime(2026, 9, 1, 12, 1, tzinfo=timezone.utc)]
+    assert not arguments["output_dir"].exists()
+    assert not list(tmp_path.glob(".release.*.tmp"))
 
 
 def test_unsigned_claim_wrong_key_revocation_and_tampering_fail(
@@ -1088,6 +1316,16 @@ def test_provider_signature_rejects_forged_document(tmp_path: Path) -> None:
     scanner = external.parent / "scanner.json"
     document = json.loads(scanner.read_text(encoding="utf-8"))
     document["scanners"][1]["tool_version"] = "9.9.9-forged"
+    # Keep the claimed tool identity internally consistent so this remains a
+    # provider-signature regression rather than stopping at receipt semantics.
+    for subject in document["subjects"]:
+        scan = next(row for row in subject["scans"]
+                    if row["scanner_id"] == "independent-engine")
+        receipt_path = external.parent / scan["receipt_path"]
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt["tool_version"] = "9.9.9-forged"
+        _json(receipt_path, receipt)
+        scan["receipt_sha256"] = release_attestation.sha256_file(receipt_path)
     _json(scanner, document)
     _refresh_external_record(external, "scanner")
 
@@ -1296,3 +1534,232 @@ def test_release_verifier_rejects_revoked_evidence_provider(tmp_path: Path) -> N
         release_attestation.verify_release_bundle(
             output / "lethe_stub_x64.dll", trust_store_path=trust,
             evidence_trust_store_path=evidence_trust, matrix_path=matrix)
+
+# Capture the real helpers while the module imports, before the autouse release
+# fixture replaces them. These tests stop at mocked host/build/process boundaries;
+# synthetic archive/stub bytes are never compiled, loaded, signed, or executed.
+_REAL_RELEASE_REBUILD = release_stub._rebuild_candidate_stub
+_REAL_RELEASE_REPLAY = release_stub._replay_rebuilt_candidate
+_REAL_PORTABLE_REPLAY_RECORD = release_stub._portable_replay_record
+
+
+@pytest.fixture
+def _release_rebuild_setup_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import io
+    import subprocess
+    import tarfile
+
+    archive = io.BytesIO()
+    content = b"# synthetic archive fixture; never configured\n"
+    with tarfile.open(fileobj=archive, mode="w") as stream:
+        member = tarfile.TarInfo("stub/CMakeLists.txt")
+        member.size = len(content)
+        stream.addfile(member, io.BytesIO(content))
+    calls = {"archive": [], "host": [], "build": []}
+    host = {
+        "python": str(tmp_path / "fixture-python.exe"),
+        "python_version": "3.12.10", "uv_version": "0.11.29",
+        "cmake": "fixture-cmake", "cmake_version": "4.4.0",
+        "ctest": "fixture-ctest", "ctest_version": "4.4.0",
+        "powershell": "fixture-powershell",
+    }
+    toolchain = {
+        "cmake_generator": "Visual Studio 17 2022", "cmake_platform": "x64",
+        "compiler_id": "MSVC", "compiler_version": "19.44.35228.0",
+        "compile_policy": "/W4 /WX /Brepro", "link_policy": "/Brepro /INCREMENTAL:NO",
+    }
+    provenance = {
+        "dvm_shuffle_seed": "01" * 32,
+        "dvm_opcode_mapping_sha256": "1" * 64,
+        "dvm_handler_variant_sha256": "2" * 64,
+        "dvm_python_map_sha256": "3" * 64,
+        "dvm_native_map_sha256": "4" * 64,
+        "dvm_rolling": True, "dvm_roll_poison": False, "dvm_paged_runtime": True,
+    }
+    candidate = {
+        "source_commit": SOURCE_COMMIT,
+        **{key: host[key] for key in ("python_version", "uv_version", "cmake_version", "ctest_version")},
+        **{key: toolchain[key] for key in ("cmake_generator", "cmake_platform", "compiler_id", "compiler_version")},
+        "warning_policy": toolchain["compile_policy"],
+        "reproducible_link": toolchain["link_policy"], **provenance,
+    }
+    stub = tmp_path / "candidate.dll"
+    stub_bytes = b"synthetic stub bytes; not a PE and never executed"
+    stub.write_bytes(stub_bytes)
+
+    def archived_git(argv, **kwargs):
+        calls["archive"].append([str(item) for item in argv])
+        assert argv[-3:] == ["archive", "--format=tar", SOURCE_COMMIT]
+        assert kwargs["cwd"] == release_stub.ROOT
+        return subprocess.CompletedProcess(argv, 0, archive.getvalue(), b"")
+
+    def inspected_host(root):
+        calls["host"].append(root)
+        return dict(host)
+
+    def fixture_build(argv, *, cwd, label):
+        calls["build"].append((list(argv), cwd, label))
+        assert (cwd / "stub/CMakeLists.txt").read_bytes() == content
+        if label == "build":
+            output = Path(argv[2]) / "Release" / promote_stub.PREBUILT.name
+            output.parent.mkdir(parents=True)
+            output.write_bytes(stub_bytes)
+
+    monkeypatch.setattr(release_stub.subprocess, "run", archived_git)
+    monkeypatch.setattr(promote_stub, "inspect_host", inspected_host)
+    monkeypatch.setattr(promote_stub, "inspect_cmake_toolchain", lambda _build: dict(toolchain))
+    monkeypatch.setattr(promote_stub, "inspect_generated_dvm_provenance", lambda _build, _seed: dict(provenance))
+    monkeypatch.setattr(release_stub, "_run_build", fixture_build)
+    return candidate, stub, calls
+
+
+def test_real_release_rebuild_creates_fresh_root_before_archive(
+    tmp_path: Path, _release_rebuild_setup_fixture,
+) -> None:
+    candidate, stub, calls = _release_rebuild_setup_fixture
+    root = tmp_path / "fresh-rebuild"
+    assert not root.exists()
+    result = _REAL_RELEASE_REBUILD(candidate, root, stub)
+    assert result == stub.read_bytes()
+    assert (root / "source/stub/CMakeLists.txt").is_file()
+    assert (root / "build/Release" / promote_stub.PREBUILT.name).read_bytes() == result
+    assert len(calls["archive"]) == len(calls["host"]) == 1
+    assert [item[2] for item in calls["build"]] == ["configure", "build"]
+
+
+@pytest.mark.parametrize("kind", ["directory", "file"])
+def test_real_release_rebuild_rejects_existing_root_without_mutation(
+    tmp_path: Path, _release_rebuild_setup_fixture, kind: str,
+) -> None:
+    candidate, stub, calls = _release_rebuild_setup_fixture
+    root = tmp_path / "existing-rebuild"
+    if kind == "directory":
+        root.mkdir()
+        marker = root / "keep.txt"
+    else:
+        marker = root
+    marker.write_bytes(b"retained existing bytes")
+    with pytest.raises(release_stub.ReleaseError, match="release rebuild setup failed"):
+        _REAL_RELEASE_REBUILD(candidate, root, stub)
+    assert marker.read_bytes() == b"retained existing bytes"
+    if kind == "directory":
+        assert sorted(path.name for path in root.iterdir()) == ["keep.txt"]
+    assert calls == {"archive": [], "host": [], "build": []}
+
+
+@pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
+def test_real_release_rebuild_root_io_failure_is_structured_before_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _release_rebuild_setup_fixture, failure,
+) -> None:
+    candidate, stub, calls = _release_rebuild_setup_fixture
+    root = tmp_path / "failed-rebuild"
+    original = Path.mkdir
+
+    def fail_root(path, *args, **kwargs):
+        if path == root:
+            raise failure("synthetic root setup failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fail_root)
+    with pytest.raises(release_stub.ReleaseError, match="release rebuild setup failed") as caught:
+        _REAL_RELEASE_REBUILD(candidate, root, stub)
+    assert isinstance(caught.value.__cause__, failure)
+    assert not root.exists()
+    assert calls == {"archive": [], "host": [], "build": []}
+
+
+def test_real_release_rebuild_archive_directory_io_failure_stops_before_configure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _release_rebuild_setup_fixture,
+) -> None:
+    candidate, stub, calls = _release_rebuild_setup_fixture
+    root = tmp_path / "archive-io-failure"
+    original = Path.mkdir
+
+    def fail_source(path, *args, **kwargs):
+        if path == root / "source":
+            raise PermissionError("synthetic source setup failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fail_source)
+    with pytest.raises(release_stub.ReleaseError, match="release rebuild setup failed") as caught:
+        _REAL_RELEASE_REBUILD(candidate, root, stub)
+    assert isinstance(caught.value.__cause__, PermissionError)
+    assert root.is_dir() and list(root.iterdir()) == []
+    assert len(calls["archive"]) == 1
+    assert calls["host"] == calls["build"] == []
+
+
+def test_real_release_rebuild_git_archive_failure_stops_before_configure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _release_rebuild_setup_fixture,
+) -> None:
+    import subprocess
+
+    candidate, stub, calls = _release_rebuild_setup_fixture
+    root = tmp_path / "archive-command-failure"
+    monkeypatch.setattr(release_stub.subprocess, "run", lambda argv, **_kwargs:
+                        subprocess.CompletedProcess(argv, 1, b"", b"synthetic git failure"))
+    with pytest.raises(release_stub.ReleaseError, match="cannot archive candidate source"):
+        _REAL_RELEASE_REBUILD(candidate, root, stub)
+    assert root.is_dir() and list(root.iterdir()) == []
+    assert calls["host"] == calls["build"] == []
+
+
+def test_real_release_replay_uses_isolated_shared_argv_and_portable_basetemp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Stop after validating the synthetic runtime record, before fixture builds.
+    # No CTest, compiler, pytest child, packed binary, or product is launched.
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "profile"))
+    host = {"ctest": "fixture-ctest", "python": "fixture-python", "powershell": "fixture-powershell"}
+    monkeypatch.setattr(promote_stub, "inspect_host", lambda _root: dict(host))
+    stub = tmp_path / "candidate.dll"
+    stub.write_bytes(b"synthetic replay artifact")
+    candidate = {"source_commit": SOURCE_COMMIT, "ctest": {"total": 1}}
+    actual = []
+    portable = []
+
+    class RuntimeValidated(Exception):
+        pass
+
+    def fake_run(argv, **kwargs):
+        name = kwargs["name"]
+        if name == "roundtrip-fixture-build":
+            raise RuntimeValidated
+        if name == "ctest-inventory":
+            stdout = '{"tests":[{"name":"fixture"}]}'
+        elif name == "candidate-bound-native-runtime-hardening":
+            actual.append((list(argv), kwargs["env_overrides"]))
+            stdout = f"{promote_stub.REQUIRED_NATIVE_RUNTIME_PASS_COUNT} passed in 0.01s\n"
+        else:
+            assert name == "ctest"
+            stdout = "1 test passed\n"
+        return promote_stub.CommandRecord(
+            name=name, argv=[str(item) for item in argv], exit_code=0, stdout=stdout, stderr="",
+            source_commit=kwargs["source_commit"], artifact_sha256=kwargs["artifact_sha256"])
+
+    def portable_record(record, portable_argv):
+        if record.name == "candidate-bound-native-runtime-hardening":
+            portable.append(list(portable_argv))
+        return _REAL_PORTABLE_REPLAY_RECORD(record, portable_argv)
+
+    monkeypatch.setattr(promote_stub, "_run", fake_run)
+    monkeypatch.setattr(release_stub, "_portable_replay_record", portable_record)
+    roots = [tmp_path / "rebuild-one", tmp_path / "rebuild-two"]
+    for root in roots:
+        with pytest.raises(RuntimeValidated):
+            _REAL_RELEASE_REPLAY(candidate, root, stub)
+    assert len(actual) == len(portable) == 2
+    for root, (argv, environment), portable_argv in zip(roots, actual, portable):
+        expected = promote_stub._runtime_hardening_argv(host, root)
+        basetemp = promote_stub._runtime_hardening_basetemp(root)
+        assert argv == expected
+        assert argv[6] == "--basetemp=" + str(basetemp)
+        assert argv[7:] == list(promote_stub.REQUIRED_NATIVE_RUNTIME_NODE_IDS)
+        assert portable_argv == ["tool://python", *expected[1:6],
+                                 "--basetemp=external://" + basetemp.name, *expected[7:]]
+        assert environment == {"PYTHONPATH": str(root / "source"),
+                               **promote_stub._runtime_hardening_environment(stub)}
+        assert basetemp.parent.is_dir()
+    assert actual[0][0][6] != actual[1][0][6]
+    assert portable[0][6] != portable[1][6]
+    assert stub.read_bytes() == b"synthetic replay artifact"

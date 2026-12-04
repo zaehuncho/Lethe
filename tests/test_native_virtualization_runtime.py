@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from lifter import direct_control_flow, virtualization_plan, win64_thunk
+from lifter import direct_control_flow, function_discovery, virtualization_plan, win64_thunk
 from packer import (
     assemble, bytecode_pages, orchestrator, pe_analyze, virtualize,
     virtualization_selection,
@@ -78,15 +78,17 @@ def _build_fixture(work: Path) -> Path:
 #include <windows.h>
 
 int __cdecl vm_leaf(void);
+int __cdecl vm_direct_caller(void);
 
 __declspec(noreturn) void fixture_entry(void)
 {
     static const char output[] = "vm-answer=42\\r\\n";
     DWORD written = 0;
     volatile int answer = vm_leaf();
+    volatile int bridged_answer = vm_direct_caller();
     if ((ULONG_PTR)GetModuleHandleW(NULL) == (ULONG_PTR)0x7FFE0000u)
         ExitProcess(4);
-    if (answer == 42) {
+    if (answer == 42 && bridged_answer == 42) {
         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), output,
                   (DWORD)(sizeof(output) - 1u), &written, NULL);
         ExitProcess(0);
@@ -130,6 +132,25 @@ vm_leaf PROC FRAME
     ret
     DB 0CCh, 0CCh
 vm_leaf ENDP
+
+PUBLIC vm_native_helper
+vm_native_helper PROC FRAME
+    .endprolog
+    mov eax, 40
+    add eax, 2
+    ret
+vm_native_helper ENDP
+
+PUBLIC vm_direct_caller
+vm_direct_caller PROC FRAME
+    sub rsp, 28h
+    .allocstack 28h
+    .endprolog
+    call vm_native_helper
+    add rsp, 28h
+    ret
+    DB 0CCh, 0CCh
+vm_direct_caller ENDP
 END
 """.lstrip(),
         encoding="ascii",
@@ -200,7 +221,8 @@ target_compile_options(vm_fixture PRIVATE
     $<$<COMPILE_LANGUAGE:C>:/W4;/WX;/O2;/GS-;/guard:cf->)
 target_link_options(vm_fixture PRIVATE
     /INCREMENTAL:NO /DYNAMICBASE /BASE:0x7ffe0000 /NXCOMPAT /HIGHENTROPYVA:NO /CETCOMPAT:NO
-    /NODEFAULTLIB /ENTRY:fixture_entry /SUBSYSTEM:CONSOLE /EXPORT:vm_leaf)
+    /NODEFAULTLIB /ENTRY:fixture_entry /SUBSYSTEM:CONSOLE /EXPORT:vm_leaf
+    /EXPORT:vm_direct_caller /EXPORT:vm_native_helper)
 target_link_libraries(vm_fixture PRIVATE kernel32.lib)
 target_compile_options(force_aslr PRIVATE /W4 /WX /O2)
 """.lstrip(),
@@ -259,7 +281,7 @@ def _build_stub(work: Path) -> Path:
     return stub
 
 
-def _build_dll_fixture(work: Path) -> tuple[Path, Path]:
+def _build_dll_fixture(work: Path, *, address_taken_entry: bool = False) -> tuple[Path, Path]:
     source = work / "dll_fixture_source"
     build = work / "dll_fixture_build"
     source.mkdir()
@@ -284,7 +306,7 @@ OPTION CASEMAP:NONE
 .data
 ALIGN 8
 PUBLIC vm_dll_anchor
-vm_dll_anchor QWORD OFFSET vm_dll_leaf
+vm_dll_anchor QWORD OFFSET {anchor_target}
 .code
 PUBLIC vm_dll_leaf
 vm_dll_leaf PROC FRAME
@@ -298,7 +320,8 @@ vm_dll_leaf PROC FRAME
     DB 0CCh, 0CCh
 vm_dll_leaf ENDP
 END
-""".lstrip(),
+""".replace("{anchor_target}",
+            "vm_dll_leaf" if address_taken_entry else "vm_dll_anchor").lstrip(),
         encoding="ascii",
     )
     (source / "host.cpp").write_text(
@@ -594,7 +617,7 @@ def test_packed_executable_calls_virtualized_leaf(
         thunk = _slice(
             materialized.parsed, generated.rva, win64_thunk.THUNK_CODE_SIZE
         )
-        assert thunk[5] == 0xE8
+        assert thunk[win64_thunk.THUNK_COMMON_REL32_OFFSET - 1] == 0xE8
         common_displacement, = struct.unpack(
             "<i",
             thunk[
@@ -649,6 +672,80 @@ def test_packed_executable_calls_virtualized_leaf(
         assert packed_run.stderr == original_run.stderr
     finally:
         if (work.parent == root and work.name.startswith(".native_vm_e2e_")
+                and work.exists()):
+            shutil.rmtree(work)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native loader is Windows-only")
+def test_retained_native_callee_discovery_rejects_forced_aslr_exe() -> None:
+    """Original framed PDATA caller runs; packing rejects its unproven native CALL."""
+    if os.environ.get(_RUN_GATE) != "1":
+        pytest.skip(f"set {_RUN_GATE}=1 to run the native virtualization proof")
+    pytest.importorskip("lief")
+    pytest.importorskip("iced_x86")
+    if not shutil.which("cmake") or not _visual_studio_available():
+        pytest.skip("CMake + the Visual Studio x64 toolchain are required")
+
+    root = ROOT.resolve()
+    work = Path(tempfile.mkdtemp(prefix=".native_vm_call_", dir=root)).resolve()
+    if work.parent != root or not work.name.startswith(".native_vm_call_"):
+        pytest.fail(f"native test directory escaped repository root: {work}")
+    try:
+        source = _build_fixture(work)
+        source_pin = hashlib.sha256(source.read_bytes()).hexdigest()
+        source_image = assemble._StubImage(source.read_bytes())
+        caller_rva = source_image.find_export_rva("vm_direct_caller")
+        callee_rva = source_image.find_export_rva("vm_native_helper")
+        assert caller_rva is not None and callee_rva is not None
+        parsed = pe_analyze.analyze_pe(str(source))
+        caller_record, = (row for row in parsed.runtime_functions
+                          if row.begin_rva == caller_rva)
+        callee_record, = (row for row in parsed.runtime_functions
+                          if row.begin_rva == callee_rva)
+        callee_extent = _slice(parsed, callee_rva,
+                               callee_record.end_rva - callee_rva)
+        from iced_x86 import Decoder, Mnemonic, OpKind
+        caller_extent = _slice(parsed, caller_rva,
+                               caller_record.end_rva - caller_rva)
+        decoded = []
+        for instruction in Decoder(64, caller_extent, ip=caller_rva):
+            decoded.append(instruction)
+            if instruction.mnemonic == Mnemonic.RET:
+                break
+        assert decoded and decoded[-1].mnemonic == Mnemonic.RET
+        spec = virtualization_plan.FunctionSpec(
+            "vm_direct_caller", caller_rva,
+            sum(instruction.len for instruction in decoded))
+        assert caller_record.end_rva - caller_rva == spec.size + 2
+        calls = [item for item in decoded if item.mnemonic == Mnemonic.CALL]
+        assert len(calls) == 1 and calls[0].op_kind(0) == OpKind.NEAR_BRANCH64
+        assert calls[0].near_branch_target == callee_rva
+
+        report_path = work / "vm_direct_caller.report.json"
+        selection_path = work / "vm_direct_caller.selection.json"
+        assert virtualization_report.main([
+            str(source), "--format", "json", "--output", str(report_path),
+            "--emit-selection-manifest", str(selection_path),
+        ]) == 0
+        manifest = json.loads(selection_path.read_text(encoding="ascii"))
+        assert not any(item["source_extent"]["rva"] == caller_rva
+                       for item in manifest["selections"])
+        candidate, = (item for item in function_discovery.discover_functions(parsed).candidates
+                      if item.rva == caller_rva)
+        assert not candidate.liftable
+        diagnostic = "retained PDATA native CALL lacks physical return-slot"
+        assert diagnostic in candidate.rejection_reason
+
+        launcher = source.parent / "force_aslr.exe"
+        original_run = _run_forced_aslr(source, launcher)
+        assert (original_run.returncode, original_run.stdout, original_run.stderr) == (
+            0, b"vm-answer=42\r\n", b"")
+        assert _slice(parsed, callee_rva,
+                      callee_record.end_rva - callee_rva) == callee_extent
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == source_pin
+        assert not (work / "vm_direct_caller.packed.exe").exists()
+    finally:
+        if (work.parent == root and work.name.startswith(".native_vm_call_")
                 and work.exists()):
             shutil.rmtree(work)
 
@@ -764,3 +861,45 @@ def test_packed_dll_calls_source_bound_virtualized_padded_leaf(
         if (work.parent == root and work.name.startswith(".native_vm_dll_")
                 and work.exists()):
             shutil.rmtree(work)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native loader is Windows-only")
+def test_padded_dll_address_taken_entry_rejects_before_output(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The old exported anchor-to-selected-leaf layout is not a positive."""
+    if os.environ.get(_RUN_GATE) != "1":
+        pytest.skip(f"set {_RUN_GATE}=1 to run the native virtualization proof")
+    pytest.importorskip("lief")
+    pytest.importorskip("iced_x86")
+    if not shutil.which("cmake") or not _visual_studio_available():
+        pytest.skip("CMake + Visual Studio x64 toolchain required")
+    source, host = _build_dll_fixture(tmp_path, address_taken_entry=True)
+    original = subprocess.run([str(host), str(source)], capture_output=True,
+                              timeout=30, check=False)
+    assert (original.returncode, original.stdout, original.stderr) == (
+        0, b"dll-answer=42\r\n", b"")
+    image = assemble._StubImage(source.read_bytes())
+    rva = image.find_export_rva("vm_dll_leaf")
+    assert rva is not None
+    parsed = pe_analyze.analyze_pe(str(source))
+    record, = (item for item in parsed.runtime_functions if item.begin_rva == rva)
+    spec = virtualization_plan.FunctionSpec("vm_dll_leaf", rva,
+                                             record.end_rva - rva)
+    with pytest.raises(direct_control_flow.DirectControlFlowError,
+                       match="known source reference: DIR64 address"):
+        direct_control_flow.analyze_direct_control_flow(
+            parsed, (spec,), production=False)
+    stub = _candidate_stub_or_build(tmp_path)
+    monkeypatch.setenv(_VIRTUALIZATION_GATE, "1")
+    monkeypatch.setenv("LETHE_ENABLE_EXPERIMENTAL_DLL", "1")
+    output = tmp_path / "must-not-exist.dll"
+    outcome = orchestrator.pack_file(str(source), orchestrator.PackOptions(
+        output_path=str(output), is_dll=True, stub_path=str(stub),
+        virtualization_specs=(orchestrator.VirtualizationSpec(
+            spec.name, spec.rva, spec.size),),
+        acknowledge_unproven_indirect_targets=True,
+        _allow_unverified_stub_for_tests=True,
+    ))
+    assert not outcome.ok and "known source reference: DIR64 address" in outcome.error
+    assert not output.exists()

@@ -18,9 +18,17 @@ from typing import Any, Sequence
 from iced_x86 import Decoder, FlowControl, Mnemonic, OpKind
 
 try:
-    from . import x64_lifter
+    from . import native_tail_calls, win64_thunk, x64_lifter
 except ImportError:  # standalone tools/tests
+    import native_tail_calls  # type: ignore
+    import win64_thunk  # type: ignore
     import x64_lifter  # type: ignore
+
+try:
+    from . import jump_table, source_references
+except ImportError:  # standalone tools/tests
+    import jump_table  # type: ignore
+    import source_references  # type: ignore
 
 try:
     from daedalus import daedalus_asm
@@ -29,7 +37,7 @@ except ImportError:  # standalone tests
 
 
 REPORT_SCHEMA = "lethe.virtualization-report"
-REPORT_VERSION = 2
+REPORT_VERSION = 3
 SELECTION_SCHEMA = "lethe.virtualization-selection"
 SELECTION_VERSION = 1
 DEFAULT_LEAF_CAP = 64
@@ -119,15 +127,12 @@ class FunctionCandidate:
     def body_size(self) -> int:
         return self.size if self.lifted_body_size is None else self.lifted_body_size
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, *, coverage_gap_set: str | None = None) -> dict[str, Any]:
+        result = {
             "direct_control_proof_status": self.direct_control_proof_status,
             "direct_control_rejection_reason": self.direct_control_rejection_reason,
             "direct_reference_gate_passed": self.direct_reference_gate_passed,
             "exact_extent": self.exact_extent,
-            "executable_coverage_gaps": [
-                gap.to_dict() for gap in self.executable_coverage_gaps
-            ],
             "extent_kind": self.extent_kind,
             "first_unsupported_instruction": (
                 self.first_unsupported_instruction.to_dict()
@@ -151,6 +156,13 @@ class FunctionCandidate:
             "unwind_flag_names": list(self.unwind_flag_names),
             "unwind_flags": self.unwind_flags,
         }
+        if coverage_gap_set is None:
+            result["executable_coverage_gaps"] = [
+                gap.to_dict() for gap in self.executable_coverage_gaps
+            ]
+        else:
+            result["executable_coverage_gap_set"] = coverage_gap_set
+        return result
 
 
 @dataclass(frozen=True)
@@ -167,13 +179,34 @@ class FunctionDiscoveryReport:
     version: int = REPORT_VERSION
 
     def to_dict(self) -> dict[str, Any]:
+        if self.version != REPORT_VERSION or self.schema != REPORT_SCHEMA:
+            raise FunctionDiscoveryError("unsupported virtualization report schema/version")
+        # Exact candidates share the whole-image tuple. Cache by tuple identity
+        # first: repeatedly hashing that tuple would itself cost O(functions*gaps).
+        gap_sets = {"image": self.executable_coverage_gaps}
+        by_identity = {id(self.executable_coverage_gaps): "image"}
+        by_value = {self.executable_coverage_gaps: "image"}
+        candidates = []
+        for candidate in self.candidates:
+            gaps = candidate.executable_coverage_gaps
+            reference = by_identity.get(id(gaps))
+            if reference is None:
+                reference = by_value.get(gaps)
+                if reference is None:
+                    reference = f"candidate-{len(gap_sets)}"
+                    gap_sets[reference] = gaps
+                    by_value[gaps] = reference
+                by_identity[id(gaps)] = reference
+            candidates.append(candidate.to_dict(coverage_gap_set=reference))
         return {
-            "candidates": [candidate.to_dict() for candidate in self.candidates],
+            "candidates": candidates,
             "direct_control_analysis_error": self.direct_control_analysis_error,
             "direct_control_analysis_status": self.direct_control_analysis_status,
-            "executable_coverage_gaps": [
-                gap.to_dict() for gap in self.executable_coverage_gaps
-            ],
+            "executable_coverage_gap_set": "image",
+            "coverage_gap_sets": {
+                name: [gap.to_dict() for gap in gaps]
+                for name, gaps in gap_sets.items()
+            },
             "image": {
                 "image_base": self.image_base,
                 "path": self.image_path,
@@ -212,6 +245,7 @@ class _RuntimeRange:
     begin: int
     end: int
     unwind_flags: int
+    chain_primary_rva: int = 0
 
 
 @dataclass(frozen=True)
@@ -295,16 +329,20 @@ def _runtime_ranges(parsed: Any, sections: Sequence[Any]) -> tuple[_RuntimeRange
             begin = record.begin_rva
             end = record.end_rva
             flags = record.unwind_flags
+            chain_primary = getattr(record, "chain_primary_rva", 0)
         except AttributeError as exc:
             raise FunctionDiscoveryError("invalid runtime-function record") from exc
         if (type(begin) is not int or type(end) is not int or type(flags) is not int
+                or type(chain_primary) is not int
                 or begin <= 0 or end <= begin or end > parsed.size_of_image
-                or flags < 0 or flags & ~0xF):
+                or flags < 0 or flags & ~0xF
+                or chain_primary < 0 or chain_primary >= parsed.size_of_image
+                or (not flags & 0x4 and chain_primary != 0)):
             raise FunctionDiscoveryError("invalid runtime-function record")
         if begin < previous_end:
             raise FunctionDiscoveryError("runtime-function ranges overlap or are unsorted")
         _read_executable(sections, begin, end - begin, "runtime function")
-        result.append(_RuntimeRange(begin, end, flags))
+        result.append(_RuntimeRange(begin, end, flags, chain_primary))
         previous_end = end
     return tuple(result)
 
@@ -391,13 +429,17 @@ def parse_pe_exports(parsed: Any) -> tuple[ExportSymbol, ...]:
             raise FunctionDiscoveryError("input is not PE32+")
         directory_count, = struct.unpack_from("<I", image, optional + 0x6C)
         if directory_count == 0:
-            return ()
-        if optional + 0x78 > optional + optional_size:
-            raise FunctionDiscoveryError("input lacks an export directory slot")
-        export_rva, export_size = struct.unpack_from("<II", image, optional + 0x70)
+            export_rva, export_size = 0, 0
+        else:
+            if optional + 0x78 > optional + optional_size:
+                raise FunctionDiscoveryError("input lacks an export directory slot")
+            export_rva, export_size = struct.unpack_from("<II", image, optional + 0x70)
     except (OSError, struct.error) as exc:
         raise FunctionDiscoveryError(f"cannot read PE export directory: {exc}") from exc
 
+    if (getattr(parsed, "export_directory_rva", export_rva),
+            getattr(parsed, "export_directory_size", export_size)) != (export_rva, export_size):
+        raise FunctionDiscoveryError("ParsedPE export directory disagrees with source PE header")
     if export_rva == 0 and export_size == 0:
         return ()
     if export_rva <= 0 or export_size < 40 or export_rva + export_size > parsed.size_of_image:
@@ -613,12 +655,16 @@ def _lift_status(
     sections: Sequence[Any],
     *,
     padding_rejection: str | None = None,
+    native_call_targets: frozenset[int] = frozenset(),
+    native_call_rejection: tuple[int, str] | None = None,
 ) -> tuple[
     bool,
     str | None,
     UnsupportedInstruction | None,
     tuple[x64_lifter.RipRelativeReference, ...],
 ]:
+    # Every materialized native bridge requires a physical callee-frame
+    # proof. PDATA and exact IAT identity alone do not provide that proof.
     if extent.unresolved_reason:
         return False, extent.unresolved_reason, None, ()
     if padding_rejection is not None:
@@ -643,6 +689,12 @@ def _lift_status(
     _instructions, decode_error, decode_instruction = _strict_decode(code, extent.rva)
     if decode_error:
         return False, decode_error, decode_instruction, ()
+    if native_call_rejection is not None:
+        site, reason = native_call_rejection
+        instruction = next((item for item in _instructions if item.ip == site), None)
+        first = (UnsupportedInstruction(site, str(instruction))
+                 if instruction is not None else None)
+        return False, reason, first, ()
     try:
         references = x64_lifter.validate_rip_relative_references(
             code,
@@ -656,6 +708,17 @@ def _lift_status(
             image_sections=sections,
             selected_extents=((extent.rva, extent.size),),
             source_extent_size=extent.size,
+            native_call_targets=native_call_targets,
+        )
+        # An ISA-liftable body is not necessarily materializable. Replay the
+        # planner's exact source-stack proof before marking it selectable, so
+        # generated starter manifests cannot advertise a body the packer must
+        # reject for control-frame overlap or an unmodeled pointer escape.
+        x64_lifter.validate_materialized_stack_window(
+            code,
+            base=extent.rva,
+            window_size=win64_thunk.STACK_WINDOW_SIZE,
+            native_call_targets=native_call_targets,
         )
         daedalus_asm.assemble(assembly)
     except (x64_lifter.LiftUnsupported, SyntaxError, ValueError) as exc:
@@ -802,10 +865,6 @@ def _padding_metadata_rejection(
                 ("volatile access target", target, 1)
                 for target in volatile.access_rvas
             )
-            ranges.extend(
-                ("volatile info range", start, size)
-                for start, size in volatile.info_ranges
-            )
             if len(volatile.raw) >= 24:
                 access_rva, access_size, info_rva, info_size = struct.unpack_from(
                     "<IIII", volatile.raw, 8
@@ -847,30 +906,63 @@ def _coverage_gaps(
     return tuple(gaps)
 
 
+def _linear_prefix(code: bytes, begin: int, end: int) -> tuple[Any, ...]:
+    """Decode instructions from ``begin`` until the first fault or ``end``."""
+    instructions = []
+    cursor = begin
+    for instruction in Decoder(64, code, ip=begin):
+        if instruction.ip != cursor or instruction.code == 0 or instruction.len <= 0:
+            break
+        instructions.append(instruction)
+        cursor += instruction.len
+        if cursor >= end:
+            break
+    return tuple(instructions)
+
+
 def _scan_direct_control(
-        sections: Sequence[Any], runtime: Sequence[_RuntimeRange]
-) -> tuple[_DirectEdge, ...]:
-    """Decode the runtime inventory once and record all near direct edges."""
+        sections: Sequence[Any], runtime: Sequence[_RuntimeRange],
+        *, reference_instructions: list[Any] | None = None,
+        reference_groups: list[tuple[Any, ...]] | None = None,
+) -> tuple[tuple[_DirectEdge, ...], tuple[tuple[int, int], ...]]:
+    """Decode the runtime inventory once and record all near direct edges.
+
+    Compiler ``switch`` jump tables sit as data-in-code inside a function's
+    extent. They are recognized and their bytes excised as data so they neither
+    fabricate edges nor fault the sweep. A function whose data-in-code cannot be
+    proven is *isolated* (quarantined): its cleanly decoded prefix still
+    contributes its edges, but the function itself becomes unselectable -- it
+    no longer poisons the whole-image analysis. Returns
+    ``(edges, quarantined_ranges)``.
+    """
     decoded = []
     instruction_starts = set()
+    quarantined: list[tuple[int, int]] = []
     for record in runtime:
         code = _read_executable(
             sections, record.begin, record.end - record.begin, "runtime function"
         )
-        instructions = tuple(Decoder(64, code, ip=record.begin))
-        cursor = record.begin
+        try:
+            body = jump_table.decode_function_body(code, record.begin, record.end)
+            instructions = body.instructions
+            if reference_groups is not None:
+                reference_groups.append(tuple(instructions))
+        except jump_table.JumpTableUnresolved:
+            # Data-in-code we cannot prove: bail this one function to native.
+            # Keep its decoded prefix for negative references/direct edges,
+            # but never promote a local LEA-to-CALL pair from a partial decode
+            # into positive exact-entry proof.
+            instructions = _linear_prefix(code, record.begin, record.end)
+            quarantined.append((record.begin, record.end))
         for instruction in instructions:
-            if instruction.ip != cursor or instruction.code == 0 or instruction.len <= 0:
-                raise FunctionDiscoveryError(
-                    f"undecodable runtime function at RVA 0x{cursor:X}"
-                )
             instruction_starts.add(instruction.ip)
-            cursor += instruction.len
-        if cursor != record.end:
-            raise FunctionDiscoveryError(
-                f"runtime function 0x{record.begin:X} decode did not consume its extent"
-            )
         decoded.extend(instructions)
+
+    if reference_instructions is not None:
+        reference_instructions.extend(decoded)
+
+    def _in_quarantine(rva: int) -> bool:
+        return any(begin <= rva < end for begin, end in quarantined)
 
     edges = []
     near_kinds = {OpKind.NEAR_BRANCH16, OpKind.NEAR_BRANCH32, OpKind.NEAR_BRANCH64}
@@ -896,20 +988,20 @@ def _scan_direct_control(
         owner = next(
             (record for record in runtime if record.begin <= target < record.end), None
         )
-        if owner is not None and target not in instruction_starts:
+        if (owner is not None and target not in instruction_starts
+                and not _in_quarantine(target)):
             raise FunctionDiscoveryError(
                 f"direct {kind} at RVA 0x{instruction.ip:X} targets "
                 f"non-instruction RVA 0x{target:X}"
             )
         edges.append(_DirectEdge(instruction.ip, target, kind))
-    return tuple(edges)
+    return tuple(edges), tuple(quarantined)
 
 
 def _build_extents(
         parsed: Any, sections: Sequence[Any], runtime: Sequence[_RuntimeRange],
         exports: Sequence[ExportSymbol], maps: Sequence[MapSymbol], leaf_cap: int,
 ) -> tuple[_Extent, ...]:
-    runtime_by_begin = {item.begin: item for item in runtime}
     exports_by_rva: dict[int, ExportSymbol] = {}
     export_names: set[str] = set()
     for symbol in exports:
@@ -934,7 +1026,43 @@ def _build_extents(
         raise FunctionDiscoveryError("duplicate or ambiguous MSVC MAP binding")
     used_names: dict[str, int] = {}
     extents = []
-    for record in runtime:
+    index = 0
+    while index < len(runtime):
+        record = runtime[index]
+        # A linker-split function can have contiguous CHAININFO continuations.
+        # Only the exact primary plus fragments whose validated ultimate root
+        # is that primary may be presented as one selectable source extent.
+        # A symbol at a fragment entry is an independently reachable interior
+        # entry, so leave the records separate and fail closed instead.
+        group_end = record.end
+        group_next = index + 1
+        if record.unwind_flags == 0:
+            while group_next < len(runtime):
+                fragment = runtime[group_next]
+                if (fragment.begin != group_end or fragment.unwind_flags != 0x4
+                        or fragment.chain_primary_rva != record.begin):
+                    break
+                if (fragment.begin in exports_by_rva
+                        or fragment.begin in maps_by_rva):
+                    break
+                group_end = fragment.end
+                group_next += 1
+        grouped = group_next > index + 1
+        # Removing only a prefix would leave a retained CHAININFO record whose
+        # primary PDATA record was removed by the materializer.  All fragments
+        # of this root must be in the exact contiguous tile.
+        if grouped and any(
+                other.unwind_flags & 0x4
+                and other.chain_primary_rva == record.begin
+                for other in runtime[group_next:]):
+            grouped = False
+        if grouped and any(
+                record.begin < symbol_rva < group_end
+                for symbol_rva in (*exports_by_rva, *maps_by_rva)):
+            grouped = False
+        if not grouped:
+            group_end = record.end
+            group_next = index + 1
         export = exports_by_rva.pop(record.begin, None)
         mapped = maps_by_rva.get(record.begin)
         names = {item.name for item in (export, mapped) if item is not None}
@@ -949,26 +1077,33 @@ def _build_extents(
             source_parts.append("export")
         if mapped:
             source_parts.append("map")
-        source_parts.append("pdata")
-        size = record.end - record.begin
+        source_parts.append("pdata-chain-group" if grouped else "pdata")
+        size = group_end - record.begin
         source = _read_executable(sections, record.begin, size, "runtime function")
-        try:
-            lifted_body_size = x64_lifter.canonical_lifted_body_size(
-                source, record.begin
-            )
-        except x64_lifter.LiftUnsupported:
+        if grouped:
+            # The planner only subsumes multiple source PDATA records when the
+            # entire tiled extent is lifted, never by padding-aware trimming.
             lifted_body_size = size
+        else:
+            try:
+                lifted_body_size = x64_lifter.canonical_lifted_body_size(
+                    source, record.begin
+                )
+            except x64_lifter.LiftUnsupported:
+                lifted_body_size = size
         extents.append(_Extent(
             name=name,
             source="+".join(source_parts),
             rva=record.begin,
             size=size,
             lifted_body_size=lifted_body_size,
-            extent_kind="runtime_function",
+            extent_kind=("runtime_function_group" if grouped
+                         else "runtime_function"),
             exact=True,
             heuristic=False,
             unwind_flags=record.unwind_flags,
         ))
+        index = group_next
 
     for symbol in exports_by_rva.values():
         size, reason = _heuristic_leaf_extent(sections, symbol.rva, leaf_cap)
@@ -1027,13 +1162,53 @@ def discover_functions(
     )
 
     runtime_pairs = tuple((item.begin, item.end) for item in runtime)
+    try:
+        import_entries = tuple(function.iat_rva
+                               for dll in getattr(parsed, "imports", ())
+                               for function in dll.funcs)
+    except (AttributeError, TypeError) as exc:
+        raise FunctionDiscoveryError(
+            "source import IAT inventory must contain DLL/function records") from exc
+    try:
+        import_iat_rvas = native_tail_calls.validated_import_iat_rvas(import_entries)
+    except ValueError as exc:
+        raise FunctionDiscoveryError(str(exc)) from exc
     global_gaps = _coverage_gaps(sections, runtime_pairs)
     direct_error = None
     direct_transfers = ()
+    reference_index = source_references.SourceReferenceIndex(())
+    reference_instructions = []
+    reference_groups: list[tuple[Any, ...]] = []
+    quarantined_ranges: tuple[tuple[int, int], ...] = ()
     try:
-        direct_transfers = _scan_direct_control(sections, runtime)
+        direct_transfers, quarantined_ranges = _scan_direct_control(
+            sections, runtime, reference_instructions=reference_instructions,
+            reference_groups=reference_groups,
+        )
+        references = (
+            *source_references.instruction_references(reference_instructions),
+            *source_references.dir64_references(parsed),
+            *source_references.metadata_references(parsed, exports=export_records),
+        )
+        reference_index = source_references.SourceReferenceIndex(
+            references,
+            proven_entry_calls=source_references.proven_immediate_entry_calls(
+                reference_groups,
+                known_entry_targets=(item.target_rva for item in references
+                                     if item.address_only),
+            ),
+            proven_entry_comparisons=(
+                source_references.proven_entry_address_comparisons(
+                    reference_groups,
+                    known_entry_targets=(
+                        {item.begin for item in runtime}
+                        | {item.rva for item in extents}
+                    ),
+                )
+            ),
+        )
         direct_status = "passed"
-    except FunctionDiscoveryError as exc:
+    except (FunctionDiscoveryError, source_references.SourceReferenceError) as exc:
         direct_status = "rejected"
         direct_error = str(exc)
 
@@ -1042,8 +1217,54 @@ def discover_functions(
         padding_rejection = _padding_metadata_rejection(
             parsed, extent, export_records, runtime, direct_transfers
         )
+        # Discovery and planning share the same fail-closed native-call
+        # admission. PDATA and exact import thunks identify targets but do not
+        # prove the callee's physical return/home-slot contract.
+        native_call_targets = frozenset()
+        native_call_rejection = None
+        if not extent.unwind_flags and not extent.unresolved_reason and padding_rejection is None:
+            try:
+                candidate_body = _read_executable(sections, extent.rva, extent.lifted_body_size, "candidate")
+            except FunctionDiscoveryError:
+                pass  # _lift_status retains the original extent/read diagnostic.
+            else:
+                pdata_sites = native_tail_calls.retained_pdata_call_sites(
+                    candidate_body, base=extent.rva, sections=sections,
+                    retained_entries=frozenset(
+                        item.begin for item in runtime
+                        if not (extent.rva <= item.begin < extent.rva + extent.size)
+                    ),
+                    runtime_ranges=runtime_pairs,
+                    selected_extents=((extent.rva, extent.size),),
+                    import_iat_rvas=import_iat_rvas,
+                )
+                if pdata_sites:
+                    native_call_rejection = (
+                        pdata_sites[0],
+                        "retained PDATA native CALL lacks physical return-slot "
+                        f"and stack identity proof at 0x{pdata_sites[0]:X}",
+                    )
+                else:
+                    iat_tail_targets = native_tail_calls.proven_tail_call_targets(
+                        candidate_body, base=extent.rva, sections=sections,
+                        retained_entries=frozenset(), runtime_ranges=runtime_pairs,
+                        selected_extents=((extent.rva, extent.size),),
+                        import_iat_rvas=import_iat_rvas)
+                    opaque_sites = native_tail_calls.opaque_native_call_sites(
+                        candidate_body, base=extent.rva,
+                        iat_tail_targets=iat_tail_targets)
+                    if opaque_sites:
+                        native_call_rejection = (
+                            opaque_sites[0],
+                            "opaque native CALL lacks physical callee return-address "
+                            f"and shadow-space effects proof at 0x{opaque_sites[0]:X}",
+                        )
         liftable, rejection, first, rip_references = _lift_status(
-            extent, sections, padding_rejection=padding_rejection
+            extent,
+            sections,
+            padding_rejection=padding_rejection,
+            native_call_targets=native_call_targets,
+            native_call_rejection=native_call_rejection,
         )
         internal_call_count = 0
         max_internal_call_depth = 0
@@ -1054,6 +1275,7 @@ def discover_functions(
                 code,
                 base=extent.rva,
                 source_extent_size=extent.size,
+                native_call_targets=native_call_targets,
             )
             internal_call_count = len(call_analysis.internal_call_rvas)
             max_internal_call_depth = call_analysis.max_call_depth
@@ -1064,9 +1286,19 @@ def discover_functions(
             )
         control_reason = None
         control_status = "not_run" if extent.size == 0 else "passed"
+        extent_quarantined = any(
+            begin < extent.rva + extent.size and extent.rva < end
+            for begin, end in quarantined_ranges
+        )
         if extent.size and direct_error is not None:
             control_status = "rejected"
             control_reason = "global direct-control analysis rejected: " + direct_error
+        elif extent.size and extent_quarantined:
+            control_status = "rejected"
+            control_reason = (
+                "function contains unresolved data-in-code; bailed to native "
+                "so the rest of the image stays analyzable"
+            )
         elif extent.size:
             for transfer in direct_transfers:
                 if (
@@ -1087,6 +1319,36 @@ def discover_functions(
                         f"enters candidate interior RVA 0x{transfer.target_rva:X}"
                     )
                     break
+        if extent.size and control_status == "passed":
+            control_reason = reference_index.rejection(extent.name, extent.rva, extent.size)
+            if control_reason is None and extent.heuristic:
+                # Export/MAP-only leaves are absent from the cached pdata scan.
+                try:
+                    code = _read_executable(sections, extent.rva, extent.size, "candidate")
+                    body = jump_table.decode_function_body(code, extent.rva, extent.rva + extent.size)
+                    leaf_references = source_references.instruction_references(body.instructions)
+                    source_references.SourceReferenceIndex(
+                        leaf_references,
+                        proven_entry_calls=source_references.proven_immediate_entry_calls(
+                            (*reference_groups, tuple(body.instructions)),
+                            known_entry_targets=(item.target_rva for item in
+                                                 (*reference_index.references, *leaf_references)
+                                                 if item.address_only),
+                        ),
+                        proven_entry_comparisons=(
+                            source_references.proven_entry_address_comparisons(
+                                (*reference_groups, tuple(body.instructions)),
+                                known_entry_targets=(
+                                    {item.begin for item in runtime}
+                                    | {item.rva for item in extents}
+                                ),
+                            )
+                        ),
+                    ).validate((extent,))
+                except (jump_table.JumpTableUnresolved, source_references.SourceReferenceError) as exc:
+                    control_reason = str(exc)
+            if control_reason is not None:
+                control_status = "rejected"
         candidates.append(FunctionCandidate(
             name=extent.name,
             source=extent.source,

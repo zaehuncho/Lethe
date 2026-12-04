@@ -6,13 +6,16 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import struct
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from . import scanner_evidence
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +24,8 @@ DEFAULT_EVIDENCE_TRUST_STORE = Path(__file__).with_name("evidence_trust.json")
 DEFAULT_MATRIX = ROOT / "docs" / "production_compatibility.json"
 ATTESTATION_KIND = "lethe-production-release"
 EVIDENCE_ATTESTATION_KIND = "lethe-external-evidence"
+RELEASE_PAYLOAD_SCHEMA = 2
+SCANNER_DOCUMENT_SCHEMA = 2
 KEY_ID_RE = re.compile(r"[0-9a-f]{64}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
@@ -42,6 +47,11 @@ EXTERNAL_EVIDENCE_KINDS = frozenset({
 PROVIDER_SIGNED_KINDS = frozenset({"scanner", "clean-vm", "application"})
 SUBJECT_KINDS = frozenset({"exe", "dll"})
 SUBJECT_FORMAT = "windows-x64-pe32+"
+PROMOTION_RUNTIME_PROVISIONAL_STATUS = "candidate-runtime-provisional"
+PROMOTION_RUNTIME_PROVISIONAL_SCOPE = "promotion-runtime"
+PROMOTION_RUNTIME_PROVISIONAL_FIELD = "promotion_runtime_provisional"
+PROMOTION_RUNTIME_CAPABILITY_FILENAME = ".lethe-promotion-runtime-capability.json"
+PROMOTION_RUNTIME_CAPABILITY_KIND = "lethe-promotion-runtime-capability"
 SUBJECT_BASE_FIELDS = frozenset({
     "subject_id", "subject_kind", "format", "subject_path", "subject_sha256",
     "subject_size_bytes", "input_sha256", "pack_report_path", "pack_report_sha256",
@@ -59,7 +69,7 @@ AUTHENTICODE_RECEIPT_FIELDS = frozenset({
     "timestamp_thumbprint", "timestamp_subject", "timestamp_not_after_utc",
 })
 SCANNER_FIELDS = frozenset({
-    "scanner_id", "tool_name", "tool_version", "definitions_version",
+    "scanner_id", "tool_name", "tool_version", "engine_version", "definitions_version",
 })
 SCAN_RESULT_FIELDS = frozenset({
     "scanner_id", "status", "detections", "scan_time_utc", "output_sha256",
@@ -84,6 +94,25 @@ REQUIRED_VM_CELLS = {
 
 class ReleaseAttestationError(ValueError):
     """A production-release signature or binding is invalid."""
+
+
+def _utc_now() -> datetime:
+    """Injectable clock; evidence freshness is replayed at signed issuance."""
+    return datetime.now(timezone.utc)
+
+
+def _issuance_timestamp() -> str:
+    return _utc_now().astimezone(timezone.utc).isoformat(timespec="seconds").replace(
+        "+00:00", "Z")
+
+
+def _validate_release_issuance(value: Any) -> None:
+    try:
+        issued = scanner_evidence.parse_utc(value, "release issuance")
+    except scanner_evidence.ScannerEvidenceError as exc:
+        raise ReleaseAttestationError(str(exc)) from exc
+    if issued > _utc_now() + timedelta(minutes=5):
+        raise ReleaseAttestationError("release issuance is materially in the future")
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -286,6 +315,273 @@ def _reject_link_chain(path: Path, root: Path) -> None:
                 "trusted bundle cannot contain symlinks or junctions")
 
 
+_PROMOTION_RUNTIME_REQUIRED_EVIDENCE = frozenset({
+    "evidence/candidate-policy.json",
+    "evidence/candidate-production-matrix.json",
+    "evidence/candidate-promoter.py",
+    "evidence/daedalus_opcodes_shuffled.py",
+    "evidence/daedalus_opcodes_shuffled.h",
+    "evidence/uv-sync.json",
+    "evidence/cmake-configure.json",
+    "evidence/cmake-build.json",
+    "evidence/stub-entrypoints.json",
+    "evidence/ctest-inventory.json",
+    "evidence/ctest.json",
+})
+
+
+def _candidate_toolchain_binding(manifest: dict[str, Any]) -> dict[str, Any]:
+    """The source-bound fields shared by final and runtime-provisional bundles."""
+    return {
+        "configuration": manifest.get("configuration"),
+        "cmake_generator": manifest.get("cmake_generator"),
+        "cmake_platform": manifest.get("cmake_platform"),
+        "compiler_id": manifest.get("compiler_id"),
+        "compiler_version": manifest.get("compiler_version"),
+        "warning_policy": manifest.get("warning_policy"),
+        "reproducible_link": manifest.get("reproducible_link"),
+        "python_version": manifest.get("python_version"),
+        "uv_version": manifest.get("uv_version"),
+        "cmake_version": manifest.get("cmake_version"),
+        "ctest_version": manifest.get("ctest_version"),
+        "dependency_locks": manifest.get("dependency_locks"),
+    }
+
+
+def _provisional_evidence_records(
+    stub_path: Path, manifest: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Verify the pre-runtime evidence a promotion is allowed to consume.
+
+    This intentionally names a smaller set than a final candidate: runtime,
+    round-trip, corpus, and gate receipts do not exist until after the runtime
+    pack tests.  The distinct provisional state is never a release candidate.
+    """
+    evidence = manifest.get("evidence")
+    if not isinstance(evidence, list):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional has no evidence records")
+    records: dict[str, dict[str, Any]] = {}
+    for index, record in enumerate(evidence):
+        if (not isinstance(record, dict)
+                or set(record) != {"path", "sha256"}
+                or not isinstance(record.get("path"), str)
+                or SHA256_RE.fullmatch(str(record.get("sha256", ""))) is None):
+            raise ReleaseAttestationError(
+                f"promotion-runtime provisional evidence[{index}] is malformed")
+        relative = record["path"]
+        if relative in records:
+            raise ReleaseAttestationError(
+                "promotion-runtime provisional repeats an evidence path")
+        path = _contained_evidence_path(stub_path.parent, relative)
+        if sha256_file(path) != record["sha256"]:
+            raise ReleaseAttestationError(
+                f"promotion-runtime provisional evidence hash mismatch: {relative}")
+        records[relative] = record
+    if set(records) != _PROMOTION_RUNTIME_REQUIRED_EVIDENCE:
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional evidence inventory is incomplete")
+
+    policy_path = stub_path.parent / "evidence/candidate-policy.json"
+    matrix_path = stub_path.parent / "evidence/candidate-production-matrix.json"
+    promoter_path = stub_path.parent / "evidence/candidate-promoter.py"
+    policy_document = _read_json_object(policy_path, "candidate policy snapshot")
+    if (hashlib.sha256(canonical_json_bytes(policy_document)).hexdigest()
+            != manifest.get("candidate_policy_sha256")
+            or policy_document.get("policy_id") != manifest.get("candidate_policy_id")):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional policy snapshot binding is invalid")
+    if sha256_file(matrix_path) != manifest.get("production_matrix_sha256"):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional matrix snapshot binding is invalid")
+    if sha256_file(promoter_path) != manifest.get("promotion_tool_sha256"):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional promoter snapshot binding is invalid")
+    if (sha256_file(stub_path.parent / "evidence/daedalus_opcodes_shuffled.py")
+            != manifest.get("dvm_python_map_sha256")
+            or sha256_file(stub_path.parent / "evidence/daedalus_opcodes_shuffled.h")
+            != manifest.get("dvm_native_map_sha256")):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional DVM map binding is invalid")
+
+    expected_commit = manifest["source_commit"]
+    expected_hash = manifest["sha256"]
+    for filename, name, artifact_bound in (
+        ("uv-sync.json", "locked-dependency-sync", False),
+        ("cmake-configure.json", "fresh-cmake-configure", False),
+        ("cmake-build.json", "fresh-w4-wx-stub-build", False),
+        ("ctest-inventory.json", "ctest-inventory", True),
+        ("ctest.json", "ctest", True),
+    ):
+        document = _read_json_object(
+            stub_path.parent / "evidence" / filename,
+            f"promotion-runtime {filename}",
+        )
+        if (document.get("schema") != 1 or document.get("name") != name
+                or document.get("source_commit") != expected_commit
+                or document.get("exit_code") != 0
+                or document.get("artifact_sha256") != (
+                    expected_hash if artifact_bound else None)):
+            raise ReleaseAttestationError(
+                f"promotion-runtime provisional {filename} is not source/artifact bound")
+    try:
+        inventory = json.loads(
+            _read_json_object(
+                stub_path.parent / "evidence/ctest-inventory.json",
+                "promotion-runtime CTest inventory",
+            ).get("stdout", ""))
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional CTest inventory is invalid") from exc
+    tests = inventory.get("tests") if isinstance(inventory, dict) else None
+    if (not isinstance(tests, list) or not tests
+            or not all(isinstance(item, dict) and isinstance(item.get("name"), str)
+                       and item["name"] for item in tests)):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional CTest inventory is empty or malformed")
+    result = _read_json_object(
+        stub_path.parent / "evidence/ctest.json", "promotion-runtime CTest result")
+    summary = re.search(
+        r"(?m)^100% tests passed out of (\d+)\s*$", str(result.get("stdout", "")))
+    if summary is None or int(summary.group(1)) != len(tests):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional CTest result disagrees with its inventory")
+    return records
+
+
+def validate_promotion_runtime_provisional_candidate(
+    stub_path: Path,
+    capability_path: Path,
+    capability_nonce: str,
+    manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate the single promotion-only identity accepted during runtime tests.
+
+    A final candidate cannot exist before its own runtime receipt.  This narrow
+    verifier accepts only the build-local, hash-bound provisional state paired
+    with a high-entropy one-run capability.  It deliberately does *not* make
+    the provisional bundle acceptable to regular candidate/release callers.
+    """
+    raw_stub = stub_path.absolute()
+    raw_manifest = (manifest_path or candidate_manifest_path(raw_stub)).absolute()
+    raw_capability = capability_path.absolute()
+    if (raw_stub.parent.name != "runtime-provisional"
+            or raw_capability.name != PROMOTION_RUNTIME_CAPABILITY_FILENAME
+            or raw_capability.parent != raw_stub.parent
+            or _is_linklike(raw_stub) or _is_linklike(raw_manifest)
+            or _is_linklike(raw_capability) or _is_linklike(raw_stub.parent)):
+        raise ReleaseAttestationError(
+            "promotion-runtime capability is not a private build-local bundle")
+    stub = raw_stub.resolve()
+    manifest_file = raw_manifest.resolve()
+    capability_file = raw_capability.resolve()
+    if (stub.parent != manifest_file.parent or stub.parent != capability_file.parent
+            or not stub.is_file() or not manifest_file.is_file()
+            or not capability_file.is_file()):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional bundle is incomplete")
+    manifest = _read_json_object(manifest_file, "promotion-runtime provisional manifest")
+    expected = {
+        "schema": 2,
+        "artifact_status": PROMOTION_RUNTIME_PROVISIONAL_STATUS,
+        "production_ready": False,
+        "candidate_scope": PROMOTION_RUNTIME_PROVISIONAL_SCOPE,
+        "artifact": stub.name,
+        "size_bytes": stub.stat().st_size,
+        "sha256": sha256_file(stub),
+        "source_dirty": False,
+        "provenance_status": "clean",
+    }
+    for field, wanted in expected.items():
+        if manifest.get(field) != wanted:
+            raise ReleaseAttestationError(
+                f"promotion-runtime provisional {field!r} does not match its bundle")
+    if "production_scope" in manifest:
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional claims production scope")
+    if COMMIT_RE.fullmatch(str(manifest.get("source_commit", ""))) is None:
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional has no full source commit")
+    if (not isinstance(manifest.get(PROMOTION_RUNTIME_PROVISIONAL_FIELD), dict)
+            or set(manifest[PROMOTION_RUNTIME_PROVISIONAL_FIELD]) != {
+                "schema", "capability_nonce_sha256"}
+            or manifest[PROMOTION_RUNTIME_PROVISIONAL_FIELD].get("schema") != 1
+            or SHA256_RE.fullmatch(str(
+                manifest[PROMOTION_RUNTIME_PROVISIONAL_FIELD].get(
+                    "capability_nonce_sha256", ""))) is None):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional marker is invalid")
+    for field in (
+        "candidate_policy_sha256", "promotion_tool_sha256",
+        "production_matrix_sha256", "toolchain_binding_sha256",
+        "dvm_opcode_mapping_sha256", "dvm_handler_variant_sha256",
+        "dvm_python_map_sha256", "dvm_native_map_sha256",
+    ):
+        if SHA256_RE.fullmatch(str(manifest.get(field, ""))) is None:
+            raise ReleaseAttestationError(
+                f"promotion-runtime provisional has no valid {field}")
+    seed = manifest.get("dvm_shuffle_seed")
+    if not isinstance(seed, str) or re.fullmatch(r"[0-9a-f]{64}", seed) is None:
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional DVM seed is invalid")
+    if (manifest.get("dvm_rolling") is not True
+            or manifest.get("dvm_roll_poison") is not False
+            or manifest.get("dvm_paged_runtime") is not True):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional DVM policy is invalid")
+    if manifest.get("toolchain_binding_sha256") != hashlib.sha256(
+            canonical_json_bytes(_candidate_toolchain_binding(manifest))).hexdigest():
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional toolchain binding is invalid")
+    locks = manifest.get("dependency_locks")
+    if (not isinstance(locks, dict) or set(locks) != {"pyproject.toml", "uv.lock"}
+            or any(SHA256_RE.fullmatch(str(value)) is None for value in locks.values())):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional dependency locks are incomplete")
+    if (manifest.get("configuration") != "Release"
+            or manifest.get("cmake_generator") != "Visual Studio 17 2022"
+            or str(manifest.get("cmake_platform", "")).lower() != "x64"
+            or manifest.get("compiler_id") != "MSVC"
+            or not str(manifest.get("compiler_version", "")).startswith("19.")
+            or manifest.get("warning_policy") != "/W4 /WX /Brepro"
+            or manifest.get("reproducible_link") != "/Brepro /INCREMENTAL:NO"
+            or manifest.get("uv_version") != "0.11.29"
+            or not str(manifest.get("python_version", "")).startswith("3.12.")):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional toolchain is outside the pinned policy")
+    _provisional_evidence_records(stub, manifest)
+
+    capability = _read_json_object(capability_file, "promotion-runtime capability")
+    expected_capability_fields = {
+        "schema", "kind", "nonce_sha256", "source_commit", "source_root",
+        "bundle_root", "manifest_sha256", "artifact", "artifact_sha256",
+        "artifact_size_bytes",
+    }
+    if set(capability) != expected_capability_fields:
+        raise ReleaseAttestationError("promotion-runtime capability fields are invalid")
+    nonce_hash = capability.get("nonce_sha256")
+    if (capability.get("schema") != 1
+            or capability.get("kind") != PROMOTION_RUNTIME_CAPABILITY_KIND
+            or not isinstance(capability_nonce, str)
+            or SHA256_RE.fullmatch(capability_nonce) is None
+            or SHA256_RE.fullmatch(str(nonce_hash)) is None
+            or capability.get("source_commit") != manifest["source_commit"]
+            or capability.get("source_root") != str(ROOT.resolve())
+            or capability.get("bundle_root") != str(stub.parent)
+            or capability.get("manifest_sha256") != sha256_file(manifest_file)
+            or capability.get("artifact") != stub.name
+            or capability.get("artifact_sha256") != manifest["sha256"]
+            or capability.get("artifact_size_bytes") != manifest["size_bytes"]
+            or hashlib.sha256(capability_nonce.encode("ascii")).hexdigest() != nonce_hash
+            or nonce_hash != (
+                manifest[PROMOTION_RUNTIME_PROVISIONAL_FIELD][
+                    "capability_nonce_sha256"])):
+        raise ReleaseAttestationError(
+            "promotion-runtime capability does not bind this provisional bundle")
+    _require_exact_clean_source(manifest["source_commit"])
+    return manifest
+
+
 def validate_candidate_identity(
     stub_path: Path,
     manifest_path: Path | None = None,
@@ -302,6 +598,11 @@ def validate_candidate_identity(
     if not stub_path.is_file() or not manifest_path.is_file():
         raise ReleaseAttestationError("candidate DLL or manifest is missing")
     manifest = _read_json_object(manifest_path, "candidate manifest")
+    if (PROMOTION_RUNTIME_PROVISIONAL_FIELD in manifest
+            or manifest.get("artifact_status") == PROMOTION_RUNTIME_PROVISIONAL_STATUS
+            or manifest.get("candidate_scope") == PROMOTION_RUNTIME_PROVISIONAL_SCOPE):
+        raise ReleaseAttestationError(
+            "promotion-runtime provisional manifests are not candidate bundles")
     blob_hash = sha256_file(stub_path)
     checks = {
         "schema": 2,
@@ -376,6 +677,123 @@ def validate_candidate_identity(
     if sha256_file(stub_path.parent / promoter_snapshot) != manifest["promotion_tool_sha256"]:
         raise ReleaseAttestationError("candidate promoter snapshot binding is invalid")
     return manifest
+
+
+def _require_exact_clean_source(
+    expected: Any, *, source_root: Path | None = None,
+) -> Path:
+    """Return the exact clean checkout named by a source-bound manifest."""
+    if not isinstance(expected, str) or COMMIT_RE.fullmatch(expected) is None:
+        raise ReleaseAttestationError(
+            "candidate manifest has no full source commit")
+    root = (source_root or ROOT).resolve()
+    if not (root / ".git").exists():
+        raise ReleaseAttestationError(
+            "current candidate source requires an exact Git checkout")
+
+    environment = {name: value for name, value in os.environ.items()
+                   if not name.startswith("GIT_")}
+
+    def git(*arguments: str) -> str:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(root), *arguments],
+                capture_output=True, text=True, encoding="utf-8",
+                timeout=10, check=False, env=environment,
+            )
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+            raise ReleaseAttestationError(
+                "current candidate source Git verification failed") from exc
+        if result.returncode != 0:
+            raise ReleaseAttestationError(
+                "current candidate source Git verification failed")
+        return result.stdout.strip()
+
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != root:
+        raise ReleaseAttestationError(
+            "current candidate source is not the exact Git checkout root")
+    head = git("rev-parse", "--verify", "HEAD^{commit}")
+    if head != expected:
+        raise ReleaseAttestationError(
+            "candidate source commit does not match the current checkout")
+    if git("status", "--porcelain=v1", "--untracked-files=all"):
+        raise ReleaseAttestationError(
+            "current candidate source checkout is not clean")
+    return root
+
+
+def validate_current_promotion_runtime_source(
+    manifest: dict[str, Any], *, source_root: Path | None = None,
+) -> None:
+    """Bind a capability-gated provisional runtime to the current checkout."""
+    _require_exact_clean_source(
+        manifest.get("source_commit"), source_root=source_root)
+
+
+def validate_current_candidate_source(
+    manifest: dict[str, Any], *, candidate_root: Path,
+    source_root: Path | None = None,
+) -> None:
+    """Bind experimental packing to the clean source that built its runtime.
+
+    A candidate manifest can remain valid for historical release verification;
+    only *new* experimental virtualization needs the current compiler/runtime
+    pair.  An extracted source distribution has no authenticated source-commit
+    identity, so its candidate path fails closed.  Signed default releases use
+    the separate release-bundle verifier and do not enter this check.
+    """
+    expected = manifest.get("source_commit")
+    _require_exact_clean_source(expected, source_root=source_root)
+
+    # The schema-2 identity checker preserves historical candidate replay and
+    # therefore does not interpret evidence content.  For a *new* pack, the
+    # manifest cannot merely retag an older stub with today's Git commit:
+    # these three hash-pinned producer records must agree with both the source
+    # and the exact candidate artifact.  Rehash here to close the gap between
+    # the earlier bundle validation and these file reads.
+    records = manifest.get("evidence")
+    if not isinstance(records, list):
+        raise ReleaseAttestationError(
+            "current candidate has no source-bound evidence inventory")
+    by_path = {record.get("path"): record for record in records
+               if isinstance(record, dict) and isinstance(record.get("path"), str)}
+    artifact_hash = manifest.get("sha256")
+    for filename, label in (
+        ("production-evidence.json", "production evidence"),
+        ("runtime-hardening.json", "native runtime evidence"),
+        ("roundtrip.json", "round-trip evidence"),
+    ):
+        relative = f"evidence/{filename}"
+        record = by_path.get(relative)
+        if (not isinstance(record, dict)
+                or SHA256_RE.fullmatch(str(record.get("sha256", ""))) is None):
+            raise ReleaseAttestationError(
+                f"current candidate lacks hash-pinned {label}")
+        path = _contained_evidence_path(candidate_root, relative)
+        try:
+            raw = path.read_bytes()
+            evidence = json.loads(raw.decode("utf-8-sig"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ReleaseAttestationError(
+                f"current candidate {label} is unreadable") from exc
+        if hashlib.sha256(raw).hexdigest() != record["sha256"]:
+            raise ReleaseAttestationError(
+                f"current candidate {label} hash changed")
+        if (not isinstance(evidence, dict)
+                or evidence.get("source_commit") != expected
+                or evidence.get("schema") != 1):
+            raise ReleaseAttestationError(
+                f"current candidate {label} source commit mismatches")
+        if filename == "production-evidence.json":
+            if (evidence.get("stub_sha256") != artifact_hash
+                    or evidence.get("tracked_source_dirty") is not False
+                    or evidence.get("ready") is not True):
+                raise ReleaseAttestationError(
+                    "current candidate production evidence is not artifact-bound green")
+        elif (evidence.get("artifact_sha256") != artifact_hash
+              or evidence.get("exit_code") != 0):
+            raise ReleaseAttestationError(
+                f"current candidate {label} is not artifact-bound green")
 
 
 def _contained_evidence_path(bundle_root: Path, relative: Any) -> Path:
@@ -556,6 +974,7 @@ def _validate_semantic_evidence(
     candidate_manifest_sha256: str,
     gate: dict[str, Any],
     evidence_path: Path,
+    issued_at_utc: str | None = None,
 ) -> None:
     kind = record["kind"]
     if kind == "external-manifest":
@@ -619,7 +1038,8 @@ def _validate_semantic_evidence(
         if seen_replays != REQUIRED_RELEASE_REPLAY_IDS:
             raise ReleaseAttestationError("release rebuild replay kinds are incomplete")
         return
-    if document.get("schema") != 1:
+    expected_schema = SCANNER_DOCUMENT_SCHEMA if kind == "scanner" else 1
+    if type(document.get("schema")) is not int or document["schema"] != expected_schema:
         raise ReleaseAttestationError(f"{kind} evidence has an unsupported schema")
     if document.get("source_commit") != source_commit:
         raise ReleaseAttestationError(f"{kind} evidence names a different source commit")
@@ -708,12 +1128,19 @@ def _validate_semantic_evidence(
                     raise ReleaseAttestationError(
                         f"scanner subject result[{scan_index}] is not a clean receipt")
                 by_scanner[scanner_id] = scan
-                _validate_backing_file(
-                    evidence_path.parent, scan.get("output_path"),
-                    scan.get("output_sha256"), "scanner raw output")
-                _validate_backing_file(
-                    evidence_path.parent, scan.get("receipt_path"),
-                    scan.get("receipt_sha256"), "scanner receipt")
+                # Resolve paths here; the receipt validator reads/hashes both
+                # with explicit bounds rather than hashing unbounded files first.
+                output_path = _contained_evidence_path(
+                    evidence_path.parent, scan.get("output_path"))
+                receipt_path = _contained_evidence_path(
+                    evidence_path.parent, scan.get("receipt_path"))
+                try:
+                    scanner_evidence.validate_scan_receipt(
+                        receipt_path, scanner=scanner_registry[scanner_id],
+                        scan=scan, subject=entry, raw_output_path=output_path,
+                        issued_at_utc=issued_at_utc)
+                except scanner_evidence.ScannerEvidenceError as exc:
+                    raise ReleaseAttestationError(f"scanner receipt is invalid: {exc}") from exc
             if set(by_scanner) != set(scanner_registry):
                 raise ReleaseAttestationError("scanner subject engine set differs from registry")
         elif kind == "clean-vm":
@@ -794,7 +1221,8 @@ def _validate_scanner_registry(scanners: Any) -> dict[str, dict[str, Any]]:
                 or EVIDENCE_ID_RE.fullmatch(scanner_id) is None
                 or scanner_id in registry
                 or not all(isinstance(scanner.get(field), str) and scanner[field].strip()
-                           for field in ("tool_name", "tool_version", "definitions_version"))):
+                           for field in ("tool_name", "tool_version", "engine_version",
+                                         "definitions_version"))):
             raise ReleaseAttestationError(f"scanner registry[{index}] is invalid")
         registry[scanner_id] = scanner
     if "microsoft-defender" not in registry or len(registry) < 2:
@@ -1021,7 +1449,14 @@ def verify_release_bundle(
             or not isinstance(envelope.get("payload"), dict)):
         raise ReleaseAttestationError("release attestation envelope is malformed")
     payload = envelope["payload"]
-    if payload.get("schema") != 1 or payload.get("kind") != ATTESTATION_KIND:
+    payload_fields = {
+        "schema", "kind", "key_id", "production_ready", "artifact", "candidate",
+        "release_matrix_sha256", "release_source_commit", "production_gate",
+        "evidence", "issued_at_utc",
+    }
+    if (set(payload) != payload_fields or type(payload.get("schema")) is not int
+            or payload["schema"] != RELEASE_PAYLOAD_SCHEMA
+            or payload.get("kind") != ATTESTATION_KIND):
         raise ReleaseAttestationError("release attestation payload is malformed")
     key_id = payload.get("key_id")
     trusted, release_key_ids = _load_trust_store_details(trust_store_path)
@@ -1040,6 +1475,10 @@ def verify_release_bundle(
             signature, canonical_json_bytes(payload))
     except InvalidSignature as exc:
         raise ReleaseAttestationError("release attestation signature is invalid") from exc
+
+    # Authenticate the issuance time before using it as the freshness reference.
+    # There is no wall-clock age expiry for a previously valid installed release.
+    _validate_release_issuance(payload.get("issued_at_utc"))
 
     artifact = payload.get("artifact")
     if artifact != {
@@ -1121,6 +1560,7 @@ def verify_release_bundle(
             candidate_manifest_sha256=manifest_hash,
             gate=gate,
             evidence_path=evidence_path,
+            issued_at_utc=payload["issued_at_utc"],
         )
     if kinds != REQUIRED_EVIDENCE_KINDS:
         missing = REQUIRED_EVIDENCE_KINDS - kinds

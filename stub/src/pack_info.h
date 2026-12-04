@@ -27,6 +27,7 @@
 #define LETHE_FLAG_LOAD_CONFIG    0x20u
 #define LETHE_FLAG_DLL_PRELOAD_IAT 0x40u
 #define LETHE_FLAG_PROCESS_HARDENING 0x80u
+#define LETHE_FLAG_TAMPER_MONITOR 0x100u  /* opt-in periodic runtime tamper monitor */
 
 /* Import func entry: hint_or_ordinal == LETHE_IMPORT_BY_HASH means the function
  * is resolved by FNV-1a hash of its name (walking the export table); any other
@@ -65,7 +66,7 @@ typedef struct PackInfo {
     uint8_t  kdf_salt[16];
     uint32_t stub_text_rva;             /* region hashed for the key binding */
     uint32_t stub_text_size;
-    uint32_t dll_export_rva;            /* loader-visible export snapshot */
+    uint32_t dll_export_rva;            /* EXE/DLL loader-visible export snapshot */
     uint32_t dll_export_size;
     uint8_t  dll_export_sha256_128[16]; /* authenticated SHA-256 prefix */
 } PackInfo;                             /* 192 bytes */

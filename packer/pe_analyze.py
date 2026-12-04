@@ -194,6 +194,11 @@ class ParsedRuntimeFunction:
     end_rva: int
     unwind_info_rva: int
     unwind_flags: int = 0
+    # For a UNW_FLAG_CHAININFO fragment, the begin RVA of the primary (ultimate
+    # non-chained ancestor) it belongs to; 0 for a non-chained record. This lets
+    # a selected function soundly subsume its own cold/continuation fragments
+    # (and reject a fragment claimed by another function's pdata).
+    chain_primary_rva: int = 0
 
 
 @dataclass(frozen=True, order=True)
@@ -297,6 +302,9 @@ class ParsedPE:
     requires_paged_vm: bool = False
     generated_cfg_targets: tuple[ParsedGuardTarget, ...] = ()
     section_alignment: int = _OUTPUT_SECTION_ALIGNMENT
+    # Supported IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS bits to re-declare on the
+    # packed output (e.g. CET Shadow Stack). 0 when the source declared none.
+    extended_dll_characteristics: int = 0
 
     @property
     def has_tls(self) -> bool:
@@ -310,6 +318,18 @@ class ParsedPE:
 _IMAGE_DEBUG_DIRECTORY = struct.Struct("<IIHHIIII")
 _IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS = 20
 
+# Extended DLL characteristics payload bits (the DWORD an
+# IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS entry points at).
+IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT = 0x0001          # hardware shadow stack
+IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT = 0x0040  # forward-edge CFI / IBT
+# Bits Lethe can faithfully carry onto the packed output. CET Shadow Stack is a
+# return-edge protection: the freestanding stub keeps strict CALL/RET pairing
+# and is linked /CETCOMPAT, so the resident stub code is shadow-stack-safe and
+# the declaration is honest. Forward-edge CFI (IBT) needs endbr64 landing pads
+# the stub does not emit, so it stays unsupported and must fail closed rather
+# than be silently stripped from a source binary.
+SUPPORTED_EXTENDED_DLL_CHARACTERISTICS = IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT
+
 
 def _parse_extended_dll_characteristics(
     debug_blob: bytes,
@@ -319,9 +339,11 @@ def _parse_extended_dll_characteristics(
 ) -> int:
     """Inventory loader-visible extended DLL characteristics.
 
-    Lethe does not yet emit an outer debug directory. Any nonzero extended
-    characteristic must therefore reject before mutation instead of silently
-    stripping CET Shadow Stack or future mitigation declarations.
+    Returns the OR of every IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS bit declared
+    by the source module. The caller preserves the bits Lethe can honour
+    (``SUPPORTED_EXTENDED_DLL_CHARACTERISTICS``) by re-emitting an outer debug
+    directory, and fails closed on any unsupported bit rather than silently
+    stripping a mitigation.
     """
     if not debug_blob:
         return 0
@@ -920,12 +942,13 @@ def _validate_runtime_function(begin: int, end: int, unwind_rva: int,
             _validate_v3_payload(payload, header, end - begin)
             tail_rva = (unwind_rva + 4 + payload_size + 3) & ~3
 
+        primary_begin = begin
         if flags & _UNW_FLAG_CHAININFO:
             chain = _unwind_bytes(
                 sections, tail_rva, _RUNTIME_FUNCTION_SIZE, image_size,
                 "chained RUNTIME_FUNCTION")
             chain_begin, chain_end, chain_unwind = struct.unpack("<III", chain)
-            _validate_runtime_function(
+            _chain_flags, primary_begin = _validate_runtime_function(
                 chain_begin, chain_end, chain_unwind, image_size,
                 sections, active_unwind)
         elif flags & (_UNW_FLAG_EHANDLER | _UNW_FLAG_UHANDLER):
@@ -936,7 +959,7 @@ def _validate_runtime_function(begin: int, end: int, unwind_rva: int,
                 sections, handler_rva, 1, image_size, "unwind handler target")
     finally:
         active_unwind.remove(unwind_rva)
-    return flags
+    return flags, primary_begin
 
 
 def _parse_pdata(blob: bytes, pdata_rva: int, image_size: int,
@@ -962,14 +985,20 @@ def _parse_pdata(blob: bytes, pdata_rva: int, image_size: int,
             raise ValueError(
                 f"malformed RUNTIME_FUNCTION at RVA 0x{pdata_rva + offset:X}: "
                 "unaligned unwind RVA")
-        unwind_flags = (_validate_runtime_function(
-            begin, end, unwind, image_size, sections, set())
-            if sections is not None else 0)
+        if sections is not None:
+            unwind_flags, primary_begin = _validate_runtime_function(
+                begin, end, unwind, image_size, sections, set())
+        else:
+            unwind_flags, primary_begin = 0, begin
+        chain_primary_rva = (
+            primary_begin if unwind_flags & _UNW_FLAG_CHAININFO else 0
+        )
         runtime_functions.append(ParsedRuntimeFunction(
             begin_rva=begin,
             end_rva=end,
             unwind_info_rva=unwind,
             unwind_flags=unwind_flags,
+            chain_primary_rva=chain_primary_rva,
         ))
         previous_end = end
     return tuple(runtime_functions)
@@ -1821,19 +1850,22 @@ def analyze_pe(path: str) -> ParsedPE:
         sections, debug_rva, debug_size, what="debug directory")
     extended_dll_characteristics = _parse_extended_dll_characteristics(
         debug_blob, image_size=image_size, sections=sections)
-    if extended_dll_characteristics:
+    unsupported = (
+        extended_dll_characteristics & ~SUPPORTED_EXTENDED_DLL_CHARACTERISTICS)
+    if unsupported:
         labels = []
-        if extended_dll_characteristics & 0x0001:
-            labels.append("CET Shadow Stack")
-        if extended_dll_characteristics & 0x0040:
+        if unsupported & IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT:
             labels.append("forward-edge CFI")
-        known = 0x0001 | 0x0040
-        if extended_dll_characteristics & ~known:
-            labels.append(
-                f"unknown bits 0x{extended_dll_characteristics & ~known:X}")
+        residual = unsupported & ~IMAGE_DLLCHARACTERISTICS_EX_FORWARD_CFI_COMPAT
+        if residual:
+            labels.append(f"unknown bits 0x{residual:X}")
         raise ValueError(
             "unsupported extended DLL characteristics would be stripped: "
             + ", ".join(labels))
+    # Bits we can carry onto the packed output (re-emitted as an outer debug
+    # directory in assemble._serialize). Currently CET Shadow Stack.
+    preserved_extended_dll_characteristics = (
+        extended_dll_characteristics & SUPPORTED_EXTENDED_DLL_CHARACTERISTICS)
 
     tls_rva, tls_size = _data_dir(binary, "TLS_TABLE")
     _validate_directory_range("TLS", tls_rva, tls_size, image_size)
@@ -1910,4 +1942,5 @@ def analyze_pe(path: str) -> ParsedPE:
         runtime_functions=runtime_functions,
         load_config=load_config,
         section_alignment=section_alignment,
+        extended_dll_characteristics=preserved_extended_dll_characteristics,
     )

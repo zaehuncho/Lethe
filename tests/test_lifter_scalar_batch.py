@@ -14,6 +14,7 @@ pytest.importorskip("unicorn")
 from keystone import KS_ARCH_X86, KS_MODE_64, Ks  # noqa: E402
 from lifter import oracle  # noqa: E402
 from lifter import x64_lifter as L  # noqa: E402
+from daedalus_ref import DaedalusError  # noqa: E402
 
 
 _KS = Ks(KS_ARCH_X86, KS_MODE_64)
@@ -32,6 +33,98 @@ def _init(**registers: int) -> list[int]:
     for name, value in registers.items():
         values[L.GPR_NAMES.index(name)] = value
     return values
+
+
+def _incoming_flags(pattern: int) -> tuple[int, dict[str, int]]:
+    values = {name: (pattern >> index) & 1 for index, name in enumerate(_FLAGS)}
+    mask = sum(values[name] << oracle.FLAG_BIT[name] for name in _FLAGS)
+    return mask, values
+
+
+@pytest.mark.parametrize("pattern", range(32))
+def test_all_incoming_flag_combinations_across_oracle_boundaries(pattern):
+    mask, seeded = _incoming_flags(pattern)
+    initial = _init(rax=0x1122334455667788, rbx=0x7FFFFFFFFFFFFFFF,
+                    rcx=0, rdx=0x8877665544332211,
+                    r8=0x8000000000000080, r9=0xFFFFFFFFFFFFFFFF,
+                    r10=17, r11=19, r12=23, r13=29, r14=31)
+    passive, _ = oracle.check(
+        _asm("mov rax, rbx; not r8; lea r9, [r10+r11*2]"),
+        init=initial, initial_flags=mask)
+    # Independently assert the seed, so a shared all-zero initialization bug
+    # cannot pass merely because the two engines agree with each other.
+    assert passive[1] == seeded
+    for width_regs in (("al", "bl", "r8b", "r9b"),
+                       ("ax", "bx", "r8w", "r9w"),
+                       ("eax", "ebx", "r8d", "r9d"),
+                       ("rax", "rbx", "r8", "r9")):
+        a, b, c, d = width_regs
+        oracle.check(_asm(f"adc {a}, {b}; sbb {c}, {d}"),
+                     init=initial, initial_flags=mask)
+    oracle.check(_asm("inc rax; dec rbx"), init=initial, initial_flags=mask)
+    zero, _ = oracle.check(
+        _asm("shl eax, 0; sar r8b, cl; ror r9w, cl; shld r10d, r11d, 0"),
+        init=initial, initial_flags=mask)
+    assert zero[1] == seeded
+    oracle.check(_asm("rol rax, 1; ror r8b, 1"),
+                 init=initial, initial_flags=mask)
+    selection, _ = oracle.check(
+        _asm("setc al; setp dl; sets r9b; seto r10b; "
+             "cmovl r11, r12; cmovg r13, r14"),
+        init=initial, initial_flags=mask)
+    assert selection[1] == seeded
+    assert selection[0][L.GPR_NAMES.index("rax")] & 0xFF == seeded["CF"]
+    assert selection[0][L.GPR_NAMES.index("rdx")] & 0xFF == seeded["PF"]
+    assert selection[0][L.GPR_NAMES.index("r11")] == (23 if seeded["SF"] != seeded["OF"] else 19)
+    assert selection[0][L.GPR_NAMES.index("r13")] == (31 if not seeded["ZF"] and seeded["SF"] == seeded["OF"] else 29)
+    oracle.check(_asm("adc word ptr [rbx], ax; sbb dword ptr [rbx+4], r8d"),
+                 init=_init(rbx=oracle.MEM_BASE, rax=0xFFFF, r8=0x80000000),
+                 initial_flags=mask, mem=_MEM)
+    function, _ = oracle.check_function(
+        _asm("setc al; ret"), init=_init(rsp=oracle.STACK, rax=0x123400),
+        initial_flags=mask)
+    assert function[1] == seeded and function[0][0] == 0x123400 | seeded["CF"]
+    xmm, _ = oracle.check_xmm(
+        _asm("movdqa xmm0, xmm15; pxor xmm1, xmm1"), init=initial,
+        xmm_init=[(index + 1) << 80 for index in range(16)], initial_flags=mask)
+    assert xmm[1] == seeded and xmm[2][0] == 16 << 80 and xmm[2][1] == 0
+    code_rva, data_rva = 0x1000, 0x3000
+    encoded, _ = _KS.asm(
+        f"mov rax, qword ptr [rip+{data_rva-code_rva-7}]; adc rax, rbx",
+        addr=code_rva)
+    relocated, _ = oracle.check_rip_data(
+        bytes(encoded), struct.pack("<Q", 0xFFFFFFFFFFFFFFFD),
+        code_rva=code_rva, data_rva=data_rva, runtime_image_base=0x180000000,
+        init=_init(rbx=2), initial_flags=mask)
+    assert relocated[0][0] == 0xFFFFFFFFFFFFFFFF + seeded["CF"] & ((1 << 64) - 1)
+
+
+@pytest.mark.parametrize("value", [-1, 2, 0x200, 1 << 64, True, None, "1", 1.0])
+def test_initial_flags_reject_unmodeled_bits_and_non_integer_values(value):
+    code = _asm("nop")
+    initial = _init(rsp=oracle.STACK)
+    calls = (
+        lambda: oracle.run_unicorn(code, initial, initial_flags=value),
+        lambda: oracle.run_daedalus(code, initial, initial_flags=value),
+        lambda: oracle.run_unicorn_xmm(code, initial, initial_flags=value),
+        lambda: oracle.run_daedalus_xmm(code, initial, initial_flags=value),
+        lambda: oracle.check(code, initial, initial_flags=value),
+        lambda: oracle.check_xmm(code, initial, initial_flags=value),
+        lambda: oracle.check_function(_asm("ret"), initial, initial_flags=value),
+        lambda: oracle.check_rip_data(code, b"data", code_rva=0x1000,
+            data_rva=0x3000, runtime_image_base=0x180000000,
+            init=initial, initial_flags=value),
+    )
+    for call in calls:
+        with pytest.raises(ValueError, match="initial_flags must contain only modeled"):
+            call()
+
+
+def test_default_incoming_flags_remain_explicit_zero():
+    code = _asm("setc al; setp dl")
+    initial = _init(rax=0xFF, rdx=0xFF)
+    assert oracle.check(code, initial) == oracle.check(code, initial, initial_flags=0)
+    assert oracle.check_xmm(code, initial) == oracle.check_xmm(code, initial, initial_flags=0)
 
 
 _LOW8 = (
@@ -484,3 +577,102 @@ def test_noncanonical_narrow_movsxd_encoding_fails_closed() -> None:
     # mainstream assemblers decline to emit the discouraged form.
     with pytest.raises(L.LiftUnsupported, match="64-bit destination"):
         L.lift_function(bytes.fromhex("63c3"), base=oracle.BASE)
+
+
+_PACKED_COMPARE = (("pcmpeqb", 8, False), ("pcmpeqw", 16, False),
+                   ("pcmpeqd", 32, False), ("pcmpgtb", 8, True),
+                   ("pcmpgtw", 16, True), ("pcmpgtd", 32, True))
+
+
+def _packed_compare_expected(left, right, width, greater):
+    result, mask = 0, (1 << width) - 1
+    for shift in range(0, 128, width):
+        a, b = (left >> shift) & mask, (right >> shift) & mask
+        if greater:
+            # Independent signed conversion, rather than the lifter's bias.
+            a = a - (1 << width) if a >> (width - 1) else a
+            b = b - (1 << width) if b >> (width - 1) else b
+        if a > b if greater else a == b:
+            result |= mask << shift
+    return result
+
+
+@pytest.mark.parametrize("mnemonic,width,greater", _PACKED_COMPARE)
+@pytest.mark.parametrize("destination,source", [(0, 15), (15, 0), (8, 9), (15, 15)])
+def test_packed_integer_comparisons_register_edges_aliases_and_flags(
+        mnemonic, width, greater, destination, source):
+    rng = random.Random(0xC0A0 + width + destination)
+    mask = (1 << width) - 1
+    edge = (0, 1, mask, 1 << (width - 1), (1 << (width - 1)) - 1)
+    repeat = lambda value: sum(value << shift for shift in range(0, 128, width))
+    cases = [(repeat(a), repeat(b)) for a in edge for b in edge]
+    cases += [(rng.getrandbits(128), rng.getrandbits(128)) for _ in range(32)]
+    code = _asm(f"{mnemonic} xmm{destination}, xmm{source}")
+    for index, (left, right) in enumerate(cases):
+        xmms = [rng.getrandbits(128) for _ in range(16)]
+        xmms[destination] = left
+        if source != destination:
+            xmms[source] = right
+        bits, flags = _incoming_flags(index % 32)
+        expected = _packed_compare_expected(xmms[destination], xmms[source], width, greater)
+        native, _ = oracle.check_xmm(code, xmm_init=xmms, initial_flags=bits)
+        assert native[2][destination] == expected and native[1] == flags
+        assert all(native[2][reg] == xmms[reg] for reg in range(16) if reg != destination)
+
+
+@pytest.mark.parametrize("mnemonic,width,greater", _PACKED_COMPARE)
+def test_packed_integer_comparisons_aligned_memory_and_fault_guard(mnemonic, width, greater):
+    rng = random.Random(0xA11C + width)
+    code = _asm(f"{mnemonic} xmm15, xmmword ptr [rbx+16]")
+    for index in range(32):
+        left, right = rng.getrandbits(128), rng.getrandbits(128)
+        xmms = [0] * 16; xmms[15] = left
+        memory = bytes(16) + right.to_bytes(16, "little") + bytes(16)
+        bits, flags = _incoming_flags(index)
+        native, _ = oracle.check_xmm(code, init=_init(rbx=oracle.MEM_BASE),
+            xmm_init=xmms, mem=memory, initial_flags=bits)
+        assert native[2][15] == _packed_compare_expected(left, right, width, greater)
+        assert native[1] == flags
+    assert "load128a" in L.lift_function(code, base=oracle.BASE)
+    # Unicorn does not reliably enforce legacy alignment exceptions. Assert
+    # the VM's existing checked-load contract instead of inventing oracle parity.
+    with pytest.raises(DaedalusError, match="align"):
+        oracle.run_daedalus_xmm(code, init=_init(rbx=oracle.MEM_BASE+1),
+                               mem=bytes(64), initial_flags=bits)
+
+
+@pytest.mark.parametrize("source", [
+    "pcmpeqb mm0, mm1", "pcmpgtw mm2, mm3",
+    "vpcmpeqb xmm0, xmm1, xmm2", "vpcmpgtd ymm0, ymm1, ymm2",
+    "pcmpeqq xmm0, xmm1", "pcmpgtq xmm0, xmm1",
+])
+def test_packed_comparison_non_sse2_surfaces_stay_closed(source):
+    with pytest.raises(L.LiftUnsupported):
+        L.lift_function(_asm(source), base=oracle.BASE)
+
+
+@pytest.mark.parametrize("mnemonic,width,greater", _PACKED_COMPARE)
+def test_packed_integer_compare_rip_data_relocates_and_bounds_full_operand(mnemonic, width, greater):
+    code_rva, data_rva, image_base = 0x1000, 0x3000, 0x180000000
+    placeholder = _asm(f"{mnemonic} xmm15, xmmword ptr [rip]")
+    raw, _ = _KS.asm(f"{mnemonic} xmm15, xmmword ptr [rip+{data_rva-code_rva-len(placeholder)}]",
+                     addr=code_rva)
+    code = bytes(raw)
+    left = int.from_bytes(bytes.fromhex("80ff7f000180ff7f10203040a0b0c0d0"), "little")
+    right_bytes = bytes.fromhex("7fff8000017fff80102031409fb0c1d0")
+    right = int.from_bytes(right_bytes, "little")
+    text = oracle._OracleSection(".text", code_rva, len(code), code, 0x60000020)
+    data = oracle._OracleSection(".rdata", data_rva, 16, right_bytes, 0x40000040)
+    xmms = [0]*16; xmms[15] = left
+    bits, flags = _incoming_flags(31)
+    native, _ = oracle.check_xmm(code, xmm_init=xmms, mem=right_bytes,
+        mem_base=image_base+data_rva, code_base=image_base+code_rva,
+        lift_base=code_rva, image_base=image_base, image_sections=(text, data),
+        selected_extents=((code_rva, len(code)),), initial_flags=bits)
+    assert native[1] == flags
+    assert native[2][15] == _packed_compare_expected(left, right, width, greater)
+    for size, characteristics in ((15, 0x40000040), (16, 0x60000020), (16, 0x42000040)):
+        bad = oracle._OracleSection(".bad", data_rva, size, right_bytes[:size], characteristics)
+        with pytest.raises(L.LiftUnsupported):
+            L.lift_function(code, base=code_rva, image_sections=(text, bad),
+                            selected_extents=((code_rva, len(code)),))

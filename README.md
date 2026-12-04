@@ -64,9 +64,19 @@ reduced or ambiguous terminal summaries.
 
 ## Quickstart
 
+[Driver inspection only—not packing or virtualization](docs/KERNEL_DRIVER_SUPPORT.md)
+provides a bounded, read-only report for an explicitly supplied driver artifact.
+The user-mode packer continues to reject drivers.
+
 ```powershell
 # pack a supported unmanaged x64 EXE
 python lethe.py yourapp.exe yourapp.packed.exe
+
+# transactionally pack an EXE + DLL with the constrained first-release profile
+uv run python tools/pack_limited_release.py `
+  --stub-path C:\path\to\candidate\lethe_stub_x64.dll `
+  --exe C:\path\to\yourapp.exe --dll C:\path\to\yourlib.dll `
+  --output-dir C:\path\to\new-dist-directory
 
 # inventory exact function candidates and lift blockers without modifying input
 python tools/virtualization_report.py yourapp.exe --format table
@@ -89,6 +99,17 @@ uv run pytest tests/test_lifter.py tests/test_lifter_internal_calls.py `
   tests/test_lifter_native_runtime.py tests/test_lifter_scalar_batch.py `
   -q -p no:cacheprovider -p no:faulthandler
 ```
+
+The constrained `lethe-limited-v1` path deliberately disables experimental
+hardening and selected-function virtualization, publishes both files only after
+structural validation, and writes exact source/output hashes. It still requires
+product-specific EXE and DLL-host runtime testing, scanning, and Authenticode
+signing before distribution. Exported EXEs require a matching stub with
+`lethe_exe_export_abi=1`. Named, ordinal-only, data and forwarded exports have a
+post-startup native regression gate. Callbacks into an EXE from an original
+dependency's early DLL attach remain unsupported; export parity is not proof of
+whole-application compatibility.
+See [`docs/LIMITED_RELEASE.md`](docs/LIMITED_RELEASE.md).
 
 The packer ships a prebuilt stub (`stub/prebuilt/lethe_stub_x64.dll`), so packing
 itself needs **no compiler**. Ordinary native builds stay under `stub/build` and
@@ -123,7 +144,7 @@ python lethe.py INPUT [OUTPUT] [--anti-debug {on,off}]
 | `--memory-guard` | off | experimental on-demand page decryption; not release-approved |
 | `--process-hardening` | off | opt in to irreversible EXE process mitigations and restricted default DLL search directories; unavailable for DLL mode |
 | `--virtualize-function NAME:RVA:SIZE` | none | select one exact first-party function extent; repeatable |
-| `--virtualization-selection-manifest PATH` | none | consume a strict canonical source-bound selection (v2 equal extents or v3 source/body extents); incompatible with separate selection/proof flags |
+| `--virtualization-selection-manifest PATH` | none | consume a strict canonical source-bound selection (v2 equal extents, v3 source/body extents, or v4 chained runtime-function groups); incompatible with separate selection/proof flags |
 | `--enable-experimental-virtualization` | off | acknowledge the selected-function path; requires an explicit fresh `--stub-path` |
 | `--level N` | `9` | deflate compression level (0–9) |
 | `--stub-path PATH` | tracked prebuilt | use a fresh stub without promoting it |
@@ -136,6 +157,22 @@ detach, unload, and reload lifecycles, but is not release-approved until every
 required DLL compatibility row is proven. Experimental behavior must not be used
 for release artifacts.
 
+The human discovery report JSON uses `lethe.virtualization-report` version 3.
+`coverage_gap_sets` stores each distinct ordered gap list once; both the report
+and every candidate name their list with `executable_coverage_gap_set`. Consumers
+must check the report version and resolve every reference, never interpret a
+missing/unresolved list as empty. This avoids repeating whole-image gaps for each
+function. Candidate liftability, rejection verdicts and gap contents are unchanged.
+The standalone `FunctionCandidate.to_dict()` API still includes its full gap list.
+This report version is separate from the selection-manifest versions below.
+
+Inline switch-table bytes may also decode as valid x64 instructions. A clean
+linear sweep alone does not establish that they are code: referenced indirect
+dispatches still require table delimitation and instruction-boundary checks.
+Direct edges or reachable fallthrough into proposed table data reject the table
+proof. Recognizing a table does not make its switch function liftable or prove
+indirect-target closure.
+
 The report tool's selection manifest binds the full source SHA-256, its
 signing-stable PE content identity, PE kind, AMD64 machine, image base,
 `SizeOfImage`, and every selected function's complete runtime-function extent,
@@ -145,6 +182,11 @@ canonical padding trim emits version 3, which separately binds both extents,
 their SHA-256 values, the exact PDATA record, and the current padding proof. It deliberately
 emits gap and indirect-closure acknowledgements as `false`. Review and set each
 decision explicitly, preserving the canonical compact sorted-key JSON encoding.
+A selection containing a fully tiled, handler-free primary plus contiguous
+`CHAININFO` fragments emits version 4. It binds every PDATA record, its chain
+root and the full untrimmed source extent; a partial group or retained fragment
+whose primary was removed is rejected. This does not prove indirect targets or
+turn otherwise unsupported exception handlers into selectable functions.
 At pack time the orchestrator recomputes all bindings against its private source
 snapshot and then runs the existing production direct-control-flow audit; the
 manifest cannot waive a stale byte, a new edge, or any failed current proof.
@@ -237,9 +279,21 @@ Concrete, honest limitations of the offline layer:
   PE compatibility. The LLVM obfuscation layer is a **drafted, uncompiled** first
   cut. Selected scalar functions have a native Win64 thunk and VM entry path;
   direct non-recursive calls within one selected extent preserve ASLR-correct
-  stack return addresses and use shadow-validated VM returns. Native/external or
-  indirect calls, SIMD/FP, exception-bearing selected bodies, and indirect target
-  closure remain unsupported.
+  stack return addresses and use shadow-validated VM returns. Bounded
+  RIP-relative import calls, proven direct calls to first-party PDATA entries
+  left native, and the MSVC CFG-dispatch idiom cross the Win64 native-call
+  frame bridge. It forwards positional float/double arguments, captures volatile
+  GPR/XMM returns and arithmetic flags, and invokes the actual CFG dispatch
+  pointer with its target in RAX. It remains bounded to eight arguments and the
+  standard Win64 ABI, not vectorcall or exception/return-address transparency.
+  The new `n_call_frame` opcode changes the mapping fingerprint: rebuild and
+  stage an intact native candidate; an older mapping is not compatible with
+  newly emitted programs. The bounded legacy XMM transport subset includes whole-register,
+  scalar MOVSS/MOVSD, low/high 64-bit lane moves, and immediate whole-register
+  byte shifts. Legacy SSE2 PCMPEQB/PCMPEQW/PCMPEQD and
+  PCMPGTB/PCMPGTW/PCMPGTD support XMM or aligned 128-bit memory sources and
+  preserve flags. Other indirect calls, SIMD/FP arithmetic, exception-bearing
+  selected bodies, and general indirect-target closure remain unsupported.
 
 ## AV / Authenticode
 

@@ -19,9 +19,11 @@ add_library(lethe_stub_x64 SHARED
     src/antidebug.c
     src/antidump.c
     src/memguard.c
+    src/tamperguard.c
     src/daedalus_vm.c
     src/stub_entrypoints.asm
     src/daedalus_trampoline.asm
+    src/daedalus_call_frame.asm
     src/daedalus_x64_thunk.asm
     src/daedalus_store128.asm
     src/miniz.c
@@ -75,6 +77,16 @@ if(BUILD_TESTING)
 endif()
 
 # Freestanding: no CRT, no default libs, no DLL entry point.
+#
+# /CETCOMPAT declares the stub compatible with the hardware shadow stack (CET
+# return-edge protection). The stub's hand-written ASM keeps strict CALL/RET
+# pairing, so the resident stub code is shadow-stack-safe. Unlike /guard:cf it
+# adds no .text relocations and does not alter .text content -- it only emits
+# the IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS (type 20) entry with the CET
+# Shadow Stack bit -- so the .text key-binding hash and reloc-free invariant
+# hold. This lets the packer preserve a source binary's CET Shadow Stack
+# declaration instead of failing closed. (Forward-edge CFI / IBT, bit 0x40, is
+# NOT declared: it needs endbr64 landing pads the freestanding stub omits.)
 target_link_options(lethe_stub_x64 PRIVATE
     /NODEFAULTLIB
     /NOENTRY
@@ -82,9 +94,10 @@ target_link_options(lethe_stub_x64 PRIVATE
     /DYNAMICBASE
     /NXCOMPAT
     /HIGHENTROPYVA
+    /CETCOMPAT
     /EXPORT:StubExeEntry
     /EXPORT:StubDllMain
-    /EXPORT:daedalus_x64_enter_common
+    /EXPORT:daedalus_x64_enter_common_stack512
 )
 
 # Key-binding integrity: the builder hashes .text to derive the AES key.
@@ -126,6 +139,18 @@ endforeach()
 # differential proof: daedalus/daedalus_rolling.py + tests/test_rolling_bytecode.py).
 # Declared before the shuffle block because that block reads it.
 option(DVM_ROLLING "Compile+emit history-keyed rolling-bytecode virtualization" OFF)
+# v2 whole-program integrity chaining (rolling 'VS' containers). Additive and OFF
+# by default. ON compiles the v2 chained decoder + step watchdog and makes
+# generate_programs emit 'VS' containers. The v2 codec is built on the rolling
+# decoder/encoder, so ON forces DVM_ROLLING (which in turn requires
+# DVM_SHUFFLE_OPCODES via the existing gate below). Declared before the shuffle
+# block because that block reads it to choose the generate_programs flag.
+option(DVM_ROLLING_V2 "Compile+emit v2 whole-program-chained rolling bytecode" OFF)
+if(DVM_ROLLING_V2 AND NOT DVM_ROLLING)
+    message(STATUS "DVM_ROLLING_V2=ON forces DVM_ROLLING=ON")
+    set(DVM_ROLLING ON CACHE BOOL
+        "Compile+emit history-keyed rolling-bytecode virtualization" FORCE)
+endif()
 # Observation-poison: fold an anti-instrumentation signal into the rolling
 # accumulator so a debugger silently mis-keys (zero-FP on clean runs). Kill-
 # switch; default ON when rolling is on. Production and candidate builds compile
@@ -136,6 +161,9 @@ option(DVM_ROLL_POISON "Fold anti-instrumentation poison into rolling decode" ON
 if(DVM_ROLLING)
     target_sources(lethe_stub_x64 PRIVATE src/daedalus_rolling.c)
     target_compile_definitions(lethe_stub_x64 PRIVATE DVM_ROLLING)
+    if(DVM_ROLLING_V2)
+        target_compile_definitions(lethe_stub_x64 PRIVATE DVM_ROLLING_V2)
+    endif()
     if(DVM_ROLL_POISON)
         target_compile_definitions(lethe_stub_x64 PRIVATE DVM_ROLL_POISON)
     endif()
@@ -165,6 +193,33 @@ option(DVM_SHUFFLE_OPCODES "Enable per-build opcode shuffling for Daedalus VM" O
 set(DVM_SHUFFLE_SEED "" CACHE STRING
     "Optional hex seed for a reproducible opcode permutation (empty = random)")
 
+# Tamper-monitor cadence seed (tamperguard.c). Derived from DVM_SHUFFLE_SEED so a
+# reproducible build reproduces the monitor's jitter schedule; independently
+# overridable via -DTAMPER_SEED=0x.... Empty + no shuffle seed => the C default.
+# The value only jitters the sampling cadence (mixed with runtime CSPRNG entropy
+# at install), so it is not security-sensitive; it exists for reproducibility.
+set(TAMPER_SEED "" CACHE STRING
+    "Optional 32-bit hex seed for the tamper-monitor cadence (empty => derived from DVM_SHUFFLE_SEED)")
+set(_tamper_seed_value "${TAMPER_SEED}")
+if(NOT _tamper_seed_value AND DVM_SHUFFLE_SEED)
+    # Collapse the (possibly long) hex shuffle seed to a uint32 literal: keep the
+    # trailing 8 hex digits so any-length seed maps deterministically to 32 bits.
+    string(REGEX REPLACE "^0[xX]" "" _ts_hex "${DVM_SHUFFLE_SEED}")
+    string(REGEX REPLACE "[^0-9A-Fa-f]" "" _ts_hex "${_ts_hex}")
+    string(LENGTH "${_ts_hex}" _ts_len)
+    if(_ts_len GREATER 8)
+        math(EXPR _ts_start "${_ts_len} - 8")
+        string(SUBSTRING "${_ts_hex}" ${_ts_start} 8 _ts_hex)
+    endif()
+    if(_ts_hex)
+        set(_tamper_seed_value "0x${_ts_hex}")
+    endif()
+endif()
+if(_tamper_seed_value)
+    target_compile_definitions(lethe_stub_x64 PRIVATE
+        "LETHE_TAMPER_SEED=${_tamper_seed_value}u")
+endif()
+
 # Guard against a silent security DOWNGRADE: the rolling ('VR') containers are
 # emitted by generate_programs, which runs only inside the shuffle block below.
 # So DVM_ROLLING without DVM_SHUFFLE_OPCODES would compile the rolling decoder +
@@ -176,6 +231,17 @@ if(DVM_ROLLING AND NOT DVM_SHUFFLE_OPCODES)
         "DVM_ROLLING requires DVM_SHUFFLE_OPCODES=ON (the rolling 'VR' encoder "
         "runs inside the shuffle step). Enable DVM_SHUFFLE_OPCODES or disable "
         "DVM_ROLLING -- otherwise the stub would ship un-rolled bytecode.")
+endif()
+
+# v2 is built on the rolling decoder/encoder: DVM_ROLLING_V2 implies DVM_ROLLING.
+# Normally the option block above already forced DVM_ROLLING ON; this is the
+# defensive invariant (e.g. a stale cache that left DVM_ROLLING OFF) so a v2 build
+# can never ship the v2 gate without the rolling runtime it depends on.
+if(DVM_ROLLING_V2 AND NOT DVM_ROLLING)
+    message(FATAL_ERROR
+        "DVM_ROLLING_V2 requires DVM_ROLLING=ON (the v2 'VS' codec builds on the "
+        "rolling decoder). Enable DVM_ROLLING (it is forced automatically) or "
+        "disable DVM_ROLLING_V2.")
 endif()
 
 if(DVM_SHUFFLE_OPCODES)
@@ -214,7 +280,9 @@ if(DVM_SHUFFLE_OPCODES)
     # When DVM_ROLLING is ON, emit history-keyed rolling ('VR') containers so
     # the crypto-critical programs ship as self-decrypting ciphertext. MBA
     # arithmetic rewrite is always on (proven semantics-preserving).
-    if(DVM_ROLLING)
+    if(DVM_ROLLING_V2)
+        set(_dvm_rolling_flag "--rolling-v2")
+    elseif(DVM_ROLLING)
         set(_dvm_rolling_flag "--rolling")
     else()
         set(_dvm_rolling_flag "")

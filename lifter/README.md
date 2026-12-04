@@ -7,6 +7,11 @@ it is built the safe way: a supported subset + a **hard bail-out** on anything
 else + a **differential oracle** that proves every lift correct.
 
 ## Files
+- `native_tail_calls.py` — bounded proof of unchanged state-neutral tail-call
+  chains: canonical E9 links ending at retained PDATA entries or exact normal-
+  import FF25 IAT jumps. All thunk bytes remain outside selected extents/runtime
+  bodies; unsupported native leaves, prefixes, cycles, excessive depth and
+  source-pointer escapes are not admitted. Planner and discovery share the proof.
 - `x64_lifter.py` — decode (iced-x86) → lift to Daedalus asm. `lift_function(code,
   base)` returns `.vasm` text or raises `LiftUnsupported`.
 - `oracle.py` — `check(code, init, flags)`: run the x64 in **Unicorn** and the
@@ -21,6 +26,30 @@ else + a **differential oracle** that proves every lift correct.
   MSVC MAP binding, lift diagnostics, direct-reference coverage gaps, and
   deterministic JSON/starter manifests. Export-only leaf sizing is deliberately
   heuristic, capped, labelled, and never selected for production automatically.
+- `pdb_function_inventory.py` and `../tools/pdb_function_dump.cpp` — read-only
+  DIA inventory of exact PDB function extents. The inventory binds the PDB
+  GUID/age to one file-backed PE RSDS record, rejects overlapping or partial
+  PDATA ranges, and retains PE/PDB/helper/DIA hashes. The analyzer and DIA
+  helper read private byte-exact snapshots, not mutable original paths.
+  Windows deny-write/delete handles seal all four snapshots and prevent their
+  private directory from being renamed for the complete analysis/helper run;
+  original-file postchecks still reject persistent changes. Pre/post hashes
+  alone do not prevent a transient replace-and-restore from changing what DIA
+  reads. Snapshot handles and files are released on success and failure.
+  Supplemental ranges are
+  **not** a coverage waiver: they still need strict control-flow decoding and
+  every remaining executable gap must be proven separately before production
+  selection can pass.
+- `pdb_coverage.py` — optional exact-PDB coverage path for explicit function
+  selections. It strictly decodes supplemental PDB functions and admits only
+  fully byte-classified retained residual spans (INT3 padding, one canonical
+  NOP10, exact normal-import FF25, or a fixed this-adjustor E9 to a function
+  entry). The direct-flow pass inspects all admitted transfers without labeling
+  the supplemental spans as PDATA. CLI inputs are `--virtualization-pdb`,
+  `--virtualization-dia-helper`, and `--virtualization-msdia`; all three are
+  required, and handwritten gap waivers cannot be mixed with this path.
+  Indirect target closure, liftability and real product behavior remain
+  independent gates.
 - `../tools/virtualization_report.py` — CLI renderer for that report; it does
   not invoke the packer or mutate the inspected image. Its optional canonical
   source-bound selection manifest binds the exact PE and runtime-function
@@ -84,15 +113,28 @@ else + a **differential oracle** that proves every lift correct.
   result are differential-checked. The native Win64 entry-thunk test executes
   both operations through an actual generated selected-function thunk.
 - **Cut 12** — legacy XMM0-XMM15 capture plus register-only `movd`, `movq`,
-  `movaps`, `movups`, `movdqa`, `movdqu`, `pxor`, `xorps`, and `xorpd`. Each
+  `movaps`, `movups`, and `movdqa`/`movdqu`; legacy scalar `movss`/`movsd`;
+  and the packed/single/double bitwise `xor`, `and`, `and-not`, and `or`
+  families. Each
   128-bit register occupies two 64-bit VM lanes. Directed and deterministic
   fuzz cases compare the full XMM/GPR/flags state against Unicorn. Native-frame
   and entry-thunk tests exercise plain and rolling bytecode drawn from this
   bounded subset; the real XFG DLL pack exercises XMM-shaped Win64 ABI values
   in eager mode. Cut 15 extends the eager and memory-guard selected-function
-  proof with scalar and unaligned 128-bit XMM memory transfers. Aligned XMM
-  memory operands, XMM arithmetic memory sources, and VEX/EVEX encodings remain
-  fail-closed.
+  proof with integer-bit scalar and unaligned 128-bit XMM memory transfers.
+  Cut 18 adds
+  aligned XMM transfers. All twelve legacy bitwise forms additionally accept
+  aligned 128-bit memory sources while preserving architectural alignment
+  faults. Low/high 64-bit lane transfers and register shuffles plus immediate
+  `pslldq`/`psrldq` byte shifts extend compiler-generated transport coverage.
+  Legacy `cvtdq2pd` additionally converts the low two signed int32 elements of
+  an XMM register or exactly eight memory bytes to two exact binary64 values.
+  The lift constructs IEEE-754 bits with bounded integer operations, preserves
+  GPRs and arithmetic flags, snapshots self-aliasing sources, and does not read
+  or change MXCSR. All int32 values fit exactly in binary64; rounded conversions,
+  general SIMD/FP arithmetic and VEX/EVEX encodings remain fail-closed. Native
+  EXE/DLL regressions test an m64 source ending at a PAGE_NOACCESS boundary,
+  all four rounding modes, masked/unmasked exceptions, FTZ and sticky status.
 - **Cut 13** — bounded RIP-relative scalar data addressing. Iced decodes every
   source at its 32-bit RVA; the lift computes each effective address as runtime
   image base local `504` plus the decoded target RVA, so ASLR never bakes a
@@ -119,19 +161,71 @@ else + a **differential oracle** that proves every lift correct.
   RIP-relative rebasing, segment rejection, and full memory/register state are
   differential-checked against Unicorn. A dedicated `store128` VM opcode calls
   one MASM `movdqu` memory store; a native guard-page test proves a cross-page
-  fault leaves the first lane unchanged. Aligned `movaps`/`movdqa` memory forms
-  remain closed until their alignment-fault behavior is modeled; this cut does
-  not add floating-point/SIMD arithmetic or VEX/AVX encodings.
+  fault leaves the first lane unchanged. This cut does not add
+  floating-point/SIMD arithmetic or VEX/AVX encodings.
+- **Cut 16 / frame-call correction** - RIP-relative import/global pointer
+  calls marshal four GPR and four stack positions through `n_call_frame`.
+  The native MASM boundary additionally forwards XMM0..5, RAX/R10/R11 and the
+  five modeled arithmetic flags, then captures all seven volatile GPRs,
+  XMM0..5 and returned arithmetic flags. Floating-point returns remain in
+  XMM0; scalar returns also appear on the VM stack. Nonvolatiles and virtual
+  RSP remain unchanged under the standard Win64 callee contract.
+  RIP slots still require readable, file-backed, non-executable,
+  non-discardable data outside every selected range. All four outgoing stack
+  slots must be backed, even when a callee ignores surplus arguments.
+  The original `n_call_ptr` scalar opcode remains available to hand-authored
+  programs; the lifter does not use it as a frame-call fallback.
+  The envelope is positional Win64 with at most eight arguments, not
+  vectorcall, arbitrary arity, source-return-address identity or exception
+  bridging. Register/base-indirect, far and segment-overridden calls still bail.
+  The generated C/MASM native fixture covers mixed register/stack FP and
+  integer arguments, FP returns, all 32 incoming arithmetic-flag states,
+  volatile state, nonvolatile preservation and strict malformed-call rejection
+  in plain/rolling modes. It runs no installed product.
+- **Cut 17** — the extent/call-graph capabilities a real MSVC verifier needs
+  (proven end-to-end on SecurityCore's `ed25519Verify`, a 5-fragment function).
+  (a) **Multi-range (multi-fragment) extent**: a function the linker split into
+  a primary pdata record plus contiguous `UNW_FLAG_CHAININFO` cold/continuation
+  fragments (the cold return-false epilogue among them) is selected and lifted
+  as one body, with cross-fragment `jcc`s resolved. The planner subsumes the
+  fragment group only when the records tile the selected extent exactly and each
+  fragment's chain root (surfaced by `pe_analyze` as
+  `ParsedRuntimeFunction.chain_primary_rva`) provably equals the primary; any
+  fragment claimed by another function's pdata, or any real EH/UH handler on the
+  group, bails. The whole extent is scrubbed and one merged unwind record is
+  emitted. (b) **Direct near-call bridged to a native first-party callee**: a
+  `call rel32` to a proven function entry (a pdata BeginAddress) outside every
+  selected extent is bridged to `image_base + target_rva` through the Cut 16
+  trampoline (callee left native), a direct-address variant that skips the slot
+  load. Any out-of-extent direct call to a non-proven target still bails.
+  (c) **Control-Flow-Guard dispatched indirect call**: the MSVC
+  `mov rax,<t>; call qword ptr [__guard_dispatch_icall_fptr]` idiom invokes
+  the actual dispatch pointer with the captured target in RAX. The frame
+  bridge does not replace it with a direct target call. The generated dispatch
+  sentinel proves that both admission and denial execute the dispatcher;
+  that sentinel is not the Windows CFG negative matrix or product acceptance.
+  Earlier installed-product results do not validate this revised native ABI.
+- **Cut 18** — aligned 128-bit `movaps`/`movdqa` memory loads and stores.
+  Dedicated `load128a`/`store128a` VM operations cross MASM boundaries whose
+  sole memory transfer is `movdqa`, so an unaligned address raises the native
+  processor fault before a destination lane or output byte changes. Directed
+  and randomized aligned cases match Unicorn; reference-VM rejection checks
+  preserve state, and the candidate-bound native gate proves aligned
+  round-trip plus unaligned load/store fault atomicity.
 
-Still **bails** (left native — correctness over coverage): external, indirect,
-recursive, over-depth, or context-ambiguous `call`/`ret` graphs; `ret imm16`,
+Still **bails** (left native — correctness over coverage): register-indirect
+(`call reg`) and base/index-indirect (`call [reg…]`), far, and
+segment-overridden calls; import calls whose slot is not mapped readable
+non-executable data outside the selected extents; recursive, over-depth, or
+context-ambiguous internal `call`/`ret` graphs; `ret imm16`,
 `div`/`idiv` because the current thunk cannot deliver architectural `#DE`,
 ALU with a memory **dest**
 (read-modify-write) when LOCK-prefixed, unvalidated RIP-relative references,
 RIP targets in headers/gaps/discardable sections/code/selected extents,
 segment memory, 16-bit `shld`/`shrd`, memory-target `bt/bts/btr/btc` bit strings,
-aligned XMM memory forms and XMM arithmetic memory sources,
-SIMD/FP arithmetic, VEX/EVEX encodings, YMM/ZMM state, string ops, and
+SIMD/FP arithmetic other than the twelve aligned-memory-capable legacy bitwise
+forms, VEX/EVEX encodings,
+YMM/ZMM state, string ops, and
 indirect/external branches.
 
 ## Extending it (the fan-out contract)
@@ -157,9 +251,22 @@ return flags are ABI-volatile and are not restored by the legal
 fail-fast path. Descriptor versions 3 (plain, 24 bytes) and 4 (paged, 40 bytes)
 carry a separate loader-relocated image-base pointer. The bridge rejects a zero
 base and imports it into VM local 504, so internal CALL return slots remain exact
-after ASLR. Native/external calls still require a rigorously typed ABI bridge;
-they are not routed through the legacy generic pointer-call opcode. Each
+after ASLR. Direct RIP-relative import calls (`call qword ptr [rip+disp32]`) are
+now bridged through the existing `n_call_ptr` Win64 pass-through trampoline
+(Cut 16); register/base-indirect and far calls still stay native. Each
 instruction addition remains oracle-gated.
+
+Materialized source-stack admission retains the original caller's stack and
+pointer addresses and proves a bounded window separately from ISA lifting.
+Full-width `CMOVcc` register sources and exact qword spill reloads retain both
+conditional pointer alternatives in the bounded control-flow walk. Memory
+sources are checked before selection; a false predicate cannot hide an invalid
+access. Identical alternatives converge, and the existing 100,000-state cap
+still fails closed. Partial/truncated pointer choices, conditional RSP writes,
+out-of-window aliases and unsummarized native pointer escapes remain rejected.
+Generated native EXE/DLL regressions cover local/caller-argument/constant-address
+selection and conditional qword pointer reloads without changing the VM ISA,
+native ABI, stack-isolation allocation or unwind/CET implementation.
 
 The oracle models a writable memory region: `oracle.check(code, init, flags,
 mem=<initial bytes>)` maps it in both Unicorn and the reference VM (via the
@@ -198,12 +305,12 @@ manifest = compile_virtualization_manifest(
     ),
     require_source_exception_metadata=True,
     runtime_common_rva=(
-        stub_graft_delta + stub_export_rvas["daedalus_x64_enter_common"]
+        stub_graft_delta + stub_export_rvas["daedalus_x64_enter_common_stack512"]
     ),
 )
 ```
 
-The stub exports `daedalus_x64_enter_common`, `daedalus_opcode_mapping_sha256`,
+The stub exports `daedalus_x64_enter_common_stack512`, `daedalus_opcode_mapping_sha256`,
 and `daedalus_handler_variant_sha256`; these survive stripping. Production
 materialization requires both hashes, the authenticated-paging capability, and
 the numeric post-graft common-entry RVA to match the exact fresh build. Missing
@@ -242,7 +349,9 @@ selected body equals its source extent and emits schema v3 when any canonical
 suffix is trimmed. Schema v3 binds source and body extents,
 full-extent and body SHA-256 values, the exact PDATA record, and a recomputed
 canonical-padding proof. The packer continues to accept schema v2 strictly as
-equal extents.
+equal extents. Schema v4 binds each record of a complete, contiguous,
+handler-free primary/CHAININFO group and forbids trimming or orphaning a chain
+fragment; unrelated handler records remain rejected.
 An explicit empty DIR64 metadata set is distinct from missing metadata. Rolling
 containers and nonempty VM data regions are rejected for production-selected
 functions; the raw program is never materialized beside its paged envelope.
@@ -251,8 +360,10 @@ The exception mutation plan is also all-or-nothing. Source AMD64
 `RUNTIME_FUNCTION` records must arrive as an immutable tuple sorted by
 `BeginAddress`, with non-overlapping code ranges and explicit unwind flags. A
 record exactly matching a selected function is removed and replaced by the
-generated thunk record. Partial overlaps and selected records using EHANDLER,
-UHANDLER, or CHAININFO are rejected. Retained and generated records are merged
+generated thunk record. A complete contiguous primary/CHAININFO group can be
+selected as one full extent only when every fragment chains to that primary;
+partial groups and EHANDLER/UHANDLER selections are rejected. Retained and
+generated records are merged
 in address order into one deterministic table allocated inside the declared
 generated-data reservation; each generated record and each function unwind plan
 contains its final record RVA. The manifest carries the retained, removed,
@@ -277,3 +388,53 @@ that attempt to declare a generated thunk GFID fail before materialization.
 ## Dependencies (builder-side, test-only here)
 `iced-x86` (decode), `unicorn` + `keystone` (oracle/tests). The tests
 `importorskip` them, so the suite still runs where they're absent.
+
+## Frame-call native candidate requirement
+
+Discovery and planning validate the entire normal-import IAT inventory through
+the same builder-side validator before constructing the native-tail proof's
+membership set. Duplicate or overlapping eight-byte slots (including aliases
+across DLL descriptors), non-integer values, and overflowing RVAs fail closed
+with the public API's typed error. Discovery also rejects malformed DLL/function
+records explicitly. The planner's immutable-tuple contract, diagnostic text,
+valid empty/unsorted inventories, and referenced-slot file-backing checks are
+unchanged. This does not broaden supported instructions or native-call targets,
+and an advisory discovery result remains distinct from packer acceptance.
+
+`n_call_frame` is canonical opcode 0x3B and changes the complete opcode mapping
+fingerprint. Newly emitted programs require a freshly rebuilt/staged candidate;
+old runtime mappings must be rejected, never silently substituted. The rolling
+runtime now derives its valid canonical upper bound from the ISA header rather
+than the stale 0x38 limit, which also fixes rolling aligned 128-bit transfers.
+See [Microsoft's x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+and [unwind-aware prologs](https://learn.microsoft.com/en-us/cpp/build/prolog-and-epilog).
+
+
+### Bounded native outgoing spans
+
+Materialized native calls use `n_call_frame_span` (canonical opcode `0x3C`),
+not the low-level diagnostic fixed-eight-argument bridge. Stack analysis proves
+one exact depth per call, minimum Win64 shadow space and call-site alignment,
+and forwards all allocated qword slots from source RSP+32 to original entry RSP.
+The 512-byte source window permits up to 63 positional arguments at a conforming
+call site; dynamic/ambiguous frames and stack-pointer escapes in the whole
+forwarded span reject. This is not a guessed callee signature or a stack cushion.
+The runtime span cap is 480 bytes (64 arguments), with a separately
+unwind-described 520-byte native bridge (32 shadow + 480 stack + 8 alignment).
+The new opcode is included in the bound opcode-mapping hash; legacy runtime
+tables missing it reject before materialization. Legacy `n_call_frame` remains
+fixed-eight for existing hand-authored and diagnostic VM programs.
+Mandatory generated EXE/DLL coverage includes 4, 8, 9, 16 and 63 arguments;
+the original guard dispatch and both bridge unwind records remain checked.
+This does not add vectorcall, arbitrary stack sizes, source exception-handler
+bridging or production acceptance for a real application.
+
+
+The whole-span contract intentionally rejects opaque stack-pointer spills even
+when an eight-argument callee would ignore them. The original FP caller with a
+dead pointer at RSP+0x48 is retained as a mandatory EXE/DLL negative control;
+its unprotected programs still pass, and packing must reject with no output.
+A distinct positive caller clears that dead pointer only after the original
+alias store/reload and argument setup, before the native call. This is a
+documented coverage tightening, not proof of a callee signature, a pointer
+escape waiver, or a claim that the original protected caller still passes.

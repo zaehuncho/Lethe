@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import shutil
 import struct
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from _native_debugger import DEBUGGER_FAULT_CODE, NativeDebugProtocol, debug_wait_error
+from _native_child_lifetime import reap_failed_native_child
 from packer import orchestrator, pe_analyze
 from tools import handler_shape_audit
 
@@ -465,145 +468,208 @@ def _run_packed_forced_aslr(
         ctypes.POINTER(StartupInfoW),
         ctypes.POINTER(ProcessInformation),
     )
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetStdHandle.argtypes = (wintypes.DWORD,)
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = (
+        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.WaitForDebugEvent.argtypes = (
+        ctypes.POINTER(DebugEvent), wintypes.DWORD,
+    )
+    kernel32.WaitForDebugEvent.restype = wintypes.BOOL
+    kernel32.ContinueDebugEvent.argtypes = (
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    )
+    kernel32.ContinueDebugEvent.restype = wintypes.BOOL
 
-    security = SecurityAttributes(
-        ctypes.sizeof(SecurityAttributes), None, True
+    kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.DebugActiveProcessStop.argtypes = (wintypes.DWORD,)
+    kernel32.DebugActiveProcessStop.restype = wintypes.BOOL
+    kernel32.CreatePipe.argtypes = (
+        ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(SecurityAttributes), wintypes.DWORD,
     )
-    stdout_read = wintypes.HANDLE()
-    stdout_write = wintypes.HANDLE()
-    stderr_read = wintypes.HANDLE()
-    stderr_write = wintypes.HANDLE()
-    assert kernel32.CreatePipe(
-        ctypes.byref(stdout_read), ctypes.byref(stdout_write),
-        ctypes.byref(security), 0,
+    kernel32.CreatePipe.restype = wintypes.BOOL
+    kernel32.SetHandleInformation.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
     )
-    assert kernel32.CreatePipe(
-        ctypes.byref(stderr_read), ctypes.byref(stderr_write),
-        ctypes.byref(security), 0,
+    kernel32.SetHandleInformation.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = (
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
     )
-    for read_handle in (stdout_read, stderr_read):
-        assert kernel32.SetHandleInformation(read_handle, 1, 0)
+    kernel32.ReadFile.restype = wintypes.BOOL
 
-    attribute_size = ctypes.c_size_t()
-    kernel32.InitializeProcThreadAttributeList(
-        None, 1, 0, ctypes.byref(attribute_size)
-    )
-    attribute_storage = ctypes.create_string_buffer(attribute_size.value)
-    attribute_list = ctypes.cast(attribute_storage, ctypes.c_void_p)
-    assert kernel32.InitializeProcThreadAttributeList(
-        attribute_list, 1, 0, ctypes.byref(attribute_size)
-    )
-    force_relocations_require_relocs = ctypes.c_ulonglong(0x300)
-    assert kernel32.UpdateProcThreadAttribute(
-        attribute_list,
-        0,
-        0x00020007,
-        ctypes.byref(force_relocations_require_relocs),
-        ctypes.sizeof(force_relocations_require_relocs),
-        None,
-        None,
-    )
-
-    startup = StartupInfoExW()
-    startup.StartupInfo.cb = ctypes.sizeof(StartupInfoExW)
-    startup.StartupInfo.dwFlags = 0x00000100
-    startup.StartupInfo.hStdInput = kernel32.GetStdHandle(-10)
-    startup.StartupInfo.hStdOutput = stdout_write
-    startup.StartupInfo.hStdError = stderr_write
-    startup.lpAttributeList = attribute_list
+    security = SecurityAttributes(ctypes.sizeof(SecurityAttributes), None, True)
+    stdout_read, stdout_write = wintypes.HANDLE(), wintypes.HANDLE()
+    stderr_read, stderr_write = wintypes.HANDLE(), wintypes.HANDLE()
     process = ProcessInformation()
-    command_line = ctypes.create_unicode_buffer(f'"{executable}"')
-    env = os.environ.copy()
-    env.pop("LETHE_EXPECT_MEMGUARD", None)
-    env.pop("LETHE_EXPECT_PROCESS_HARDENING", None)
-    if memory_guard:
-        env["LETHE_EXPECT_MEMGUARD"] = "1"
-    if process_hardening:
-        env["LETHE_EXPECT_PROCESS_HARDENING"] = "1"
-    env_text = "\0".join(
-        f"{key}={value}" for key, value in sorted(
-            env.items(), key=lambda item: item[0].upper()
-        )
-    ) + "\0\0"
-    env_block = ctypes.create_unicode_buffer(env_text)
+    attribute_list = ctypes.c_void_p()
+    attribute_initialized = created = terminal = False
+    pending_event = None
+    pending_status = None
+    failure = None
+
+    def checked(ok, operation):
+        if not ok:
+            raise AssertionError(f"{operation} failed: {ctypes.WinError(ctypes.get_last_error())}")
+
+    def close_event_file(event):
+        if event.dwDebugEventCode in (3, 6) and event.payload.file:
+            checked(kernel32.CloseHandle(event.payload.file), "debug event hFile CloseHandle")
+            event.payload.file = None
 
     try:
-        created = kernel32.CreateProcessW(
-            str(executable),
-            command_line,
-            None,
-            None,
-            True,
+        checked(kernel32.CreatePipe(
+            ctypes.byref(stdout_read), ctypes.byref(stdout_write),
+            ctypes.byref(security), 0), "stdout CreatePipe")
+        checked(kernel32.CreatePipe(
+            ctypes.byref(stderr_read), ctypes.byref(stderr_write),
+            ctypes.byref(security), 0), "stderr CreatePipe")
+        for read_handle in (stdout_read, stderr_read):
+            checked(kernel32.SetHandleInformation(read_handle, 1, 0), "SetHandleInformation")
+        attribute_size = ctypes.c_size_t()
+        kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attribute_size))
+        if not attribute_size.value:
+            checked(False, "attribute-list size query")
+        attribute_storage = ctypes.create_string_buffer(attribute_size.value)
+        attribute_list = ctypes.cast(attribute_storage, ctypes.c_void_p)
+        checked(kernel32.InitializeProcThreadAttributeList(
+            attribute_list, 1, 0, ctypes.byref(attribute_size)), "attribute-list initialization")
+        attribute_initialized = True
+        force_relocations_require_relocs = ctypes.c_ulonglong(0x300)
+        checked(kernel32.UpdateProcThreadAttribute(
+            attribute_list, 0, 0x00020007,
+            ctypes.byref(force_relocations_require_relocs),
+            ctypes.sizeof(force_relocations_require_relocs), None, None),
+            "forced-ASLR attribute update")
+        startup = StartupInfoExW()
+        startup.StartupInfo.cb = ctypes.sizeof(StartupInfoExW)
+        startup.StartupInfo.dwFlags = 0x00000100
+        startup.StartupInfo.hStdInput = kernel32.GetStdHandle(-10)
+        startup.StartupInfo.hStdOutput = stdout_write
+        startup.StartupInfo.hStdError = stderr_write
+        startup.lpAttributeList = attribute_list
+        command_line = ctypes.create_unicode_buffer(f'"{executable}"')
+        env = os.environ.copy()
+        env.pop("LETHE_EXPECT_MEMGUARD", None)
+        env.pop("LETHE_EXPECT_PROCESS_HARDENING", None)
+        if memory_guard:
+            env["LETHE_EXPECT_MEMGUARD"] = "1"
+        if process_hardening:
+            env["LETHE_EXPECT_PROCESS_HARDENING"] = "1"
+        env_text = "\0".join(
+            f"{key}={value}" for key, value in sorted(
+                env.items(), key=lambda item: item[0].upper())) + "\0\0"
+        env_block = ctypes.create_unicode_buffer(env_text)
+        created = bool(kernel32.CreateProcessW(
+            str(executable), command_line, None, None, True,
             0x00080400 | (0x00000002 if debugged else 0),
-            ctypes.cast(env_block, ctypes.c_void_p),
-            str(executable.parent),
-            ctypes.byref(startup.StartupInfo),
-            ctypes.byref(process),
-        )
-        assert created, ctypes.WinError(ctypes.get_last_error())
-        kernel32.CloseHandle(stdout_write)
+            ctypes.cast(env_block, ctypes.c_void_p), str(executable.parent),
+            ctypes.byref(startup.StartupInfo), ctypes.byref(process)))
+        checked(created, "CreateProcessW")
+        checked(kernel32.CloseHandle(stdout_write), "stdout writer CloseHandle")
         stdout_write = wintypes.HANDLE()
-        kernel32.CloseHandle(stderr_write)
+        checked(kernel32.CloseHandle(stderr_write), "stderr writer CloseHandle")
         stderr_write = wintypes.HANDLE()
         if debugged:
+            protocol = NativeDebugProtocol(process.dwProcessId, process.dwThreadId)
             deadline = time.monotonic() + 30.0
             while True:
                 remaining_ms = int((deadline - time.monotonic()) * 1000)
-                assert remaining_ms > 0, "debugged child timed out"
+                if remaining_ms <= 0:
+                    raise AssertionError(("debugged child timed out", protocol.snapshot()))
                 event = DebugEvent()
-                assert kernel32.WaitForDebugEvent(
-                    ctypes.byref(event), remaining_ms
-                ), ctypes.WinError(ctypes.get_last_error())
-                if event.dwDebugEventCode in (3, 6) and event.payload.file:
-                    kernel32.CloseHandle(event.payload.file)
+                if not kernel32.WaitForDebugEvent(ctypes.byref(event), remaining_ms):
+                    raise debug_wait_error(kernel32, process, remaining_ms, protocol)
+                # Save ownership before any hFile/protocol/continue operation can fail.
+                pending_event, pending_status = event, None
+                pending_status = protocol.continue_status(event)
+                # Resource/control ownership must also survive optimized Python
+                # or an injected protocol callback returning an invalid verdict.
+                if event.dwProcessId != process.dwProcessId:
+                    raise AssertionError(("debug event belongs to another process", protocol.snapshot()))
+                if not 1 <= event.dwDebugEventCode <= 9:
+                    raise AssertionError(("invalid debug event", protocol.snapshot()))
+                close_event_file(event)
                 exited = event.dwDebugEventCode == 5
-                assert kernel32.ContinueDebugEvent(
-                    event.dwProcessId, event.dwThreadId, 0x00010002
-                )
+                checked(kernel32.ContinueDebugEvent(
+                    event.dwProcessId, event.dwThreadId, pending_status), "ContinueDebugEvent")
+                pending_event, pending_status = None, None
                 if exited:
                     break
-        else:
-            wait_result = kernel32.WaitForSingleObject(process.hProcess, 30000)
-            assert wait_result == 0, (
-                f"forced-ASLR child wait failed: {wait_result}"
-            )
+        wait_result = kernel32.WaitForSingleObject(process.hProcess, 30000)
+        if wait_result != 0:
+            error = AssertionError(f"forced-ASLR child wait failed: {wait_result}")
+            if wait_result == 0xFFFFFFFF:
+                error.add_note(f"WaitForSingleObject winerror={ctypes.get_last_error()}")
+            raise error
+        terminal = True
         exit_code = wintypes.DWORD()
-        assert kernel32.GetExitCodeProcess(
-            process.hProcess, ctypes.byref(exit_code)
-        )
+        checked(kernel32.GetExitCodeProcess(process.hProcess, ctypes.byref(exit_code)),
+                "GetExitCodeProcess")
+        if debugged:
+            protocol.validate_exit(exit_code.value)
 
         def read_pipe(handle: wintypes.HANDLE) -> bytes:
             chunks: list[bytes] = []
             while True:
                 buffer = ctypes.create_string_buffer(4096)
                 read = wintypes.DWORD()
-                if not kernel32.ReadFile(
-                    handle, buffer, len(buffer), ctypes.byref(read), None
-                ):
-                    assert ctypes.get_last_error() == 109
+                if not kernel32.ReadFile(handle, buffer, len(buffer), ctypes.byref(read), None):
+                    if ctypes.get_last_error() != 109:
+                        checked(False, "ReadFile")
                     break
                 if read.value == 0:
                     break
                 chunks.append(buffer.raw[:read.value])
             return b"".join(chunks)
 
-        stdout = read_pipe(stdout_read)
-        stderr = read_pipe(stderr_read)
         return subprocess.CompletedProcess(
-            [str(executable)], exit_code.value, stdout, stderr
-        )
+            [str(executable)], exit_code.value, read_pipe(stdout_read), read_pipe(stderr_read))
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
-        kernel32.DeleteProcThreadAttributeList(attribute_list)
-        for handle in (
-            stdout_read,
-            stdout_write,
-            stderr_read,
-            stderr_write,
-            process.hThread,
-            process.hProcess,
-        ):
+        original_last_error = ctypes.get_last_error()
+        cleanup_errors = []
+        cleanup_report = None
+        if created and not terminal:
+            try:
+                cleanup_report = reap_failed_native_child(
+                    kernel32, process, debugged=debugged, event_factory=DebugEvent,
+                    pending_event=pending_event, pending_status=pending_status,
+                    close_event_file=close_event_file)
+            except BaseException as exc:
+                cleanup_errors.append(f"owned-child reaper raised {type(exc).__name__}: {exc}")
+        if attribute_initialized:
+            try:
+                kernel32.DeleteProcThreadAttributeList(attribute_list)
+            except BaseException as exc:
+                cleanup_errors.append(f"attribute deletion raised {type(exc).__name__}: {exc}")
+        handles = [stdout_read, stdout_write, stderr_read, stderr_write]
+        if created:
+            handles.extend((process.hThread, process.hProcess))
+        for handle in handles:
             if handle:
-                kernel32.CloseHandle(handle)
+                try:
+                    if not kernel32.CloseHandle(handle):
+                        cleanup_errors.append(f"CloseHandle failed winerror={ctypes.get_last_error()}")
+                except BaseException as exc:
+                    cleanup_errors.append(f"CloseHandle raised {type(exc).__name__}: {exc}")
+        ctypes.set_last_error(original_last_error)
+        details = {"child": cleanup_report, "resource_errors": cleanup_errors}
+        if failure is not None and (cleanup_report is not None or cleanup_errors):
+            failure.add_note("native child cleanup: " + json.dumps(details, sort_keys=True))
+        elif cleanup_errors:
+            raise AssertionError("forced-ASLR resource cleanup failed: " + json.dumps(details))
+
 
 
 def _build_cwd_probe_fixture(work: Path) -> tuple[Path, Path]:
@@ -754,8 +820,23 @@ static void emit(const char *message, DWORD size)
                     &written, NULL);
 }
 
-int __cdecl host_entry(void)
+static DWORD WINAPI host_lifetime_worker(LPVOID unused)
 {
+    (void)unused;
+    Sleep(60000u);
+    return 0;
+}
+
+static int host_main(void)
+{
+    char worker_flag[2];
+    if (GetEnvironmentVariableA(
+            "LETHE_TEST_HOST_LIVE_WORKER", worker_flag, 2u) == 1u) {
+        HANDLE worker = CreateThread(
+            NULL, 0, host_lifetime_worker, NULL, 0, NULL);
+        if (!worker) return 93;
+        CloseHandle(worker);
+    }
     static const char loaded[] = "dll-host: LOADED\r\n";
     static const char rejected[] = "dll-host: REJECTED\r\n";
     static const char failed[] = "dll-host: FAILED\r\n";
@@ -781,6 +862,13 @@ int __cdecl host_entry(void)
     }
     emit(loaded, (DWORD)(sizeof(loaded) - 1u));
     return 0;
+}
+
+void __cdecl host_entry(void)
+{
+    /* Match normal CRT main-return process termination. Returning directly
+       from a custom PE entry exits only that thread and can leave workers. */
+    ExitProcess((UINT)host_main());
 }
 '''.lstrip(),
         encoding="ascii",
@@ -820,6 +908,63 @@ target_link_libraries(dll_antidebug_host PRIVATE kernel32.lib)
     assert dll.is_file()
     assert host.is_file()
     return dll, host
+
+
+def _build_debugger_exception_fixture(work: Path) -> tuple[Path, Path]:
+    """Unhandled faults must terminate; handled faults must reach their SEH."""
+    source = work / "debugger_exception_source"
+    build = work / "debugger_exception_build"
+    source.mkdir()
+    (source / "fault.c").write_text(
+        r'''
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+int __cdecl fault_entry(void);
+static int (__cdecl *volatile reloc_anchor)(void) = fault_entry;
+int __cdecl fault_entry(void) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    if (reloc_anchor != fault_entry) ExitProcess(74);
+#ifdef LETHE_TEST_HANDLED
+    __try {
+        RaiseException(0xE04C5448u, 0, 0, NULL);
+        ExitProcess(73);
+    } __except (GetExceptionCode() == 0xE04C5448u ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        ExitProcess(83);
+    }
+#else
+    RaiseException(0xE04C5448u, 0, 0, NULL);
+    ExitProcess(73); /* The debugger must not consume the exception. */
+#endif
+}
+'''.lstrip(), encoding="utf-8",
+    )
+    (source / "CMakeLists.txt").write_text(
+        """
+cmake_minimum_required(VERSION 3.20)
+project(lethe_debugger_exception C)
+add_executable(debugger_exception fault.c)
+add_executable(debugger_handled_exception fault.c)
+target_compile_definitions(debugger_handled_exception PRIVATE LETHE_TEST_HANDLED=1)
+foreach(target IN ITEMS debugger_exception debugger_handled_exception)
+    target_compile_options(${target} PRIVATE /W4 /WX /O2 /GS-)
+    target_link_options(${target} PRIVATE /INCREMENTAL:NO /DYNAMICBASE
+        /NXCOMPAT /HIGHENTROPYVA /FIXED:NO /NODEFAULTLIB /ENTRY:fault_entry
+        /SUBSYSTEM:CONSOLE)
+    target_link_libraries(${target} PRIVATE kernel32.lib)
+endforeach()
+target_link_libraries(debugger_handled_exception PRIVATE vcruntime.lib)
+""".lstrip(), encoding="utf-8",
+    )
+    _run_checked([
+        "cmake", "-S", str(source), "-B", str(build),
+        "-G", "Visual Studio 17 2022", "-A", "x64",
+    ], cwd=work)
+    _run_checked(["cmake", "--build", str(build), "--config", "Release"], cwd=work)
+    unhandled = build / "Release/debugger_exception.exe"
+    handled = build / "Release/debugger_handled_exception.exe"
+    assert unhandled.is_file() and handled.is_file()
+    return unhandled, handled
 
 
 def _raw_section_range(blob: bytes, name: bytes) -> tuple[int, int]:
@@ -1042,6 +1187,19 @@ def test_antidebug_detects_positive_debug_process_launch(
     assert b"runtime-hardening:" not in protected_run.stdout
     assert protected_run.stderr == b""
 
+    # Validate the debugger itself, not an anti-debug implementation: a normal
+    # Windows continuable exception with no handler must terminate the child.
+    # DBG_CONTINUE for every event would instead reach the sentinel exit 73.
+    unhandled, handled = _build_debugger_exception_fixture(tmp_path)
+    for fault_source, expected_exit in ((unhandled, DEBUGGER_FAULT_CODE), (handled, 83)):
+        fault_run = _run_packed_forced_aslr(
+            fault_source, memory_guard=False, process_hardening=False, debugged=True,
+        )
+        assert fault_run.returncode == expected_exit, (
+            "debugger swallowed an application exception or bypassed SEH", fault_run
+        )
+        assert fault_run.stdout == b"" and fault_run.stderr == b""
+
 
 @pytest.mark.skipif(os.name != "nt", reason="native loader is Windows-only")
 def test_dll_host_antidebug_rejects_load_without_terminating_host(
@@ -1067,20 +1225,32 @@ def test_dll_host_antidebug_rejects_load_without_terminating_host(
         (control, True, b"dll-host: LOADED\r\n"),
         (protected, True, b"dll-host: REJECTED\r\n"),
     )
-    for target, debugged, expected in cases:
-        monkeypatch.setenv("LETHE_DLL_ANTIDEBUG_TARGET", str(target))
-        for _ in range(_LAUNCH_REPETITIONS):
-            ran = _run_packed_forced_aslr(
-                host,
-                memory_guard=False,
-                process_hardening=False,
-                debugged=debugged,
-            )
-            assert ran.returncode == 0, (
-                target.name, debugged, ran.returncode, ran.stdout, ran.stderr
-            )
-            assert ran.stdout == expected
-            assert ran.stderr == b""
+    for live_worker in (False, True):
+        if live_worker:
+            monkeypatch.setenv("LETHE_TEST_HOST_LIVE_WORKER", "1")
+        else:
+            monkeypatch.delenv("LETHE_TEST_HOST_LIVE_WORKER", raising=False)
+        for target, debugged, expected in cases:
+            monkeypatch.setenv("LETHE_DLL_ANTIDEBUG_TARGET", str(target))
+            for launch_index in range(_LAUNCH_REPETITIONS):
+                try:
+                    ran = _run_packed_forced_aslr(
+                        host,
+                        memory_guard=False,
+                        process_hardening=False,
+                        debugged=debugged,
+                    )
+                except AssertionError as error:
+                    raise AssertionError(
+                        f"DLL-host target={target.name} debugged={debugged} "
+                        f"live_worker={live_worker} launch={launch_index}: {error}"
+                    ) from error
+                assert ran.returncode == 0, (
+                    target.name, debugged, live_worker, ran.returncode,
+                    ran.stdout, ran.stderr,
+                )
+                assert ran.stdout == expected
+                assert ran.stderr == b""
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native loader is Windows-only")

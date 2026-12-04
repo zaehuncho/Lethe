@@ -52,11 +52,16 @@ def test_cli_defaults_are_release_safe():
     assert args.enable_experimental_virtualization is False
     assert args.virtualize_function == []
     assert args.virtualization_selection_manifest is None
+    assert args.virtualization_native_import_contract is None
+    assert args.dll_export_name is None
+    assert args.dll_export_ordinal_only is False
+    assert orchestrator.PackOptions().dll_export_name_allowlist is None
     assert args.virtualization_gap == []
     assert args.virtualization_tail_exit == []
     assert args.acknowledge_unproven_indirect_targets is False
     assert orchestrator.PackOptions().virtualization_specs == ()
     assert orchestrator.PackOptions().virtualization_selection_manifest is None
+    assert orchestrator.PackOptions().virtualization_native_import_contract_path is None
     assert orchestrator.PackOptions().virtualization_gap_acknowledgements == ()
     assert orchestrator.PackOptions().virtualization_tail_exit_approvals == ()
     assert orchestrator.PackOptions().acknowledge_unproven_indirect_targets is False
@@ -82,6 +87,40 @@ def test_unverified_stub_capability_is_internal_and_ignores_environment(
     assert observed == [False, True]
 
 
+def test_cli_routes_dll_export_name_allowlist(monkeypatch, tmp_path):
+    input_path = tmp_path / "vision.dll"
+    input_path.write_bytes(b"fixture")
+    captured = {}
+
+    def fake_pack(_path, options, progress=None):
+        captured["options"] = options
+        return _result()
+
+    monkeypatch.setattr(orchestrator, "pack_file", fake_pack)
+    rc = lethe.main([
+        str(input_path), "--dll-export-name", "?applyConfig@@",
+        "--dll-export-name", "??0MeterDetector@@",
+    ])
+    assert rc == lethe.EXIT_OK
+    assert captured["options"].dll_export_name_allowlist == (
+        "?applyConfig@@", "??0MeterDetector@@")
+
+
+def test_cli_routes_ordinal_only_dll_export_policy(monkeypatch, tmp_path):
+    input_path = tmp_path / "vision.dll"
+    input_path.write_bytes(b"fixture")
+    captured = {}
+
+    def fake_pack(_path, options, progress=None):
+        captured["options"] = options
+        return _result()
+
+    monkeypatch.setattr(orchestrator, "pack_file", fake_pack)
+    rc = lethe.main([str(input_path), "--dll-export-ordinal-only"])
+    assert rc == lethe.EXIT_OK
+    assert captured["options"].dll_export_name_allowlist == ()
+
+
 def test_virtualization_specs_accept_decimal_and_hex():
     args = lethe.build_parser().parse_args([
         "input.exe",
@@ -92,6 +131,97 @@ def test_virtualization_specs_accept_decimal_and_hex():
         ("Init", 0x1200, 64),
         ("Tick", 8192, 0x20),
     ]
+
+
+def test_cli_routes_native_import_contract_with_explicit_function_selection(
+        monkeypatch, tmp_path):
+    input_path = tmp_path / "app.dll"
+    input_path.write_bytes(b"fixture")
+    captured = {}
+
+    def fake_pack(_path, options, progress=None):
+        captured["options"] = options
+        return _result()
+
+    monkeypatch.setattr(orchestrator, "pack_file", fake_pack)
+    rc = lethe.main([
+        str(input_path), "--enable-experimental-virtualization",
+        "--stub-path", "fresh.dll", "--virtualize-function", "Init:0x1000:16",
+        "--acknowledge-unproven-indirect-targets",
+        "--virtualization-native-import-contract", "native-imports.json",
+    ])
+    assert rc == lethe.EXIT_OK
+    assert captured["options"].virtualization_native_import_contract_path ==         "native-imports.json"
+
+
+@pytest.mark.parametrize("selection", [
+    ["--virtualization-native-import-contract", "native-imports.json"],
+    ["--virtualization-selection-manifest", "selection.json",
+     "--virtualization-native-import-contract", "native-imports.json"],
+])
+def test_cli_rejects_native_import_contract_without_explicit_selection(
+        selection, monkeypatch, tmp_path, capsys):
+    input_path = tmp_path / "app.exe"
+    input_path.write_bytes(b"fixture")
+    monkeypatch.setattr(orchestrator, "pack_file", lambda *_args, **_kwargs:
+                        pytest.fail("packer reached after invalid contract options"))
+    rc = lethe.main([
+        str(input_path), "--enable-experimental-virtualization",
+        "--stub-path", "fresh.dll", *selection,
+    ])
+    assert rc == lethe.EXIT_USAGE
+    assert "native-import-contract requires explicit" in capsys.readouterr().err
+
+
+def test_cli_routes_exact_pdb_coverage_paths_to_packer(monkeypatch, tmp_path):
+    input_path = tmp_path / "app.exe"
+    input_path.write_bytes(b"fixture")
+    captured = {}
+
+    def fake_pack(_path, options, progress=None):
+        captured["options"] = options
+        return _result()
+
+    monkeypatch.setattr(orchestrator, "pack_file", fake_pack)
+    rc = lethe.main([
+        str(input_path), "--enable-experimental-virtualization",
+        "--stub-path", "fresh.dll", "--virtualize-function", "Init:0x1000:16",
+        "--acknowledge-unproven-indirect-targets",
+        "--virtualization-pdb", "source.pdb",
+        "--virtualization-dia-helper", "pdb_function_dump.exe",
+        "--virtualization-msdia", "msdia140.dll",
+    ])
+    assert rc == lethe.EXIT_OK
+    options = captured["options"]
+    assert (options.virtualization_pdb_path,
+            options.virtualization_dia_helper_path,
+            options.virtualization_msdia_path) == (
+                "source.pdb", "pdb_function_dump.exe", "msdia140.dll")
+    assert options.virtualization_gap_acknowledgements == ()
+
+
+@pytest.mark.parametrize("extra", [
+    ["--virtualization-pdb", "source.pdb"],
+    ["--virtualization-pdb", "source.pdb",
+     "--virtualization-dia-helper", "helper.exe"],
+    ["--virtualization-pdb", "source.pdb",
+     "--virtualization-dia-helper", "helper.exe",
+     "--virtualization-msdia", "msdia.dll",
+     "--virtualization-gap", "0x2000:16:manual"],
+])
+def test_cli_rejects_incomplete_or_manual_pdb_coverage(
+        monkeypatch, tmp_path, capsys, extra):
+    input_path = tmp_path / "app.exe"
+    input_path.write_bytes(b"fixture")
+    monkeypatch.setattr(orchestrator, "pack_file", lambda *_args, **_kwargs:
+                        pytest.fail("packer reached after invalid CLI PDB options"))
+    rc = lethe.main([
+        str(input_path), "--enable-experimental-virtualization",
+        "--stub-path", "fresh.dll", "--virtualize-function", "Init:0x1000:16",
+        "--acknowledge-unproven-indirect-targets", *extra,
+    ])
+    assert rc == lethe.EXIT_USAGE
+    assert "PDB coverage requires" in capsys.readouterr().err
 
 
 def test_virtualization_proof_options_accept_decimal_hex_and_colon_rationales():

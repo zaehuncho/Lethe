@@ -75,17 +75,23 @@ selection with a canonical padded suffix preserves host-visible behavior.
 The separate EXE/DLL round-trip gate requires its complete nineteen-check
 contract and rejects reduced, duplicated, nested, or contradictory summaries.
 The same rolling-capable candidate DLL must also preserve real MSVC XFG indirect
-call parity for the EXE fixture and fourteen DLL ABI shapes. Those DLL shapes
+call parity for the EXE fixture and nineteen DLL ABI shapes. Those DLL shapes
 include the prior seven GPR-class signatures plus one pointer-to-pointer
 unaligned 16-byte memory copy, scalar float transport, scalar double transport
-combined with a 64-bit GPR mask, mixed ordinal GPR/XMM arguments, six-register
-`__vectorcall` `__m128i` transport, one 16-byte by-value aggregate, and one
-16-byte hidden-sret return. Distinct XFG call-site type hashes remain byte-exact
+combined with a 64-bit GPR mask, mixed ordinal GPR/XMM arguments, six- and
+seven-register `__vectorcall` `__m128i` transport, one two-vector HVA argument,
+one two-vector HVA return, one 16-byte by-value aggregate, and one 16-byte
+hidden-sret return, one four-float HFA argument/return, and one four-pointer
+low/high 64-bit XMM lane-transfer body. Distinct XFG call-site type hashes remain byte-exact
 through selected-function materialization. These cases prove the emitted legacy
-register move/XOR, one unaligned XMM copy body, scalar MOVD/MOVQ memory transfers,
-unaligned MOVUPS/MOVDQU transfers, and GPR load/store bodies; SIMD/FP
-arithmetic, aligned XMM memory forms, seventh-and-later vector arguments, HVA/HFA
-returns, VEX/AVX/YMM/ZMM, variadics, broader/C++ aggregates, cross-toolchain
+register move, XOR/AND/AND-NOT/OR bitwise families with aligned memory sources,
+one mixed aligned/unaligned XMM copy body, scalar MOVD/MOVQ memory transfers,
+scalar MOVSS/MOVSD transfers, aligned MOVAPS/MOVDQA and unaligned MOVUPS/MOVDQU
+transfers, low/high MOVLPS/MOVLPD/MOVHPS/MOVHPD memory transfers, and GPR
+load/store bodies. MOVHLPS/MOVLHPS register-lane shuffles and immediate
+PSLLDQ/PSRLDQ byte shifts are covered by the differential oracle; the byte
+shifts also execute inside the packed XFG vector body. Other SIMD/FP arithmetic, wider vector/HVA/HFA signatures
+and returns, VEX/AVX/YMM/ZMM, variadics, broader/C++ aggregates, cross-toolchain
 compatibility, and clean-VM XFG enforcement remain outside coverage. External
 host calls establish packed runtime parity, not structurally decoded host-side
 XFG dispatch.
@@ -96,6 +102,14 @@ DLL without terminating the host process.
 The harness captures the packer's stdout and stderr independently. Runtime
 stdout, stderr, and exit code are recorded in JSON even when the packed process
 fails before `main`.
+
+Default pytest faulthandler diagnostics remain enabled. Known Unicorn 2.1.4
+oracle stderr can contain access-violation-labelled `unicorn.py:831 mem_map`
+diagnostics even when its process completes with exit 0; retain the raw stderr
+and terminal outcome. A no-Lethe dependency probe reproduces the label before
+its expected result. The internal root cause remains unidentified and is
+not fixed. These dependency diagnostics are distinct from real native fixture
+faults, and no suppression or runtime repair is claimed.
 
 ```powershell
 .\tests\build_production_corpus.ps1 -OutDir .test-production-corpus
@@ -126,7 +140,16 @@ named evidence is not a valid release action.
 Candidate and production release identity are separate. The candidate manifest
 hashes a frozen candidate matrix and promotion evidence. A detached Ed25519
 attestation later binds that candidate, the current green release matrix, the
-release-source commit, and every external evidence record. The verifier trusts
+release-source commit, and every external evidence record. Its schema-2 signed
+payload includes `issued_at_utc`; the outer envelope remains schema 1. Scanner
+documents use schema 2 and typed, provider-bound per-run receipts use schema 1.
+The verifier rejects legacy release payloads/scanner documents and issuance
+more than five minutes in the future. It replays scanner freshness at the signed
+issuance, not the current date, so an otherwise valid installed release does
+not age-expire. The producer repeats receipt validation with the final signed
+issuance immediately before publication. See the
+[scanner receipt policy](RELEASE_CHECKLIST.md) for the definitions, observation,
+and collection windows. The verifier trusts
 only active public keys pinned in `packer/release_trust.json` and re-evaluates
 the all-scope gate with the bundled native evidence. Scanner, clean-VM, and
 application documents also require detached Ed25519 provider attestations from

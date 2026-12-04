@@ -43,6 +43,19 @@ extern "C" {
 #define DVM_LOCAL_SIZE  1024
 #define DVM_RET_STACK_SIZE 32
 
+/* The materialized source window is 512 bytes: 32 bytes of Win64 shadow
+ * space plus at most 480 bytes of positional stack arguments. The span ABI
+ * uses three VM operands, not 64 pushed arguments. */
+#define DVM_NATIVE_FRAME_MAX_STACK_BYTES 480u
+#define DVM_NATIVE_FRAME_MAX_ARGS 64u
+
+/* Per-run dispatch watchdog: a program that executes more than DVM_MAX_STEPS
+ * instructions (a self-loop, a corrupted jump, a decode that never reaches
+ * HALT) fails closed. Mirrors daedalus_ref.RefVM.run(max_steps=1_000_000).
+ * Enforced in dvm_run only under DVM_ROLLING_V2 (the hardened build); other
+ * builds are byte-identical to today. */
+#define DVM_MAX_STEPS 1000000u
+
 /* x64-lifter runtime frame. Keep this register order and local layout in sync
  * with lifter/x64_lifter.py (GPR_NAMES / REG_OFF / CF..PF). The frame API is
  * deliberately separate from the legacy args[] API: lifted target functions
@@ -104,6 +117,10 @@ typedef struct DaedalusX64Context {
 #define DVM_X64_DESCRIPTOR_SIZE    24u
 #define DVM_X64_PAGED_DESCRIPTOR_VERSION 4u
 #define DVM_X64_PAGED_DESCRIPTOR_SIZE    40u
+#define DVM_X64_PAGED_TAIL_DESCRIPTOR_VERSION 5u
+#define DVM_X64_PAGED_TAIL_DESCRIPTOR_SIZE    48u
+#define DVM_X64_STATUS_OK                  0
+#define DVM_X64_STATUS_TAIL_EXIT           2
 #define DVM_X64_CONTEXT_SIZE       392u
 
 typedef struct DaedalusX64Descriptor {
@@ -121,12 +138,29 @@ typedef struct DaedalusX64PagedDescriptor {
     const uint8_t *image_base;
 } DaedalusX64PagedDescriptor;
 
+/* Descriptor v5 is valid only for a planner-proven terminal direct tail exit.
+ * The first four program_id bytes duplicate tail_target_rva.  The paged VM
+ * authenticates the full program_id against the page envelope, so the common
+ * bridge can reject a descriptor target that is not bound to authenticated
+ * bytecode before it hands control to the retained native target. */
+typedef struct DaedalusX64PagedTailDescriptor {
+    uint32_t version;
+    uint32_t envelope_size;
+    const uint8_t *envelope;
+    uint8_t program_id[16];
+    const uint8_t *image_base;
+    uint32_t tail_target_rva;
+    uint32_t reserved;
+} DaedalusX64PagedTailDescriptor;
+
 typedef char DaedalusX64ContextSizeGuard[
     sizeof(DaedalusX64Context) == DVM_X64_CONTEXT_SIZE ? 1 : -1];
 typedef char DaedalusX64DescriptorSizeGuard[
     sizeof(DaedalusX64Descriptor) == DVM_X64_DESCRIPTOR_SIZE ? 1 : -1];
 typedef char DaedalusX64PagedDescriptorSizeGuard[
     sizeof(DaedalusX64PagedDescriptor) == DVM_X64_PAGED_DESCRIPTOR_SIZE ? 1 : -1];
+typedef char DaedalusX64PagedTailDescriptorSizeGuard[
+    sizeof(DaedalusX64PagedTailDescriptor) == DVM_X64_PAGED_TAIL_DESCRIPTOR_SIZE ? 1 : -1];
 
 /* ---- opcodes ------------------------------------------------------------ */
 
@@ -211,7 +245,11 @@ typedef enum VvmOpcode {
     DVM_STORE16     = 0x35, /* pop val, pop addr -> *(uint16_t *)addr = val  */
     DVM_ROT3        = 0x36, /* rotate top 3: [c b a] -> [a c b] (top=b)     */
     DVM_PICK        = 0x37, /* 1 byte n: copy stack[sp-1-n] to top (0=DUP)  */
-    DVM_STORE128    = 0x38  /* pop hi,lo,addr -> one unaligned 16-byte store */
+    DVM_STORE128    = 0x38, /* pop hi,lo,addr -> one unaligned 16-byte store */
+    DVM_LOAD128A    = 0x39, /* pop aligned addr -> push low,high lanes       */
+    DVM_STORE128A   = 0x3A, /* pop hi,lo,aligned addr -> one aligned store  */
+    DVM_N_CALL_FRAME = 0x3B, /* Legacy fixed-eight captured call           */
+    DVM_N_CALL_FRAME_SPAN = 0x3C /* Proven outgoing bytes + captured state   */
 } VvmOpcode;
 
 /* ---- VM state ----------------------------------------------------------- */
@@ -259,7 +297,10 @@ int daedalus_vm_exec(const uint8_t *program, uint32_t program_size,
 
 /* Execute a program emitted by lifter/x64_lifter.py against a captured x64
  * register frame. GPRs and CF/PF/ZF/SF/OF are imported into the lifter's fixed
- * local slots before dispatch and committed back only after a successful HALT.
+ * local slots before dispatch and committed back only after status OK.
+ * The structured TAIL_EXIT status is committed only by the internal paged-v5
+ * bridge entry declared below; generic callers retain zero-only commit
+ * semantics.
  * Other RFLAGS bits are preserved. A generated Win64 entry thunk will capture
  * the real caller frame and invoke this boundary; until then callers may build
  * a frame explicitly for leaf-function integration and native testing.
@@ -279,6 +320,16 @@ int daedalus_vm_exec_x64_paged(const uint8_t *envelope,
                                const uint8_t expected_program_id[16],
                                DaedalusX64Context *context,
                                const uint8_t *image_base);
+
+/* Internal descriptor-v5 boundary used by daedalus_x64_thunk.asm only after
+ * it has selected an authenticated terminal-tail descriptor.  It is distinct
+ * from the generic paged API so a raw status-2 HALT cannot alter legacy frame
+ * commit behavior. */
+int daedalus_vm_exec_x64_paged_tail(const uint8_t *envelope,
+                                    uint32_t envelope_size,
+                                    const uint8_t expected_program_id[16],
+                                    DaedalusX64Context *context,
+                                    const uint8_t *image_base);
 
 #ifdef __cplusplus
 }

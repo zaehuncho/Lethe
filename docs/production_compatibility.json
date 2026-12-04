@@ -239,7 +239,7 @@
       "required": true,
       "status": "partial",
       "native_checks": ["exe.delay.shape", "exe.delay.runtime"],
-      "blocker": "GuardCF, exact suppressed/export-suppressed GFIDs, one real EXE XFG signature, and fourteen real DLL ABI shapes pass natively with XFG call-site type hashes preserved byte-exact through materialization; SIMD/FP arithmetic, aligned XMM memory forms, extended vector/HVA/HFA and broader aggregate signatures, cross-toolchain compatibility, and clean-VM XFG enforcement remain incomplete.",
+      "blocker": "GuardCF, exact suppressed/export-suppressed GFIDs, one real EXE XFG signature and twenty in-DLL caller ABI shapes with XFG type hashes preserved byte-exact through materialization pass natively; an additional non-trivial 56-byte C++ hidden-sret DLL return passes through a typed external XFG host with its source GFID preserved after materialization; SIMD/FP arithmetic, wider vector/HVA/HFA signatures and returns, broader nontrivial aggregates (including the product QString-bearing configuration return) and aggregate widths beyond the tested 16-byte by-value/return, 56-byte integer-only hidden-sret, and non-trivial 56-byte C++ hidden-sret cases, cross-toolchain compatibility, and clean-VM XFG enforcement remain incomplete.",
       "evidence": [
         {
           "type": "pytest",
@@ -254,7 +254,7 @@
         {
           "type": "pytest",
           "path": "tests/test_xfg_virtualization_preflight.py",
-          "claim": "Real MSVC /guard:cf /guard:xfg indirect calls retain the source GFID for one EXE signature and fourteen DLL ABI shapes: seven GPR-class signatures plus one unaligned XMM memory-copy body, scalar float transport, mixed scalar-double/GPR transport, mixed ordinal GPR/XMM arguments, six-register __vectorcall __m128i transport, a 16-byte by-value aggregate, and a 16-byte hidden-sret return. Each distinct DLL caller XFG type hash is structurally paired with the XFG dispatch call and remains byte-exact through materialization; direct-only virtualized thunks retain internal and external-host packed parity without thunk GFIDs, while forged generated-GFID paths are rejected before output. Coverage is limited to the emitted legacy register move/XOR, scalar MOVD/MOVQ memory transfers, unaligned MOVUPS/MOVDQU memory transfers, and GPR load/store bodies."
+          "claim": "Real MSVC /guard:cf /guard:xfg indirect calls retain the source GFID for one EXE signature and twenty-one DLL ABI shapes: seven GPR-class signatures plus one mixed aligned/unaligned XMM memory-copy body, one four-pointer low/high XMM lane-transfer body, scalar float transport, mixed scalar-double/GPR transport, mixed ordinal GPR/XMM arguments, six- and seven-register __vectorcall __m128i transport, one two-vector HVA argument, one two-vector HVA return, one four-float HFA argument/return, a 16-byte by-value aggregate, a 16-byte hidden-sret return, a 56-byte integer-only hidden-sret return, and a non-trivial 56-byte C++ hidden-sret return with a user-defined destructor and typed external XFG caller. The twenty in-DLL caller XFG type hashes are structurally paired with XFG dispatch calls and remain byte-exact through materialization; the additional C++ external-host type hash is nonzero, the source GFID remains preserved after materialization, and the XFG-enabled host passes against original and packed DLLs. Direct-only virtualized thunks retain internal and external-host packed parity without thunk GFIDs, while forged generated-GFID paths are rejected before output. The VM supports scalar MOVD/MOVQ and MOVSS/MOVSD, low/high MOVLPS/MOVLPD/MOVHPS/MOVHPD memory transfers, MOVHLPS/MOVLHPS register-lane shuffles, immediate PSLLDQ/PSRLDQ byte shifts, aligned MOVAPS/MOVDQA, unaligned MOVUPS/MOVDQU, the twelve register/aligned-memory XOR/AND/AND-NOT/OR forms, and GPR load/store bodies."
         }
       ]
     },
@@ -264,7 +264,7 @@
       "applies_to": ["exe", "dll"],
       "required": true,
       "status": "partial",
-      "blocker": "Only an explicit bounded function subset is liftable; bounded RIP-relative scalar data addressing, legacy XMM register moves/bitwise XOR, scalar MOVD/MOVQ memory transfers, and unaligned MOVUPS/MOVDQU memory transfers are covered, while header/gap/executable/discardable/address-taken RIP targets, aligned XMM memory forms, XMM arithmetic memory sources, SIMD/FP arithmetic, AVX-family state, DIV/IDIV fault delivery, native calls, exception-bearing bodies, and general indirect/address-taken closure remain unsupported.",
+      "blocker": "Only an explicit bounded function subset is liftable; bounded RIP-relative scalar data addressing, legacy XMM register moves and the twelve XOR/AND/AND-NOT/OR forms with aligned logical memory sources, scalar MOVD/MOVQ and MOVSS/MOVSD transfers, low/high MOVLPS/MOVLPD/MOVHPS/MOVHPD memory transfers, MOVHLPS/MOVLHPS register-lane shuffles, immediate PSLLDQ/PSRLDQ byte shifts, aligned MOVAPS/MOVDQA and unaligned MOVUPS/MOVDQU memory transfers, same-extent internal VM calls are covered, while RIP-relative import calls, direct calls to retained PDATA functions, neutral IAT-tail calls, and the MSVC CFG-dispatch idiom reject before output until the physical native-callee return-slot and writable shadow-space contract is proven; header/gap/executable/discardable/address-taken RIP targets, other SIMD/FP arithmetic forms, AVX-family state, DIV/IDIV fault delivery, other indirect/native call shapes, exception-bearing bodies, and general indirect/address-taken closure remain unsupported.",
       "evidence": [
         {
           "type": "native",
@@ -284,17 +284,17 @@
         {
           "type": "pytest",
           "path": "tests/test_lifter_xmm.py",
-          "claim": "Legacy MOVD/MOVQ scalar memory transfers, unaligned 128-bit MOVUPS/MOVDQU memory transfers, register MOVAPS/MOVUPS/MOVDQA/MOVDQU, and register PXOR/XORPS/XORPD match Unicorn across randomized memory, XMM, GPR, and flag state; aligned memory, XMM arithmetic memory sources, VEX/EVEX, and SIMD/FP arithmetic forms fail closed."
+          "claim": "Legacy MOVD/MOVQ scalar integer-bit transfers, MOVSS/MOVSD register and memory transfers with exact upper-lane behavior, low/high MOVLPS/MOVLPD/MOVHPS/MOVHPD memory transfers, MOVHLPS/MOVLHPS register-lane shuffles, immediate PSLLDQ/PSRLDQ byte shifts, aligned 128-bit MOVAPS/MOVDQA and unaligned MOVUPS/MOVDQU memory transfers, register MOVAPS/MOVUPS/MOVDQA/MOVDQU, and the twelve register or aligned-memory XOR/AND/AND-NOT/OR forms match Unicorn across randomized memory, XMM, GPR, and flag state; segment/address-size overrides and VEX/EVEX forms fail closed, while unaligned logical sources preserve alignment faults without architectural mutation."
         },
         {
           "type": "pytest",
           "path": "tests/test_lifter_rip_relative.py",
-          "claim": "Mapped non-executable RIP-relative LEA, scalar 8/16/32/64-bit data accesses, MOVD/MOVQ scalar transfers, and unaligned MOVUPS/MOVDQU transfers resolve as runtime image base plus decoded target RVA and match Unicorn after relocation; missing geometry, permissions, header/gap/cross-section/executable/discardable/selected-extent targets, segment overrides, indirect control, aligned XMM memory, and VEX memory forms fail closed."
+          "claim": "Mapped non-executable RIP-relative LEA, scalar 8/16/32/64-bit data accesses, MOVD/MOVQ and MOVSS/MOVSD scalar transfers, low/high MOVLPS/MOVLPD/MOVHPS/MOVHPD transfers, aligned MOVAPS/MOVDQA transfers, and unaligned MOVUPS/MOVDQU transfers resolve as runtime image base plus decoded target RVA and match Unicorn after relocation; missing geometry, permissions, header/gap/cross-section/executable/discardable/selected-extent targets, segment overrides, indirect control, and VEX memory forms fail closed."
         },
         {
           "type": "native-pytest",
           "path": "tests/test_xmm_store128_native.py",
-          "claim": "The dedicated STORE128 helper emits exactly one unaligned MOVDQU memory store; a cross-page PAGE_NOACCESS fault leaves the writable first lane unchanged."
+          "claim": "The dedicated STORE128 helper emits exactly one unaligned MOVDQU memory store and preserves the writable first lane on a cross-page PAGE_NOACCESS fault. Dedicated aligned load/store boundaries each emit one MOVDQA memory transfer; aligned round-trip succeeds while unaligned load/store faults leave outputs unchanged."
         },
         {
           "type": "native-pytest",
@@ -304,7 +304,12 @@
         {
           "type": "native-pytest",
           "path": "tests/test_native_virtualization_runtime.py",
-          "claim": "Authenticated eager-pack and memory-guard selected-function paths execute bounded RIP-relative scalar and XMM memory-transfer bytecode identically to the source under mandatory process relocation of a /DYNAMICBASE image with real DIR64 metadata."
+          "claim": "Authenticated eager-pack and memory-guard selected-function paths execute bounded RIP-relative scalar and XMM memory-transfer bytecode identically to the source under mandatory process relocation of a /DYNAMICBASE image with real DIR64 metadata. A candidate-bound original framed caller preserves forced-ASLR behavior but virtualization rejects its unproven retained-PDATA native CALL before output."
+        },
+        {
+          "type": "native-pytest",
+          "path": "tests/test_candidate_native_contract.py",
+          "claim": "Fresh generated EXE/DLL select a same-extent internal VM caller and match original output and exit. Direct retained-PDATA and opaque imported callee return/home-slot fixtures execute originally but reject typed before packed output."
         }
       ]
     },

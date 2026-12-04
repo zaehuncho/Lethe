@@ -24,7 +24,7 @@
 #include "daedalus_opcodes_shuffled.h"
 #else
 #define DVM_OPCODE_MAPPING_SHA256 \
-    "e6beba7d0f8e4eb3b192331678705ceb3c474b4be1526dd62364501c79abc5f1"
+    "1f5f2ffb9d7bddbfaf1b83629de9bd9437cd85ad4cf5bbb6ebc3865bf41965ee"
 #define DVM_HANDLER_VARIANT_SHA256 \
     "41b31ad73ed541bd478cc97567fdee815d4154666608703b7e1ac2ebcc8b873d"
 #define DVM_HANDLER_VARIANT_ADD    0
@@ -52,7 +52,15 @@ __declspec(dllexport) const char daedalus_handler_variant_sha256[] =
 
 /* Forward-declare the MASM trampoline for N_CALL_PTR (daedalus_trampoline.asm). */
 extern uint64_t daedalus_trampoline_call(void *func, int argc, const uint64_t *argv);
+extern void daedalus_trampoline_frame(
+    void *func, DaedalusX64Context *context, const uint64_t *argv);
+extern void daedalus_trampoline_frame_span(
+    void *func, DaedalusX64Context *context, const uint64_t *argv, uint32_t argc);
 extern void dvm_store128_unaligned(void *destination, uint64_t low, uint64_t high);
+extern void dvm_load128_aligned(
+    const void *source, uint64_t *low, uint64_t *high);
+extern void dvm_store128_aligned(
+    void *destination, uint64_t low, uint64_t high);
 
 /* ---- tiny local helpers (no CRT) ---------------------------------------- */
 
@@ -79,6 +87,12 @@ static __forceinline int dvm_pop(DaedalusVM *vm, uint64_t *out)
 static __forceinline int dvm_have(const DaedalusVM *vm, uint32_t total_len)
 {
     return ((uint64_t)vm->pc + total_len) <= (uint64_t)vm->code_size;
+}
+
+static __forceinline void dvm_wr_u64(uint8_t *p, uint64_t value)
+{
+    int i;
+    for (i = 0; i < 8; ++i) p[i] = (uint8_t)(value >> (i * 8));
 }
 
 static __forceinline uint16_t dvm_rd_u16(const uint8_t *p)
@@ -231,12 +245,22 @@ static __forceinline uint64_t dvm_sem_cmp_ne(uint64_t a, uint64_t b)
 
 static int dvm_run(DaedalusVM *vm)
 {
+#ifdef DVM_ROLLING_V2
+    /* Per-run dispatch watchdog (hardened build). A local counter -> no
+     * DaedalusVM layout change. Fail closed on a self-loop / runaway. */
+    uint32_t dvm_steps = 0;
+#endif
     while (1) {
         uint8_t op;
         const uint8_t *ip = NULL;
                                 /* plaintext of the CURRENT instruction      */
 #ifdef DVM_ROLLING
         uint8_t dvm_win[DVM_ROLL_MAX_INSTR];
+#endif
+
+#ifdef DVM_ROLLING_V2
+        if (++dvm_steps > DVM_MAX_STEPS)
+            return -1;    /* watchdog: caller (daedalus_vm_exec) wipes state */
 #endif
 
         if (vm->pc >= vm->code_size)
@@ -259,8 +283,20 @@ static int dvm_run(DaedalusVM *vm)
             uint32_t dvm_ilen;
             /* Reconstruct just this instruction from the history-keyed
              * ciphertext; a mid-block start, byte flip or wrong seed faults. */
+#ifdef DVM_ROLLING_V2
+            int dvm_frc;
+            if (vm->roll.v2)   /* 'VS': whole-program chained decode */
+                dvm_frc = dvm_rolling_fetch_v2(&vm->roll, vm->pc,
+                                               dvm_win, &dvm_ilen);
+            else               /* 'VR': v1 per-block decode */
+                dvm_frc = dvm_rolling_fetch(&vm->roll, vm->pc,
+                                            dvm_win, &dvm_ilen);
+            if (dvm_frc != 0)
+                return -1;
+#else
             if (dvm_rolling_fetch(&vm->roll, vm->pc, dvm_win, &dvm_ilen) != 0)
                 return -1;
+#endif
             ip = dvm_win;
         }
 #endif
@@ -405,6 +441,33 @@ static int dvm_run(DaedalusVM *vm)
             if (dvm_pop(vm, &high) || dvm_pop(vm, &low) || dvm_pop(vm, &addr))
                 return -1;
             dvm_store128_unaligned((void *)(uintptr_t)addr, low, high);
+            vm->pc += 1;
+            break;
+        }
+        case DVM_LOAD128A: {
+            uint64_t addr, low, high;
+            if (vm->sp <= 0 || vm->sp >= DVM_STACK_SIZE)
+                return -1;
+            addr = vm->stack[vm->sp - 1];
+            dvm_load128_aligned(
+                (const void *)(uintptr_t)addr, &low, &high);
+            /* Commit stack state only after the aligned read succeeds. */
+            vm->stack[vm->sp - 1] = low;
+            vm->stack[vm->sp] = high;
+            vm->sp += 1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_STORE128A: {
+            uint64_t addr, low, high;
+            if (vm->sp < 3)
+                return -1;
+            addr = vm->stack[vm->sp - 3];
+            low = vm->stack[vm->sp - 2];
+            high = vm->stack[vm->sp - 1];
+            dvm_store128_aligned((void *)(uintptr_t)addr, low, high);
+            /* Preserve the operand stack when the MOVDQA store faults. */
+            vm->sp -= 3;
             vm->pc += 1;
             break;
         }
@@ -665,6 +728,87 @@ static int dvm_run(DaedalusVM *vm)
             break;
         }
 
+        /* The lifted-call ABI carries positional GPR/stack arguments and the
+         * captured volatile register file. N_CALL_PTR remains scalar-only for
+         * legacy hand-authored VM programs. Reject arity before any call. */
+        case DVM_N_CALL_FRAME:
+        case DVM_N_CALL_FRAME_SPAN: {
+            uint64_t func_ptr, ac, argv_local[DVM_NATIVE_FRAME_MAX_ARGS], result;
+            DaedalusX64Context frame;
+            static const uint16_t flag_offsets[5] = {
+                DVM_X64_LOCAL_CF, DVM_X64_LOCAL_PF, DVM_X64_LOCAL_ZF,
+                DVM_X64_LOCAL_SF, DVM_X64_LOCAL_OF
+            };
+            static const uint8_t flag_bits[5] = {0, 2, 6, 7, 11};
+            static const uint8_t volatile_gprs[7] = {
+                DVM_X64_RAX, DVM_X64_RCX, DVM_X64_RDX, DVM_X64_R8,
+                DVM_X64_R9, DVM_X64_R10, DVM_X64_R11
+            };
+            int i, lane;
+            if (op == DVM_N_CALL_FRAME_SPAN) {
+                uint64_t bytes, address;
+                if (vm->sp < 3) return -1;
+                func_ptr = vm->stack[vm->sp - 1];
+                bytes = vm->stack[vm->sp - 2];
+                address = vm->stack[vm->sp - 3];
+                /* Validate before changing machine state or reading memory. */
+                if (!func_ptr || bytes > DVM_NATIVE_FRAME_MAX_STACK_BYTES ||
+                    (bytes & 7u) || (bytes && !address) || address > UINT64_MAX - bytes) return -1;
+                ac = 4 + bytes / 8;
+                argv_local[0] = dvm_rd_u64(vm->locals + DVM_X64_RCX * 8);
+                argv_local[1] = dvm_rd_u64(vm->locals + DVM_X64_RDX * 8);
+                argv_local[2] = dvm_rd_u64(vm->locals + DVM_X64_R8 * 8);
+                argv_local[3] = dvm_rd_u64(vm->locals + DVM_X64_R9 * 8);
+                for (i = 4; i < (int)ac; ++i)
+                    argv_local[i] = dvm_rd_u64((const uint8_t *)(uintptr_t)
+                        (address + (uint64_t)(i - 4) * 8));
+                vm->sp -= 3;
+            } else {
+                if (vm->sp < 10) return -1;
+                func_ptr = vm->stack[vm->sp - 1];
+                ac = vm->stack[vm->sp - 2];
+                if (ac != 8 || func_ptr == 0) return -1;
+                vm->sp -= 2;
+                for (i = 7; i >= 0; --i) argv_local[i] = vm->stack[--vm->sp];
+            }
+            for (i = 0; i < DVM_X64_GPR_COUNT; ++i)
+                frame.gpr[i] = dvm_rd_u64(vm->locals + i * 8);
+            frame.rflags = UINT64_C(2);
+            for (i = 0; i < 5; ++i)
+                frame.rflags |= (dvm_rd_u64(vm->locals + flag_offsets[i]) & 1)
+                                << flag_bits[i];
+            for (i = 0; i < DVM_X64_XMM_COUNT; ++i)
+                for (lane = 0; lane < DVM_X64_XMM_LANES; ++lane)
+                    frame.xmm[i][lane] = dvm_rd_u64(vm->locals +
+                        DVM_X64_LOCAL_XMM_BASE + i * 16 + lane * 8);
+            if (op == DVM_N_CALL_FRAME_SPAN)
+                daedalus_trampoline_frame_span((void *)(uintptr_t)func_ptr,
+                                               &frame, argv_local, (uint32_t)ac);
+            else
+                daedalus_trampoline_frame((void *)(uintptr_t)func_ptr,
+                                         &frame, argv_local);
+            for (i = 0; i < 7; ++i) {
+                int reg = volatile_gprs[i];
+                dvm_wr_u64(vm->locals + reg * 8, frame.gpr[reg]);
+            }
+            for (i = 0; i < 5; ++i)
+                dvm_wr_u64(vm->locals + flag_offsets[i],
+                           (frame.rflags >> flag_bits[i]) & 1);
+            for (i = 0; i < 6; ++i)
+                for (lane = 0; lane < DVM_X64_XMM_LANES; ++lane)
+                    dvm_wr_u64(vm->locals + DVM_X64_LOCAL_XMM_BASE +
+                               i * 16 + lane * 8, frame.xmm[i][lane]);
+            result = frame.gpr[DVM_X64_RAX];
+            /* frame/argv contain transient captured application state. */
+            { volatile uint8_t *p = (volatile uint8_t *)&frame;
+              uint32_t n; for (n = 0; n < (uint32_t)sizeof(frame); ++n) p[n] = 0; }
+            { volatile uint8_t *p = (volatile uint8_t *)argv_local;
+              uint32_t n; for (n = 0; n < (uint32_t)sizeof(argv_local); ++n) p[n] = 0; }
+            if (dvm_push(vm, result)) return -1;
+            vm->pc += 1;
+            break;
+        }
+
         /* ---- v2: div / mod (with zero check) ----------------------------- */
         case DVM_DIV: {
             uint64_t a, b;
@@ -806,7 +950,11 @@ static int dvm_prepare(DaedalusVM *vm,
 #ifdef DVM_ROLLING
     if (program_size >= (uint32_t)(2 + DVM_ROLL_SEED_LEN + 2)
         && program[0] == (uint8_t)DVM_ROLL_MAGIC0
-        && program[1] == (uint8_t)DVM_ROLL_MAGIC1) {
+        && (program[1] == (uint8_t)DVM_ROLL_MAGIC1
+#ifdef DVM_ROLLING_V2
+            || program[1] == (uint8_t)DVM_ROLL_MAGIC1_V2   /* 'VS' */
+#endif
+           )) {
         uint32_t off = 2;
         const uint8_t *seed = program + off;
         uint16_t data_size;
@@ -831,6 +979,19 @@ static int dvm_prepare(DaedalusVM *vm,
         vm->code = program + off;
         vm->code_size = program_size - off;
         vm->rolling = 1;
+#ifdef DVM_ROLLING_V2
+        if (program[1] == (uint8_t)DVM_ROLL_MAGIC1_V2) {
+            /* v2 'VS' container: embedded programs decode with a zero whiten
+             * (this container is internal to the stub build, not an ABI). */
+            uint8_t zero_whiten[DVM_ROLL_SEED_LEN];
+            int wi;
+            for (wi = 0; wi < DVM_ROLL_SEED_LEN; wi++) zero_whiten[wi] = 0;
+            if (dvm_rolling_init_v2(&vm->roll, vm->code, vm->code_size,
+                                    seed, zero_whiten,
+                                    leaders, leader_count) != 0)
+                return -1;                    /* over cap / malformed -> fail */
+        } else
+#endif
         dvm_rolling_init(&vm->roll, vm->code, vm->code_size,
                          seed, leaders, leader_count);
     } else
@@ -1008,18 +1169,22 @@ int daedalus_vm_exec_x64(const uint8_t *program, uint32_t program_size,
 
     dvm_x64_import(&vm, context, image_base);
     rc = dvm_run(&vm);
-    if (rc == 0)
+    /* The public/raw boundary preserves its historical contract: only a
+     * successful zero HALT commits the captured architectural frame.  Status
+     * 2 is meaningful solely to the v5 terminal-tail bridge below. */
+    if (rc == DVM_X64_STATUS_OK)
         dvm_x64_export(&vm, context);
     dvm_state_wipe(&vm);
     return rc;
 }
 
 #ifdef DVM_PAGED_RUNTIME
-int daedalus_vm_exec_x64_paged(const uint8_t *envelope,
-                               uint32_t envelope_size,
-                               const uint8_t expected_program_id[16],
-                               DaedalusX64Context *context,
-                               const uint8_t *image_base)
+static int dvm_x64_exec_paged_impl(const uint8_t *envelope,
+                                   uint32_t envelope_size,
+                                   const uint8_t expected_program_id[16],
+                                   DaedalusX64Context *context,
+                                   const uint8_t *image_base,
+                                   int commit_tail_exit)
 {
     DaedalusVM vm;
     int rc;
@@ -1033,9 +1198,34 @@ int daedalus_vm_exec_x64_paged(const uint8_t *envelope,
     }
     dvm_x64_import(&vm, context, image_base);
     rc = dvm_run(&vm);
-    if (rc == 0)
+    if (rc == DVM_X64_STATUS_OK ||
+        (commit_tail_exit && rc == DVM_X64_STATUS_TAIL_EXIT))
         dvm_x64_export(&vm, context);
     dvm_state_wipe(&vm);
     return rc;
+}
+
+int daedalus_vm_exec_x64_paged(const uint8_t *envelope,
+                               uint32_t envelope_size,
+                               const uint8_t expected_program_id[16],
+                               DaedalusX64Context *context,
+                               const uint8_t *image_base)
+{
+    /* v4 and direct users retain the historical "commit only on zero" ABI. */
+    return dvm_x64_exec_paged_impl(
+        envelope, envelope_size, expected_program_id, context, image_base, 0);
+}
+
+int daedalus_vm_exec_x64_paged_tail(const uint8_t *envelope,
+                                    uint32_t envelope_size,
+                                    const uint8_t expected_program_id[16],
+                                    DaedalusX64Context *context,
+                                    const uint8_t *image_base)
+{
+    /* This internal entry is reached only after the assembly bridge selected
+     * descriptor v5.  It lets that authenticated contract receive the
+     * VM-produced frame for status 2 without altering generic callers. */
+    return dvm_x64_exec_paged_impl(
+        envelope, envelope_size, expected_program_id, context, image_base, 1);
 }
 #endif

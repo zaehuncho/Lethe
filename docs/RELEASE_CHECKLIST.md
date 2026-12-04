@@ -25,23 +25,46 @@ experimental.
   interpreter fail before any build starts.
 - Keep builder tokens and PEM material in the shell's secret source. Do not put
   real values in `.env.example`, command history, manifests, or logs.
+- The limited bundle helper requires ordinary, single-link input, output, stub,
+  and manifest files. Source, candidate and destination paths must not traverse
+  symlinks or junctions. Use independent copies instead of aliases. It pins the
+  candidate's filesystem identity as well as its bytes across packing and never
+  replaces an existing output directory on the supported Windows host.
 
 ## 2. Run automated tests
 
 ```powershell
 uv sync --frozen --group dev
-uv run pytest -q -p no:cacheprovider `
+uv run pytest -q -p no:cacheprovider -o addopts= `
   --ignore=tests/test_lifter.py `
   --ignore=tests/test_lifter_internal_calls.py `
   --ignore=tests/test_lifter_native_runtime.py `
   --ignore=tests/test_lifter_scalar_batch.py
 uv run pytest tests/test_lifter.py tests/test_lifter_internal_calls.py `
   tests/test_lifter_native_runtime.py tests/test_lifter_scalar_batch.py `
-  -q -p no:cacheprovider -p no:faulthandler
+  -q -p no:cacheprovider -o addopts=
 ```
 
-Record the command output and exact pass/skip counts. A skipped optional
-dependency is not a validated subsystem.
+Record stdout, stderr, process exit status and exact pass/skip counts. Keep
+pytest and Python faulthandler enabled; the explicit `-o addopts=` avoids an
+inherited repository addopts suppression. A skipped optional dependency is not
+a validated subsystem.
+
+Observed Unicorn 2.1.4 oracle runs can emit access-violation-labelled faulthandler
+diagnostics at `unicorn.py:831 mem_map` while the corresponding process
+continues to exit 0. Retain the complete stderr and terminal outcome. A separate
+no-Lethe map/write/read/execute probe also reproduces that diagnostic before
+returning the expected result. The internal root cause remains unidentified and
+is not fixed; do not suppress the diagnostic or confuse it with a native
+fixture fault.
+
+The isolated scalar oracle covers every combination of incoming CF/PF/ZF/SF/OF
+through register, XMM, memory, complete-function and relocated-data boundaries.
+Its keyword-only `initial_flags` argument accepts only those arithmetic RFLAGS
+bits; the default remains zero. The native frame harness independently replays
+160 seeded cases in plain and rolling modes (320 executions), compares all GPRs,
+XMM lanes and modeled flags, and checks preservation of unmodeled flag bits.
+This is instruction/frame evidence, not real-application or general ISA approval.
 
 The publication policy gate validates the tracked default prebuilt, so it is
 expected to remain red while that prebuilt is legacy or candidate-only. Run it
@@ -53,6 +76,183 @@ matches the signed green result:
 ```powershell
 uv run python tools/release_check.py
 ```
+
+The compatibility matrix and native-evidence inputs share a strict JSON boundary:
+one object, at most 1 MiB of raw UTF-8 bytes, 64 nesting levels and 100,000 JSON
+nodes. Duplicate keys (including escaped aliases), nonfinite numbers, boolean or
+floating-point schema/count fields, and malformed list members are rejected.
+The native PowerShell evidence format retains its optional leading UTF-8 BOM;
+the matrix remains BOM-free. Invalid input returns exit 2 with `ready=false` in
+JSON mode. Programmatic evaluation also requires an exact `all`, `exe` or `dll`
+scope, so a typo cannot produce an empty green gate. These checks validate input
+structure, not native behavior or evidence authenticity; the existing artifact
+hash, source provenance and production-feature requirements still apply.
+
+### Captured-frame external calls
+
+Run `tests/test_lifter_frame_call_native.py` with the native toolchain. Its own
+C/MASM fixtures cover positional mixed single/double/integer and variadic
+arguments, FP returns, the emitted bridge unwind record and Windows RtlVirtualUnwind
+at a transient flag push,
+volatile GPR/XMM/flag state, all 32 incoming flag patterns, dispatch admission
+and denial, malformed call rejection, and rolling aligned 128-bit transfers.
+The six frame-call nodes are mandatory source-compiled native primitive proof,
+not executions of the candidate DLL. Other candidate-bound lanes retain their
+artifact binding. The mandatory materialized FP-frame node packs and executes
+generated EXE and DLL fixtures with eight mixed FP/integer positions and checks
+original parity. Materialization rejects indexed or truncated RSP-based source
+addresses: the static displacement alone does not bound a dynamic index. Fixed
+stack offsets, incoming stack arguments and non-stack indexed addresses retain
+their existing validation paths. The dispatch sentinel is not Windows CFG matrix evidence. No installed product
+runs in this test. The lifter uses the new `n_call_frame` opcode; keep the
+scalar-only `n_call_ptr` out of newly lifted call paths. Rebuild/stage a fresh
+candidate after this ISA change and retain its new opcode fingerprint. Do not
+reuse an older runtime mapping or infer product acceptance from these fixtures.
+
+The stack-window proof tracks full-width register copies, constant adjustments,
+fixed frame-pointer addresses and qword stack spills/reloads across control flow.
+Full-width `CMOVcc` explores both old/new pointer alternatives, including exact
+qword spill reloads and selections between a stack alias and an ordinary incoming
+pointer. The memory source is checked before predicate selection, even for an
+untaken move. Conditional RSP writes, truncated pointer choices and either
+outcome leaving the proven window remain rejected; the existing 100,000-state
+analysis bound is unchanged.
+Indexed/truncated aliases, partial pointer spills, opaque pointer escapes and
+other unmodeled pointer transfers fail closed. Source-derived pointers in the
+captured volatile native-call registers or four outgoing stack positions require
+a native-call pointer summary that is not yet implemented; those functions are
+rejected, not rewritten. Ordinary incoming caller pointers are not relocated.
+Current materialized EXE/DLL frame acceptance selects native-call-free alias,
+conditional-pointer and exact signed-int32-to-binary64 conversion functions.
+The original FP, arity-4/8/9/16/63, retained-PDATA-tail and import-tail caller
+functions still run natively but are not selected. Each native-caller selection
+must reject before output with a typed physical callee-frame diagnostic. The
+original opaque-spill FP fixture also rejects before output; its opaque
+callee diagnostic takes precedence.
+Pure frame selection must preserve exact original/packed stdout, exit, source
+hashes and the unselected native caller bytes in the materialization image. The exact conversion still uses
+integer bytecode, not host floating-point arithmetic; rounded FP arithmetic,
+other SIMD state and arbitrary pointer escape remain unsupported.
+
+A fresh generated EXE/DLL contract fixture also selects a native-call-free
+same-extent internal VM CALL. Original and packed binaries must produce the
+same output and exit status. Generated direct calls to a retained PDATA callee
+and imported callees that observe their own physical return address or mutate
+caller shadow space must execute correctly in the originals but reject through
+both discovery/planning and the packer without creating an output. The
+candidate-bound test uses the fresh raw built stub and a hash-equivalent
+schema-1 test-only copy because schema-2 promotion has not completed. A later strict
+current-candidate check must use the schema-2 bundle with
+no test override. Historic candidate bundles are not current-source evidence.
+
+Read-only discovery and production planning identify canonical neutral E9/FF25
+chains only to issue precise typed rejections for opaque external callees.
+Neither retained PDATA entries nor exact normal-import IAT slots prove the
+callee's physical [RSP] return address, mutable Win64 home slots, CET pairing,
+or native-to-virtual pointer effects. Materialized native CALL admission remains
+empty until these effects are modeled and verified. Low-level diagnostic bridge
+tests do not grant production-planner admission. A selected function with one
+of these calls must fail before bytecode/output, irrespective of an otherwise
+bounded source virtual-stack analysis or target-identity proof.
+
+Known source-reference rejection is mandatory even with exact coverage-gap or
+unproven-indirect-target acknowledgements. Decoded fixed-width RIP memory spans
+must not overlap any overwritten function byte (including entry and padding);
+RIP LEA and validated DIR64 pointer values must not target its interior. A
+DIR64 pointer to the exact selected entry also rejects: data pointer consumers
+are not bounded by a local call sequence. An exact-entry RIP LEA remains
+callable only when one strictly decoded function contains the full-width LEA
+immediately followed by CALL of the same register, with no decoded direct
+inbound edge or known metadata/address entry to the CALL site. Other exact-entry
+LEAs reject; exact PE invocation metadata and direct entry calls remain valid.
+This is a narrow local-use proof, not arbitrary indirect-target closure. Unknown memory
+spans, register/unsupported memory bit-string offsets and EIP-relative
+address-size forms fail closed. BT/BTC/BTR/BTS admit only an encoded imm8 below
+the 16/32/64-bit operand width, with the entire 2/4/8-byte memory span checked;
+the immediate bit index never waives an overlap. This also covers the native CRT
+BTR qword RIP-data,7 form without rejecting unrelated selected functions.
+FS/GS-relative RIP dereferences also fail closed: the runtime segment base is
+not a proven image RVA (Intel SDM Volume 1, section 3.3.7). This does not reject
+ignored CS/DS/ES/SS overrides or non-accessing NOPs. Address-only native LEAs
+still require the exact-entry local-use proof above or a disjoint target; the
+ordinary byte-span/interior checks also apply.
+Discovery caches these known references once. Preflight includes strictly decoded
+PDB supplemental ranges; low-level commit independently rescans current runtime
+and selected extents and rereads DIR64 values, so stale native instructions or
+pointer values cannot waive these checks. The planner alone has no whole-image
+reference inventory and is not an admission or closure proof. None of these
+negative checks proves arbitrary computed/indirect address closure.
+
+`tests/test_native_known_references.py` is a mandatory native promotion node.
+It includes generated EXE/DLL FS/GS rejection cases whose retained/exported
+segment-relative functions are never executed; no host segment-register change
+is required. All original source-reference negatives and the bounded
+callable-entry positive controls remain mandatory.
+Generated EXE and DLL fixtures preserve the original six RIP-load, LEA-interior
+and DIR64-interior mismatches as required typed packing rejections with no output;
+the local exact-entry LEA-to-CALL control packs and matches originals, while an
+unbounded exact-entry DIR64 data pointer now rejects before output.
+`tests/test_native_computed_entry.py` is also mandatory: generated EXE and DLL
+originals must return 42, exact straight-line LEA callers must pack with parity,
+and arithmetic-derived LEA, branch-into-CALL, and exact/derived DIR64 callers
+must reject without writing a packed output. The retained source98 candidate
+accepted the derived and branch fixtures, then both packed roles faulted with
+`0xC0000005`; it is not evidence of a safe older candidate.
+The default tracked prebuilt is not promoted by adding this contract. Older
+candidate attestations are historical evidence and do not claim the new node.
+
+Known PE invocation metadata is also a non-waivable source reference, distinct
+from speculative indirect-target closure. A selected function may retain an
+export, OEP, TLS callback, Guard CF/long-jump or EH-continuation target at its
+exact entry; a known target in any overwritten interior byte is rejected.
+Source metadata storage spans (including relocation sites, exception/unwind
+bytes, export and load-config tables) cannot be overwritten at all. Discovery
+caches the negative inventory, preflight checks the selected extent, and
+materialization rereads current source bytes and metadata at commit. The
+mandatory `tests/test_native_entry_metadata.py` node builds an exact-entry
+EXE/DLL positive pair and an RVA+1 exported-alias negative pair: originals
+run, positives pack and run with parity, negatives reject before output.
+Static rejection does not prove unknown computed targets are closed. Older
+candidate attestations do not claim this added native node.
+
+An optional exact-PDB path now proves direct-reference executable coverage for
+one explicitly selected image by binding the PE RSDS GUID/age to DIA function
+extents and strictly decoding every remaining byte as a narrow canonical
+residual form. It requires an explicit PDB, the tracked DIA helper, and the DIA
+runtime; it never accepts a handwritten gap waiver in the same run. Passing
+this gate still leaves indirect/address-taken closure acknowledged rather than
+proved, and it does not replace materialized application/host tests, clean-VM
+checks, signing, or the all-scope production gate.
+
+### Native debugger verdicts
+
+The mandatory positive-debugger EXE node also checks its own debugger with a
+benign unhandled continuable exception (`0xE04C5448`). The initial primary-thread
+loader breakpoint alone is consumed. Application first- and second-chance
+exceptions receive `DBG_EXCEPTION_NOT_HANDLED`, preserving Windows exception
+dispatch; the unhandled fault oracle must exit with the exception code, and the
+handled oracle must reach its SEH handler and exit 83, never sentinel 73.
+Events from another PID, missing loader-breakpoint evidence, and a zero exit
+after a second-chance exception fail validation.
+
+The original 30-second deadline and three DLL-host repetitions stay unchanged.
+A failed wait records the original Win32 error, owned-child process/main-thread
+status, debugger presence and the last 32 events, even if status probes fail.
+These read-only diagnostics do not retry a wait or turn a timeout into a pass.
+Later passing runs do not explain an earlier timeout; rejected stages remain
+rejected until their failure is understood rather than being overwritten.
+
+The no-CRT DLL test host explicitly calls `ExitProcess(host_main())` only after
+its unchanged load/call/unload or host-safe rejection checks. This matches
+normal CRT process termination; returning from a custom PE entrypoint terminates
+only its main thread and can leave other threads keeping the process alive.
+The original twelve control/protected, debugged/nondebugged launches remain,
+and all twelve repeat with a host-owned 60-second worker still outstanding.
+Both groups retain the original 30-second process deadline and three repetitions.
+The protected DLL does not terminate its host, and no process-exit call was added
+to the protected runtime. The returning-entrypoint failure and controlled-worker
+baseline/rollback remain recorded; this test-host correction is not general
+custom-entrypoint DLL-host compatibility or real-product acceptance evidence.
 
 ## 3. Preflight the native candidate
 
@@ -114,8 +314,48 @@ Failed local gates or policy drift leave diagnostics but no verified manifest.
 `evidence/runtime-hardening.json` is mandatory, must name the candidate artifact
 hash, and must contain a complete non-skipped pytest pass.
 
+### Replay the integer corpus against the verified candidate
+
+After staging, run the six-function integer/SSE2 corpus with the intact candidate
+bundle. This mode verifies the complete candidate before building or executing
+the generated fixture, rechecks its artifact/manifest binding before packing,
+and never enables the unverified-stub test override:
+
+```powershell
+$env:LETHE_RUN_NATIVE_VM_CORPUS = "1"
+$env:LETHE_NATIVE_CORPUS_STUB_PATH = "C:\path\to\candidate\lethe_stub_x64.dll"
+.\.venv\Scripts\python.exe -m pytest tests/test_native_virtualization_corpus.py `
+  -q -p no:cacheprovider -o addopts=
+```
+
+The run exercises narrow extensions, SET/CMOV selection, ADC/SBB carry,
+BSWAP/XCHG memory, MUL/IMUL wide arithmetic, and the six legacy SSE2 packed
+byte/word/dword equality and signed-greater-than comparisons with the candidate's own opcode
+mapping and rolling configuration. An empty, damaged, changed or unverified
+explicit candidate fails; it never falls back to a freshly built test runtime.
+Unset both variables afterward. With no candidate path, the opt-in test retains
+its self-built non-rolling fixture mode. Fixture-only coverage/indirect-target
+acknowledgements are not product approval or a general indirect-closure proof.
+
+The packed comparisons accept XMM registers and aligned 128-bit memory sources;
+MMX, VEX/EVEX, and the SSE4 quadword forms remain whole-function rejections.
+Element masks and signed comparisons follow the
+[Intel instruction reference](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf).
+
 ## 4. Validate the real application
 
+- Exercise closing the GUI while a file is still packing. Closing must remain
+  responsive, cancel later queued files, and defer window destruction until the
+  current pack and native worker cleanup finish. Cancellation does not interrupt
+  the active `pack_file` transaction. Repeat closing must not destroy a running
+  child QThread or start another batch. A successful UI-only Nuitka compilation
+  proves the compiler recipe, not the signed resource closure or product runtime.
+- Repeat the close/cancel check with Venice's actual QML window. Its close event
+  must wait for worker cleanup without blocking the event loop. With post-pack
+  validation enabled, a validator exception, absent output path, malformed result,
+  or structural rejection must count as a failed/unverified file, never success.
+  Validation selection is captured for the batch; changing a preset mid-pack must
+  not weaken the current batch's check. Structural validation is not runtime proof.
 - Pack the intended unmanaged x64 EXE with the freshly built stub via
   `--stub-path`. Candidate status never authorizes implicit/default stub use.
 - Exercise startup, shutdown, worker threads, exceptions, resources, updates,
@@ -130,6 +370,13 @@ hash, and must contain a complete non-skipped pytest pass.
 - Retain an unpacked, symbolized canary for support and rollback.
 
 ## 5. Experimental feature containment
+
+- The constrained `lethe-limited-v1` helper admits exported EXEs only through a
+  matching export-capable assembler/runtime (`lethe_exe_export_abi=1`). A
+  structurally valid container does not prove application compatibility. Early
+  original-dependency attach callbacks into the EXE remain unsupported. Do not
+  distribute exported-EXE outputs produced by earlier versions of that helper
+  without separately verified export-preservation and real-host runtime evidence.
 
 - Confirm the release command does not use `--enable-experimental-dll`,
   `--enable-experimental-server-shard`, `--memory-guard`, or
@@ -162,6 +409,15 @@ hash, and must contain a complete non-skipped pytest pass.
 - Pack the application, then Authenticode-sign the packed output and launcher.
 - Verify signatures and timestamp chains on a clean machine.
 - Run current Windows Defender scans and launch/runtime smoke tests on a clean VM.
+- Record Defender service/antivirus state, engine version, and signature
+  version/update time immediately before and after scanning. Both observations
+  must show the service and antivirus enabled with unchanged engine and
+  definitions. Record real-time protection state without requiring it for an
+  on-demand scan. A silent `MpCmdRun` process with exit code zero is not sufficient
+  scanner evidence, especially when the service is disabled or definitions are
+  absent. Retain the actual per-file scan result and scan-tool output; do not
+  infer a clean verdict from process status alone. See Microsoft's
+  [MpCmdRun reference](https://learn.microsoft.com/en-us/defender-endpoint/command-line-arguments-microsoft-defender-antivirus).
 - Canary the exact signed hashes before wider distribution.
 
 Create the production bundle only from the intact candidate directory and an
@@ -179,7 +435,8 @@ application, and clean-VM record must cover that exact registry with
 pack-report hash, protection-profile hash, source commit, and candidate-manifest
 hash. Scanner evidence requires current Microsoft Defender plus at least one
 independent scanner; every subject must contain that exact engine set with tool,
-version, definitions, scan time, output hash, and receipt hash. Each subject
+tool version, engine version, definitions, scan time, output hash, and receipt
+hash. Each subject
 requires at least two passing application workflows and all four clean-VM
 cells: Windows 10 22H2 with VBS off, supported Windows 11 with VBS off,
 supported Windows 11 with VBS/HVCI on, and Windows 11 with Hyper-V on. Each VM
@@ -199,6 +456,37 @@ all declared hashes. The evidence bundle must contain hash-addressed pack
 reports, protection profiles, per-engine raw scanner output and receipts,
 per-cell clean-VM result logs, and structured application workflow results and
 logs. Missing, linked, escaped, forged, or changed backing files fail release.
+
+The production scanner document uses schema **2** and each scanner-registry
+entry includes `engine_version`. Every per-run receipt uses schema **1**, kind
+`lethe-scanner-receipt`, and the exact fields validated by
+`packer/scanner_evidence.py`. Receipts bind the subject's before/after hash and
+size, source commit, candidate manifest, protecting stub, scanner/tool/engine/
+definitions identity, raw-output hash, and a completed clean zero-detection
+result. Provider authentication remains mandatory; a receipt is not trusted
+merely because it declares a clean verdict. Receipt parsing is limited to
+64 KiB of duplicate-free, finite-number JSON and raw output to 16 MiB of
+nonempty meaningful bytes. These are per-file validation limits, not a total
+input-directory snapshot size limit.
+
+Lethe's freshness policy requires canonical UTC timestamps at second precision.
+Definitions must not be future-dated and must be at most 24 hours old at scan
+completion. Defender's before observation, scan start, scan completion, after
+observation, and collection are ordered. The before-to-start,
+completion-to-after, and after-to-collection gaps are each at most five minutes;
+scan duration itself is not limited to five minutes. An independent scanner
+must collect within five minutes of completion. Collection must fall within
+24 hours before signed release issuance, with at most five minutes of forward
+clock skew. These windows are Lethe policy, not a claim about Microsoft defaults.
+
+The signed production release **payload** also uses schema **2** and includes
+`issued_at_utc`. The outer release envelope, provider envelopes, external
+manifest, and per-run scanner receipts remain schema **1**. Legacy scanner
+documents and release payloads are rejected rather than silently promoted.
+Final verification repeats all receipt checks using the signed issuance before
+publication; later installed-release verification uses that same issuance, not
+the current date, so valid historical evidence does not expire merely with age.
+Issuance more than five minutes ahead of the verifier's clock is rejected.
 
 `packer.external_evidence_phase_b` is the evidence-only v2 preparation boundary.
 It snapshots already-built candidate and EXE/DLL material once, requires an
@@ -248,11 +536,15 @@ also bind `dvm_rolling=true`, `dvm_roll_poison=false`, and
 `dvm_paged_runtime=true`. Conflicting or omitted
 values invalidate the candidate. Rolling support serves internal VM programs,
 while selected-function virtualization continues to use authenticated paging.
-The candidate-bound native runtime record must name the frozen list of fourteen
-node IDs spanning hardening stress, selected-function virtualization E2E,
-plain and shuffled-rolling STORE128 atomic-fault checks, and XFG preflight. Its
-terminal pytest summary must report exactly fourteen passes
-with no other outcome against the exact candidate hash; the EXE E2E pair must
+The candidate-bound native runtime record must name the exact
+`REQUIRED_NATIVE_RUNTIME_NODE_IDS` inventory in `tools/promote_stub.py`, spanning hardening stress, selected-function virtualization E2E,
+plain and shuffled-rolling STORE128 atomic-fault checks, captured frame calls
+and unwind recovery, XFG preflight, and post-startup EXE exports (one positive plus five directory/snapshot mutations).
+The count-zero mutation may be rejected by Windows before the stub executes;
+it is not proof that the stub's own verifier ran. The optional early-attach
+characterization is excluded and does not establish support. The mandatory
+terminal pytest summary must report exactly the derived
+`REQUIRED_NATIVE_RUNTIME_PASS_COUNT` passes with no other outcome against the exact candidate hash; the EXE E2E pair must
 execute paged-v1 output in eager and memory-guard modes, and the DLL E2E node
 must execute a source-bound schema-v3 selection with a canonical padded suffix.
 Release replay repeats that same command against the byte-identical rebuilt stub.
@@ -270,7 +562,36 @@ requires bounded WIN_CERTIFICATE tables rather than accepting boolean claims.
 Publication is an atomic new-directory swap. Verification replays the all-scope
 production gate from the bundled release matrix and native evidence.
 
+Publishing that verified bundle into `stub/prebuilt` must retain both its
+candidate `evidence/` files and its `release-evidence/` files, not only the DLL
+and two manifests. The source-tree release check permits only the exact
+candidate backing paths listed by the revalidated candidate manifest whose hash
+matches the signed release payload. An unlisted file under `evidence/` is not
+authorized merely because it shares that directory prefix. Missing or modified
+candidate records still fail verification; unrelated source changes after
+attestation remain forbidden.
+
 ## 7. Release record
+
+### GUI build artifact acceptance
+
+Use a previously nonexistent `-OutputDir` for each `gui/build_gui.ps1` run.
+The build recipe refuses existing directories before starting Nuitka, preserving
+old binaries and standalone dependency trees rather than accepting stale output
+or letting the compiler clean a previous distribution. A failed build retains
+its fresh directory for diagnosis; the next attempt needs another directory.
+
+Successful compilation must produce `Lethe.exe` for onefile mode or
+`app.dist/Lethe.exe` for `-NoOnefile`. The recipe binds the output directory's
+filesystem identity, rejects linked output paths and hardlinked executables,
+and structurally checks a bounded (at most 512 MiB) AMD64 PE32+ Windows GUI EXE
+before reporting its exact size and SHA-256. Missing, malformed, wrong-kind,
+or wrong-architecture outputs fail even if the compiler returns zero.
+These checks are not runtime acceptance, a complete standalone dependency audit,
+or production release authorization. Test the actual compiled GUI and its
+packing workflow with the approved complete release bundle before distribution.
+`-SkipStubCheck` with a missing stub remains a UI-only build and supplies no
+packing or release evidence.
 
 Record source commit, lockfile hash, toolchain versions, shuffle seed, native
 manifest, unsigned and signed artifact hashes, signing identity/timestamp,

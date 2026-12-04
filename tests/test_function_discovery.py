@@ -94,32 +94,72 @@ def test_exact_runtime_candidates_report_lift_rejection_and_handler_flags():
     assert all(item.indirect_target_closure_proven is False for item in report.candidates)
 
 
-def test_xmm_memory_transfer_coverage_reports_exact_liftability() -> None:
+def test_three_byte_runtime_extent_rejects_before_decode_or_lift() -> None:
+    """A PDATA-backed 33 C0 C3 leaf cannot host the required entry patch."""
+    report = discovery.discover_functions(
+        _parsed([(0x1000, b"\x33\xC0\xC3", 0)]), exports=()
+    )
+    candidate, = report.candidates
+
+    assert candidate.extent_kind == "runtime_function"
+    assert candidate.exact_extent is True
+    assert candidate.size == 3
+    assert candidate.liftable is False
+    assert candidate.rejection_reason == (
+        "function is too small for a five-byte near-JMP entry patch"
+    )
+    assert candidate.first_unsupported_instruction is None
+    assert candidate.rip_relative_references == ()
+
+
+def test_xmm_memory_and_logical_coverage_reports_exact_liftability() -> None:
     supported = (
         _asm("movd xmm0, dword ptr [rcx]; movd eax, xmm0; ret", 0x1300),
         _asm("movq xmm1, qword ptr [rcx]; movq rax, xmm1; ret", 0x1400),
         _asm("movups xmm2, xmmword ptr [rcx]; movups xmmword ptr [rdx], xmm2; ret", 0x1500),
         _asm("movdqu xmm3, xmmword ptr [rcx]; movdqu xmmword ptr [rdx], xmm3; ret", 0x1600),
+        _asm("movaps xmm4, xmmword ptr [rcx]; movaps xmmword ptr [rdx], xmm4; ret", 0x1700),
+        _asm("movdqa xmm5, xmmword ptr [rcx]; movdqa xmmword ptr [rdx], xmm5; ret", 0x1800),
+        _asm("pxor xmm6, xmmword ptr [rcx]; ret", 0x1900),
+        _asm("xorps xmm7, xmmword ptr [rcx]; nop; ret", 0x1A00),
+        _asm("xorpd xmm8, xmmword ptr [rcx]; ret", 0x1B00),
+        _asm("pand xmm9, xmmword ptr [rcx]; ret", 0x1C00),
+        _asm("pandn xmm10, xmmword ptr [rcx]; ret", 0x1D00),
+        _asm("por xmm11, xmmword ptr [rcx]; ret", 0x1E00),
+        _asm("movss xmm12, dword ptr [rcx]; nop; ret", 0x1F00),
+        _asm("movsd xmm13, qword ptr [rcx]; nop; ret", 0x2000),
     )
-    aligned = _asm("movaps xmm0, xmmword ptr [rcx]; nop; ret", 0x1700)
+    unsupported = _asm("addps xmm0, xmmword ptr [rcx]; nop; ret", 0x2100)
     parsed = _parsed([
         (0x1300, supported[0], 0),
         (0x1400, supported[1], 0),
         (0x1500, supported[2], 0),
         (0x1600, supported[3], 0),
-        (0x1700, aligned, 0),
+        (0x1700, supported[4], 0),
+        (0x1800, supported[5], 0),
+        (0x1900, supported[6], 0),
+        (0x1A00, supported[7], 0),
+        (0x1B00, supported[8], 0),
+        (0x1C00, supported[9], 0),
+        (0x1D00, supported[10], 0),
+        (0x1E00, supported[11], 0),
+        (0x1F00, supported[12], 0),
+        (0x2000, supported[13], 0),
+        (0x2100, unsupported, 0),
     ])
 
     report = discovery.discover_functions(parsed, exports=())
 
     assert [candidate.liftable for candidate in report.candidates] == [
-        True, True, True, True, False
+        True, True, True, True, True, True, True, True, True, True, True,
+        True, True, True, False,
     ]
     assert all(
         candidate.rejection_reason is None
-        for candidate in report.candidates[:4]
+        for candidate in report.candidates[:14]
     )
-    assert "alignment/fault parity" in report.candidates[4].rejection_reason
+    assert "addps" in report.candidates[14].rejection_reason
+    assert "mnemonic" in report.candidates[14].rejection_reason
 
 
 def test_export_without_pdata_is_bounded_plain_ret_heuristic():
@@ -244,7 +284,8 @@ def test_json_table_and_starter_selection_are_deterministic():
     encoded = json.loads(report.to_json())
     assert encoded["schema"] == discovery.REPORT_SCHEMA
     assert encoded["version"] == discovery.REPORT_VERSION
-    assert "executable_coverage_gaps" in encoded["candidates"][0]
+    reference = encoded["candidates"][0]["executable_coverage_gap_set"]
+    assert reference in encoded["coverage_gap_sets"]
     selection = report.starter_selection_manifest()
     assert selection["schema"] == discovery.SELECTION_SCHEMA
     assert selection["functions"] == [
@@ -253,6 +294,120 @@ def test_json_table_and_starter_selection_are_deterministic():
     table = discovery.render_table(report)
     assert "RVA" in table and "sub_00001000" in table
     assert "indirect closure: unproven" in table
+
+
+@pytest.mark.parametrize("source,reason", [
+    ("sub rsp,0x210; xor eax,eax; add rsp,0x210; ret", "source stack depth"),
+    ("mov rbp,rsp; mov rax,[rbp-0x220]; ret", "exceeds 512-byte window"),
+    ("mov r11,rsp; mov rax,[r11+rcx*8]; ret", "unbounded source stack"),
+    ("mov rbp,rsp; mov rax,[ebp]; ret", "memory base is not a supported 64-bit GPR"),
+    ("sub rsp,rcx; mov eax,1; ret", "dynamic source stack pointer"),
+    ("sub rsp,0x28; mov eax,1; ret", "unbalanced top-level RET"),
+    ("again: sub rsp,0x10; test ecx,ecx; jnz again; add rsp,0x10; ret", "unbalanced top-level RET"),
+])
+def test_materialized_stack_preflight_rejects_unbuildable_starter_candidates(source, reason):
+    """Discovery must replay the planner's exact bounded stack proof."""
+    code = _asm(source, 0x1000)
+    report = discovery.discover_functions(_parsed([(0x1000, code, 0)]), exports=())
+    item = report.candidates[0]
+    assert item.liftable is False
+    assert reason in item.rejection_reason
+    assert report.starter_selection_manifest()["functions"] == []
+    assert json.loads(report.to_json())["candidates"][0]["liftable"] is False
+    assert item.rejection_reason in discovery.render_table(report)
+
+
+def test_materialized_stack_preflight_rejects_native_pointer_escape_at_call():
+    caller = _asm(
+        "sub rsp,0x28; lea rcx,[rsp+0x20]; call 0x1200; add rsp,0x28; ret", 0x1000)
+    callee = _asm("mov rax,rcx; add rax,1; ret", 0x1200)
+    report = discovery.discover_functions(
+        _parsed([(0x1000, caller, 0), (0x1200, callee, 0)]), exports=())
+    item = report.candidates[0]
+    assert item.liftable is False
+    # A retained PDATA target now rejects before a narrower pointer-escape
+    # preflight can run; the original input remains an explicit negative.
+    assert "retained PDATA native CALL lacks physical return-slot" in item.rejection_reason
+    assert item.first_unsupported_instruction is not None
+    assert "call" in item.first_unsupported_instruction.text
+    assert {row["rva"] for row in report.starter_selection_manifest()["functions"]} == {0x1200}
+
+
+@pytest.mark.parametrize("source", [
+    "sub rsp,0x28; lea r10,[rsp+8]; lea r11,[rsp+0x10]; "
+    "test ecx,ecx; cmovns r10,r11; mov rax,[r10]; add rsp,0x28; ret",
+    "sub rsp,0x28; lea r10,[rsp+8]; lea r11,[rsp+0x10]; mov [rsp+0x18],r11; "
+    "test ecx,ecx; cmovns r10,qword ptr [rsp+0x18]; "
+    "mov rax,[r10]; add rsp,0x28; ret",
+])
+def test_conditional_stack_aliases_are_selectable_after_both_outcomes_are_proven(source):
+    code = _asm(source, 0x1000)
+    report = discovery.discover_functions(_parsed([(0x1000, code, 0)]), exports=())
+    assert report.candidates[0].liftable is True
+    assert report.candidates[0].rejection_reason is None
+    assert report.starter_selection_manifest()["functions"] == [
+        {"name": "sub_00001000", "rva": 0x1000, "size": len(code)}]
+
+
+@pytest.mark.parametrize("setup", [
+    "mov r10,rsp; lea r11,[rsp-8]",
+    "lea r10,[rsp-8]; mov r11,rsp",
+])
+def test_conditional_stack_aliases_do_not_admit_either_out_of_window_outcome(setup):
+    code = _asm(setup + "; cmovns r10,r11; mov rax,[r10-0x1F9]; ret", 0x1000)
+    report = discovery.discover_functions(_parsed([(0x1000, code, 0)]), exports=())
+    assert report.candidates[0].liftable is False
+    assert "exceeds 512-byte window" in report.candidates[0].rejection_reason
+    assert report.starter_selection_manifest()["functions"] == []
+
+
+@pytest.mark.parametrize("source", [
+    "cvtdq2pd xmm15,xmm15; ret",
+    "cvtdq2pd xmm15,qword ptr [rcx]; ret",
+])
+def test_exact_int32_double_conversion_is_selectable_without_rounded_fp_admission(source):
+    code = _asm(source, 0x1000)
+    report = discovery.discover_functions(_parsed([(0x1000, code, 0)]), exports=())
+    assert report.candidates[0].liftable is True
+    assert report.candidates[0].rejection_reason is None
+    assert report.starter_selection_manifest()["functions"] == [
+        {"name": "sub_00001000", "rva": 0x1000, "size": len(code)}]
+
+
+@pytest.mark.parametrize("source", [
+    "sub rsp,0x28; lea r11,[rsp+0x20]; mov [r11],rcx; mov rax,[r11]; add rsp,0x28; ret",
+    "push rbp; mov rbp,rsp; sub rsp,0x30; mov [rbp-8],rdx; mov rax,[rbp-8]; leave; ret",
+    "push rbp; mov rbp,rsp; sub rsp,0x30; lea r10,[rsp+0x20]; mov [rsp],r10; "
+    "mov r11,[rsp]; mov [r11],rcx; mov rax,[r11]; mov rsp,rbp; pop rbp; ret",
+])
+def test_materialized_stack_preflight_keeps_bounded_aliases_and_frames_selectable(source):
+    code = _asm(source, 0x1000)
+    report = discovery.discover_functions(_parsed([(0x1000, code, 0)]), exports=())
+    assert report.candidates[0].liftable is True
+    assert report.candidates[0].rejection_reason is None
+    assert report.starter_selection_manifest()["functions"] == [
+        {"name": "sub_00001000", "rva": 0x1000, "size": len(code)}]
+
+
+def test_materialized_stack_preflight_uses_canonical_body_not_padding_suffix():
+    body = _asm("sub rsp,0x28; mov [rsp+0x20],rcx; add rsp,0x28; ret", 0x1000)
+    report = discovery.discover_functions(
+        _parsed([(0x1000, body + b"\xcc" * 16, 0)]), exports=())
+    item = report.candidates[0]
+    assert item.liftable is True and item.body_size == len(body)
+    assert item.size == len(body) + 16
+
+
+def test_materialized_stack_preflight_bounded_native_caller_preserves_incoming_pointer():
+    caller = _asm("sub rsp,0x28; call 0x1200; add rsp,0x28; ret", 0x1000)
+    callee = _asm("mov rax,[rcx]; add rax,1; ret", 0x1200)
+    report = discovery.discover_functions(
+        _parsed([(0x1000, caller, 0), (0x1200, callee, 0)]), exports=())
+    caller_status, callee_status = report.candidates
+    assert caller_status.liftable is False
+    assert "retained PDATA native CALL lacks physical return-slot" in caller_status.rejection_reason
+    assert callee_status.liftable is True
+    assert {row["rva"] for row in report.starter_selection_manifest()["functions"]} == {0x1200}
 
 
 def test_candidate_overlap_and_export_aliases_fail_closed():
