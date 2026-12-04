@@ -326,10 +326,10 @@ class RefVM:
                 continue
             elif m == 'call_import':
                 # Mirrors daedalus_vm.c DVM_CALL_IMPORT: operand = argument
-                # window in qwords (4..256); pops return VA (TOS) then target.
+                # window in qwords (4..512); pops return VA (TOS) then target.
                 if self.callout is None:
                     raise NativeOpUnsupported(m)
-                if not 4 <= operand <= 256:
+                if not 4 <= operand <= 512:
                     raise DaedalusError("call_import window out of range")
                 return_va = self._pop()
                 target = self._pop()

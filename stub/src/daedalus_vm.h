@@ -111,8 +111,8 @@ extern "C" {
  * as the callee's home space + stack arguments. XMM0-XMM5 (the Win64 volatile
  * vector argument/return registers, never touched by lifted code) are carried
  * in the context so values pass through the VM to and from native callees. */
-#define DVM_X64_GUEST_STACK_BYTES 2048u
-#define DVM_X64_CALLOUT_WINDOW_QWORDS 256u
+#define DVM_X64_GUEST_STACK_BYTES 4096u
+#define DVM_X64_CALLOUT_WINDOW_QWORDS 512u
 #define DVM_X64_XMM_QWORDS 12u
 
 typedef struct DaedalusX64Context {
@@ -142,15 +142,15 @@ typedef struct DaedalusX64Callout {
     uint64_t target;                   /* +136 callee VA                        */
     uint64_t return_va;                /* +144 original return-site VA (unwind) */
     uint64_t unwind_rsp;               /* +152 guest RSP at the CALL (unwind)   */
-    uint64_t window_bytes;             /* +160 guest argument window, 32..2048  */
+    uint64_t window_bytes;             /* +160 guest argument window, 32..4096  */
     uint64_t xmm[DVM_X64_XMM_QWORDS];  /* +168 in/out XMM0..XMM5               */
     uint64_t vm_state;                 /* +264 owning DaedalusVM (unwind wipe)  */
 } DaedalusX64Callout;
 
 #define DVM_X64_CALLOUT_SIZE 272u
 /* Offsets inside the MASM frames read by the language handlers. */
-#define DVM_X64_CALLOUT_FRAME_PTR_OFFSET 4160u   /* callout: CO_FRAME_PTR    */
-#define DVM_X64_CALLOUT_COPY_BYTES       4096u   /* callout: CO_OUT..CO_SAVE */
+#define DVM_X64_CALLOUT_FRAME_PTR_OFFSET 8256u   /* callout: CO_FRAME_PTR    */
+#define DVM_X64_CALLOUT_COPY_BYTES       8192u   /* callout: CO_OUT..CO_SAVE */
 #define DVM_X64_GUARD_CONTEXT_OFFSET     40u     /* run_guarded: context ptr */
 
 /* Language handlers named by the MASM unwind data (C implementations behind

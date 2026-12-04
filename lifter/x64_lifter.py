@@ -130,7 +130,7 @@ class LiftUnsupported(Exception):
 #: the common bridge reserves the rest and keeps its frame, its unwind machine
 #: frame and the interpreter strictly below. A function whose proven stack use
 #: exceeds this bound is rejected whole.
-GUEST_STACK_BYTES = 0x800
+GUEST_STACK_BYTES = 0x1000
 #: Upper bound for one native call-out's copied argument window (qwords).
 CALLOUT_WINDOW_MAX_QWORDS = GUEST_STACK_BYTES // 8
 #: Minimum call-out window: the callee's 32-byte Win64 home space.

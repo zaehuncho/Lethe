@@ -8,7 +8,7 @@
 ; the guest stack reservation the common bridge keeps above the interpreter.
 ;
 ; Contract (mirrored by lifter/oracle.py UnicornCallout):
-;   * window_bytes (32..2048) are copied from the guest RSP into this frame as
+;   * window_bytes (32..4096) are copied from the guest RSP into this frame as
 ;     the callee's home space + stack arguments, and snapshotted;
 ;   * XMM0-XMM5, the guest's CF/PF/ZF/SF/OF (other RFLAGS bits stay live) and
 ;     every guest GPR except RSP are loaded, then the target is CALLed with
@@ -33,7 +33,7 @@ PUBLIC daedalus_x64_callout
 PUBLIC daedalus_x64_callout_handler
 EXTERN dvm_x64_callout_handler_impl:PROC
 
-CALLOUT_WINDOW_BYTES  EQU 2048
+CALLOUT_WINDOW_BYTES  EQU 4096
 
 F_GPR           EQU 0
 F_RFLAGS        EQU 128
@@ -74,6 +74,7 @@ daedalus_x64_callout PROC FRAME:daedalus_x64_callout_handler
     ; allocate. The unwind codes take effect only after the allocation, so a
     ; stack walk never sees a half-built machine frame.
     test    QWORD PTR [rsp - 1000h], rsp
+    test    QWORD PTR [rsp - 2000h], rsp
     test    QWORD PTR [rsp - CO_TOTAL], rsp
     mov     [rsp - CO_TOTAL + CO_FRAME_PTR], rcx
     mov     rax, [rcx + F_TARGET]
@@ -215,10 +216,10 @@ co_scrub_done:
     ret
 daedalus_x64_callout ENDP
 
-IF CO_FRAME_PTR NE 4160
+IF CO_FRAME_PTR NE 8256
     .ERR <CO_FRAME_PTR must match DVM_X64_CALLOUT_FRAME_PTR_OFFSET>
 ENDIF
-IF CO_SAVE NE 4096
+IF CO_SAVE NE 8192
     .ERR <CO_OUT..CO_SAVE must match DVM_X64_CALLOUT_COPY_BYTES>
 ENDIF
 

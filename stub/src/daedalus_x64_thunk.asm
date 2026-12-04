@@ -65,7 +65,7 @@ PUBLIC daedalus_x64_bridge_handler
 DVM_DESCRIPTOR_VERSION_PLAIN EQU 3
 DVM_DESCRIPTOR_VERSION_PAGED EQU 4
 
-DVM_X64_GUEST_STACK_BYTES EQU 2048
+DVM_X64_GUEST_STACK_BYTES EQU 4096
 SHIM_BYTES          EQU 48
 GUEST_RESERVE       EQU DVM_X64_GUEST_STACK_BYTES - SHIM_BYTES
 
@@ -116,8 +116,8 @@ FRAME_SIZE          EQU PRIVATE_SIZE + GUEST_RESERVE
 IF (FRAME_SIZE MOD 16) NE 8
     .ERR <daedalus_x64_enter_common frame breaks Win64 call alignment>
 ENDIF
-IF FRAME_SIZE GE 4096
-    .ERR <daedalus_x64_enter_common frame needs more than one stack probe>
+IF FRAME_SIZE GE 8192
+    .ERR <daedalus_x64_enter_common frame needs more than two stack probes>
 ENDIF
 IF MACHFRAME NE U_RBX + 64
     .ERR <unwind slots must precede the machine frame (DVM_X64_UNWIND_SLOT_COUNT)>
@@ -141,10 +141,11 @@ GUARD_CONTEXT       EQU 40              ; == DVM_X64_GUARD_CONTEXT_OFFSET
 ; The pad is a NOP on pre-Tiger-Lake / pre-Zen-3 silicon.
 daedalus_x64_enter_common PROC FRAME
     endbr64
-    ; Commit the frame's page (the frame is below one page), then build the
+    ; Commit the frame's pages (ordered, read-only probes), then build the
     ; unwind-visible block below RSP before allocating it: the unwind codes
     ; apply only after the allocation and must always find a complete block.
     ; Flags are free here; the shim already saved the caller's RFLAGS.
+    test    QWORD PTR [rsp - 1000h], rsp
     test    QWORD PTR [rsp - FRAME_SIZE], rsp
     mov     [rsp - FRAME_SIZE + U_RBX], rbx
     mov     [rsp - FRAME_SIZE + U_RBP], rbp

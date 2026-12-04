@@ -206,6 +206,22 @@ def test_deep_frame_window_covers_the_whole_guest_frame() -> None:
     assert site.window_qwords == (0x200 + 8) // 8
 
 
+def test_frame_beyond_former_reservation_lifts_and_calls_natively() -> None:
+    """Frames in the 0x800..0x1000 headroom (107 functions on the production
+    target) fit the expanded bridge reservation, and their call-out windows
+    exceed the former 256-qword bound."""
+    result = _check(
+        "push rbp; mov rbp, rsp; sub rsp, 0xF00; "
+        "mov qword ptr [rsp+0x20], 1; mov qword ptr [rsp+0x48], 9; "
+        f"lea rcx, [rbp-8]; call {_f(F1_RVA)}; mov rax, [rbp-8]; "
+        "leave; ret",
+        {F1_RVA: "mov rax, [rsp+0x28]; add rax, [rsp+0x50]; mov [rcx], rax; ret"},
+    )
+    (site,) = result["analysis"].external_calls
+    assert site.window_qwords == (0xF00 + 8) // 8
+    assert site.window_qwords > 256
+
+
 # ---------------------------------------------------------------------------
 # Fault padding and fail-closed shapes
 # ---------------------------------------------------------------------------
@@ -240,10 +256,10 @@ def test_int3_after_noreturn_call_lifts_to_fail_fast_halt() -> None:
         ("sub rsp, 0x28; int3; add rsp, 0x28; ret", "not no-return call padding"),
         (f"call {hex(IMAGE + F1_RVA)}; ret", "16-byte alignment"),
         ("push rax; ret", "unbalanced stack frame"),
-        ("sub rsp, 0x900; add rsp, 0x900; ret", "native bridge reservation"),
+        ("sub rsp, 0x1100; add rsp, 0x1100; ret", "native bridge reservation"),
         ("mov rsp, rax; ret", "untracked stack-pointer write"),
         ("and rsp, -16; ret", "untracked stack-pointer write"),
-        ("mov rax, [rsp-0x810]; ret", "native bridge reservation"),
+        ("mov rax, [rsp-0x1010]; ret", "native bridge reservation"),
         ("pop rax; push rax; ret", "rises above the entry RSP"),
         ("push rbp; mov rbp, rax; mov rsp, rbp; pop rbp; ret",
          "untracked frame pointer"),
@@ -268,13 +284,13 @@ def test_window_bound_matches_runtime_constants() -> None:
     thunk = (ROOT / "stub/src/daedalus_x64_thunk.asm").read_text(encoding="utf-8")
     callout = (ROOT / "stub/src/daedalus_x64_callout.asm").read_text(encoding="utf-8")
     ref = (ROOT / "daedalus/daedalus_ref.py").read_text(encoding="utf-8")
-    assert lifter.GUEST_STACK_BYTES == 0x800
-    assert lifter.CALLOUT_WINDOW_MAX_QWORDS == 256
-    assert "#define DVM_X64_GUEST_STACK_BYTES 2048u" in header
-    assert "#define DVM_X64_CALLOUT_WINDOW_QWORDS 256u" in header
-    assert "DVM_X64_GUEST_STACK_BYTES EQU 2048" in thunk
-    assert "CALLOUT_WINDOW_BYTES  EQU 2048" in callout
-    assert "4 <= operand <= 256" in ref
+    assert lifter.GUEST_STACK_BYTES == 0x1000
+    assert lifter.CALLOUT_WINDOW_MAX_QWORDS == 512
+    assert "#define DVM_X64_GUEST_STACK_BYTES 4096u" in header
+    assert "#define DVM_X64_CALLOUT_WINDOW_QWORDS 512u" in header
+    assert "DVM_X64_GUEST_STACK_BYTES EQU 4096" in thunk
+    assert "CALLOUT_WINDOW_BYTES  EQU 4096" in callout
+    assert "4 <= operand <= 512" in ref
     # The stub must link the real call-out; without it the /alternatename
     # fallback would make every DVM_CALL_IMPORT fault.
     cmake = (ROOT / "stub/CMakeLists.txt").read_text(encoding="utf-8")
