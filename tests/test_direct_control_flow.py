@@ -112,6 +112,61 @@ def test_selected_function_range_rejects_cross_function_fragment_overlap() -> No
         flow._normalize_selected([first, second])
 
 
+def _multi_spec(name: str, fragments: list[tuple[int, bytes]]):
+    ranges = tuple((rva, len(raw)) for rva, raw in fragments)
+    return SimpleNamespace(
+        name=name,
+        rva=fragments[0][0],
+        size=len(fragments[0][1]),
+        ranges=ranges,
+    )
+
+
+def test_cross_fragment_direct_jump_inside_one_selection_is_internal() -> None:
+    primary_rva = 0x1000
+    cold_rva = 0x2000
+    primary = _asm(f"mov eax, 1; jmp 0x{cold_rva:X}", primary_rva)
+    cold = _asm("add eax, 2; ret", cold_rva)
+    parsed = _parsed([(primary_rva, primary), (cold_rva, cold)])
+    spec = _multi_spec("chain", [(primary_rva, primary), (cold_rva, cold)])
+
+    proof = flow.analyze_direct_control_flow(parsed, [spec], production=False)
+
+    flow_info = proof.selected_flows[0]
+    assert cold_rva in flow_info.reachable_instruction_rvas
+    assert not proof.direct_transfers[0].target_is_selected_entry
+    assert proof.direct_transfers[0].target_selected_name == "chain"
+
+
+def test_adjacent_fragment_fallthrough_inside_one_selection_is_internal() -> None:
+    primary_rva = 0x1000
+    primary = _asm("mov eax, 5", primary_rva)
+    cold_rva = primary_rva + len(primary)
+    cold = _asm("add eax, 2; ret", cold_rva)
+    parsed = _parsed([(primary_rva, primary), (cold_rva, cold)])
+    spec = _multi_spec("chain", [(primary_rva, primary), (cold_rva, cold)])
+
+    proof = flow.analyze_direct_control_flow(parsed, [spec], production=False)
+
+    assert cold_rva in proof.selected_flows[0].reachable_instruction_rvas
+
+
+def test_external_edge_into_fragment_entry_is_still_an_interior_entry() -> None:
+    source_rva = 0x3000
+    primary_rva = 0x1000
+    cold_rva = 0x2000
+    primary = _asm("mov eax, 1; ret", primary_rva)
+    cold = _asm("add eax, 2; ret", cold_rva)
+    source = _asm(f"call 0x{cold_rva:X}; ret", source_rva)
+    parsed = _parsed([
+        (primary_rva, primary), (cold_rva, cold), (source_rva, source),
+    ])
+    spec = _multi_spec("chain", [(primary_rva, primary), (cold_rva, cold)])
+
+    with pytest.raises(flow.DirectControlFlowError, match="enters selected.*interior"):
+        flow.analyze_direct_control_flow(parsed, [spec], production=False)
+
+
 def test_external_call_into_selected_interior_is_rejected() -> None:
     source_rva = 0x1000
     selected_rva = 0x1100

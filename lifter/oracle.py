@@ -100,9 +100,9 @@ def run_unicorn_xmm(code: bytes, init=None, xmm_init=None, mem=None,
 
 def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
                   lift_base=BASE, image_base=0, *, optimize_flags=True,
-                  gs_base=0):
+                  gs_base=0, ranges=None):
     blob = daedalus_asm.assemble(L.lift_function(
-        code, base=lift_base, optimize_flags=optimize_flags))
+        code, base=lift_base, optimize_flags=optimize_flags, ranges=ranges))
     ds = struct.unpack_from("<H", blob, 0)[0]
     data, prog = blob[2:2 + ds], blob[2 + ds:]
     vm = RefVM(prog, data, args=[],
@@ -256,6 +256,78 @@ def check_function(code: bytes, init=None,
         assert uf[flag] == df[flag], (
             f"flag {flag} mismatch: unicorn={uf[flag]} daedalus={df[flag]}"
         )
+    assert um == dm, f"stack mismatch:\n  unicorn ={um.hex()}\n  daedalus={dm.hex()}"
+    return (ur, uf), (dr, df)
+
+
+def check_function_fragments(
+        fragments, entry_rva: int, init=None,
+        flags=("CF", "PF", "ZF", "SF", "OF"), *,
+        runtime_image_base=0x140000000):
+    """Differential-check one logical function split into disjoint fragments.
+
+    ``fragments`` is a sorted sequence of ``(RVA, bytes)`` pairs. Unicorn maps
+    each fragment at its own image RVA, while the lifter receives their bytes
+    concatenated in sorted order plus the matching range layout. GPRs, flags,
+    and the backing stack must match after one balanced outer RET.
+    """
+    fragments = tuple(fragments)
+    if not fragments or any(len(blob) == 0 for _rva, blob in fragments):
+        raise ValueError("fragments must be nonempty")
+    ranges = tuple((rva, len(blob)) for rva, blob in fragments)
+    if ranges != tuple(sorted(ranges)):
+        raise ValueError("fragments must be sorted by RVA")
+    for previous, current in zip(ranges, ranges[1:]):
+        if current[0] < previous[0] + previous[1]:
+            raise ValueError("fragments overlap")
+    if entry_rva not in {rva for rva, _size in ranges}:
+        raise ValueError("entry_rva must start one fragment")
+
+    init = list(init) if init is not None else _default_init()
+    entry_rsp = init[L.GPR_NAMES.index("rsp")] & MASK64
+    stack_base = STACK - 0x1000
+    stack = bytearray(0x2000)
+    if not stack_base <= entry_rsp <= stack_base + len(stack) - 8:
+        raise ValueError("function oracle requires RSP inside its mapped stack")
+    max_end = max(rva + len(blob) for rva, blob in fragments)
+    entry_va = (runtime_image_base + entry_rva) & MASK64
+    sentinel = (runtime_image_base + max_end) & MASK64
+    struct.pack_into("<Q", stack, entry_rsp - stack_base, sentinel)
+
+    mu = Uc(UC_ARCH_X86, UC_MODE_64)
+    mapped = set()
+    for rva, blob in fragments:
+        va = runtime_image_base + rva
+        _map_span(mu, va, va + len(blob), mapped)
+    _map_span(mu, stack_base, stack_base + len(stack), mapped)
+    for rva, blob in fragments:
+        mu.mem_write(runtime_image_base + rva, bytes(blob))
+    mu.mem_write(stack_base, bytes(stack))
+    mu.reg_write(UC_X86_REG_EFLAGS, 0x2)
+    for reg, value in zip(_UC_REGS, init):
+        mu.reg_write(reg, value & MASK64)
+    mu.emu_start(entry_va, sentinel)
+    ur = [mu.reg_read(reg) & MASK64 for reg in _UC_REGS]
+    if ur[L.GPR_NAMES.index("rsp")] != entry_rsp + 8:
+        raise AssertionError("x64 function did not return with one balanced outer RET")
+    ur[L.GPR_NAMES.index("rsp")] = entry_rsp
+    ef = mu.reg_read(UC_X86_REG_EFLAGS)
+    uf = {name: (ef >> bit) & 1 for name, bit in FLAG_BIT.items()}
+    um = bytes(mu.mem_read(stack_base, len(stack)))
+
+    code = b"".join(bytes(blob) for _rva, blob in fragments)
+    dr, df, dm = run_daedalus(
+        code, init, stack, stack_base,
+        lift_base=entry_rva, image_base=runtime_image_base,
+        ranges=ranges,
+    )
+    for index in range(16):
+        assert ur[index] == dr[index], (
+            f"reg {L.GPR_NAMES[index]} mismatch: unicorn=0x{ur[index]:016X} "
+            f"daedalus=0x{dr[index]:016X}")
+    for flag in flags:
+        assert uf[flag] == df[flag], (
+            f"flag {flag} mismatch: unicorn={uf[flag]} daedalus={df[flag]}")
     assert um == dm, f"stack mismatch:\n  unicorn ={um.hex()}\n  daedalus={dm.hex()}"
     return (ur, uf), (dr, df)
 

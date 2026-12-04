@@ -446,7 +446,30 @@ def _writes_full_register(instruction: Any, register: Any) -> bool:
     )
 
 
-def _recognize_jump_table(run: Sequence[Any], code: bytes, begin: int, end: int):
+def _jump_table_blob_ranges(
+        code: bytes, begin: int,
+        range_blobs: Sequence[tuple[int, int, bytes]] | None,
+) -> tuple[tuple[int, int, bytes], ...]:
+    if range_blobs is None:
+        return ((begin, begin + len(code), code),)
+    return tuple(range_blobs)
+
+
+def _read_blob_range(
+        ranges: Sequence[tuple[int, int, bytes]], rva: int, size: int) -> bytes | None:
+    for begin, end, blob in ranges:
+        if begin <= rva and rva + size <= end:
+            return blob[rva - begin:rva - begin + size]
+    return None
+
+
+def _in_blob_ranges(ranges: Sequence[tuple[int, int, bytes]], rva: int) -> bool:
+    return any(begin <= rva < end for begin, end, _blob in ranges)
+
+
+def _recognize_jump_table(
+        run: Sequence[Any], code: bytes, begin: int, end: int, *,
+        range_blobs: Sequence[tuple[int, int, bytes]] | None = None):
     """Match an MSVC x64 dense switch dispatch ending at ``run[-1]``:
 
         cmp   idx, N                    ; ja/jae default (proves the bound)
@@ -463,6 +486,7 @@ def _recognize_jump_table(run: Sequence[Any], code: bytes, begin: int, end: int)
     runtime function. A byte index table bounds the dword table by its largest
     entry.
     """
+    blob_ranges = _jump_table_blob_ranges(code, begin, range_blobs)
     jump = run[-1]
     dispatch = RegisterExt.full_register(jump.op_register(0))
     position = len(run) - 2
@@ -492,7 +516,7 @@ def _recognize_jump_table(run: Sequence[Any], code: bytes, begin: int, end: int)
                     and item.memory_index != Register.NONE
                     and item.memory_index_scale == 4
                     and item.segment_prefix == Register.NONE
-                    and begin <= item.memory_displacement < end):
+                    and _in_blob_ranges(blob_ranges, item.memory_displacement)):
                 load_position = position
             break
         if _writes_full_register(item, add_base):
@@ -539,7 +563,7 @@ def _recognize_jump_table(run: Sequence[Any], code: bytes, begin: int, end: int)
                     and item.memory_index != Register.NONE
                     and item.memory_index_scale == 1
                     and item.segment_prefix == Register.NONE
-                    and begin <= item.memory_displacement < end):
+                    and _in_blob_ranges(blob_ranges, item.memory_displacement)):
                 if base_set:
                     # Walking backward, the base `lea` must come later: it has
                     # to precede this byte-table read in program order.
@@ -554,25 +578,27 @@ def _recognize_jump_table(run: Sequence[Any], code: bytes, begin: int, end: int)
         return None
     regions = []
     if byte_table is not None:
-        if byte_table + bound > end:
+        entries = _read_blob_range(blob_ranges, byte_table, bound)
+        if entries is None or len(entries) != bound:
             return None
-        entries = code[byte_table - begin:byte_table - begin + bound]
         regions.append((byte_table, bound))
         dword_count = max(entries) + 1
     else:
         dword_count = bound
-    if table + 4 * dword_count > end:
+    table_bytes = _read_blob_range(blob_ranges, table, 4 * dword_count)
+    if table_bytes is None or len(table_bytes) != 4 * dword_count:
         return None
     regions.append((table, 4 * dword_count))
     targets = [
-        int.from_bytes(code[table - begin + 4 * slot:table - begin + 4 * slot + 4], "little")
+        int.from_bytes(table_bytes[4 * slot:4 * slot + 4], "little")
         for slot in range(dword_count)
     ]
     return targets, regions
 
 
 def decode_with_embedded_jump_tables(
-    code: bytes, begin: int
+    code: bytes, begin: int, *,
+    range_blobs: Sequence[tuple[int, int, bytes]] | None = None,
 ) -> tuple[tuple[Any, ...], tuple[tuple[int, int], ...]]:
     """Recursive-descent decode of one runtime function whose range embeds
     MSVC x64 dense switch tables (see `_recognize_jump_table`).
@@ -587,6 +613,7 @@ def decode_with_embedded_jump_tables(
     ((table_rva, table_bytes), ...)) for every dword or byte-index table.
     """
     end = begin + len(code)
+    blob_ranges = _jump_table_blob_ranges(code, begin, range_blobs)
     decoded: dict[int, Any] = {}
     covered = bytearray(len(code))           # 1 = code, 2 = table data
     tables: dict[int, int] = {}
@@ -630,7 +657,9 @@ def decode_with_embedded_jump_tables(
             elif flow == FlowControl.INDIRECT_BRANCH:
                 if instruction.op_kind(0) != OpKind.REGISTER:
                     break                      # jmp [mem]: leaves the function
-                recognized = _recognize_jump_table(run, code, begin, end)
+                recognized = _recognize_jump_table(
+                    run, code, begin, end, range_blobs=blob_ranges
+                )
                 if recognized is None:
                     raise DirectControlFlowError(
                         f"runtime function 0x{begin:X} has an unrecognized "
@@ -638,21 +667,23 @@ def decode_with_embedded_jump_tables(
                     )
                 targets, regions = recognized
                 for table, size in regions:
-                    for offset in range(table - begin, table - begin + size):
-                        if covered[offset] == 1:
-                            raise DirectControlFlowError(
-                                f"runtime function 0x{begin:X} has code overlapping "
-                                f"the jump table at RVA 0x{table:X}"
-                            )
-                        covered[offset] = 2
+                    if begin <= table and table + size <= end:
+                        for offset in range(table - begin, table - begin + size):
+                            if covered[offset] == 1:
+                                raise DirectControlFlowError(
+                                    f"runtime function 0x{begin:X} has code overlapping "
+                                    f"the jump table at RVA 0x{table:X}"
+                                )
+                            covered[offset] = 2
                     tables[table] = max(tables.get(table, 0), size)
                 for target in targets:
-                    if not begin <= target < end:
+                    if not _in_blob_ranges(blob_ranges, target):
                         raise DirectControlFlowError(
                             f"runtime function 0x{begin:X} jump-table entry "
                             f"0x{target:X} leaves its range"
                         )
-                    pending.append(target)
+                    if begin <= target < end:
+                        pending.append(target)
                 break
             ip = ip + instruction.len
 
@@ -688,19 +719,24 @@ def decode_with_embedded_jump_tables(
 
 
 def _decode_runtime(
-    sections: Sequence[_Section], begin: int, end: int
+    sections: Sequence[_Section], begin: int, end: int, *,
+    range_blobs: Sequence[tuple[int, int, bytes]] | None = None,
 ) -> _RuntimeDecode:
     code = _read_executable(
         sections, begin, end - begin, f"runtime function 0x{begin:X}"
     )
-    instructions = decode_runtime_instructions(code, begin)
+    instructions = decode_runtime_instructions(
+        code, begin, range_blobs=range_blobs
+    )
     return _RuntimeDecode(
         begin, end, instructions,
         frozenset(instruction.ip for instruction in instructions),
     )
 
 
-def decode_runtime_instructions(code: bytes, begin: int) -> tuple[Any, ...]:
+def decode_runtime_instructions(
+        code: bytes, begin: int, *,
+        range_blobs: Sequence[tuple[int, int, bytes]] | None = None) -> tuple[Any, ...]:
     """Decode one runtime function for direct-edge analysis.
 
     A clean linear decode is used unless the function dispatches through a
@@ -712,7 +748,9 @@ def decode_runtime_instructions(code: bytes, begin: int) -> tuple[Any, ...]:
     try:
         linear = _decode_runtime_linear(code, begin, end).instructions
     except DirectControlFlowError:
-        instructions, _tables = decode_with_embedded_jump_tables(code, begin)
+        instructions, _tables = decode_with_embedded_jump_tables(
+            code, begin, range_blobs=range_blobs
+        )
         return instructions
     if any(
         instruction.flow_control == FlowControl.INDIRECT_BRANCH
@@ -720,7 +758,9 @@ def decode_runtime_instructions(code: bytes, begin: int) -> tuple[Any, ...]:
         for instruction in linear
     ):
         try:
-            instructions, _tables = decode_with_embedded_jump_tables(code, begin)
+            instructions, _tables = decode_with_embedded_jump_tables(
+                code, begin, range_blobs=range_blobs
+            )
             return instructions
         except DirectControlFlowError:
             pass
@@ -753,7 +793,7 @@ def _decode_runtime_linear(code: bytes, begin: int, end: int) -> _RuntimeDecode:
 def _selected_owner(
     selected: Sequence[SelectedFunctionRange], rva: int
 ) -> SelectedFunctionRange | None:
-    return next((item for item in selected if item.rva <= rva < item.end_rva), None)
+    return next((item for item in selected if item.contains(rva)), None)
 
 
 def _direct_kind(instruction: Any) -> str | None:
@@ -889,6 +929,7 @@ def _reachable_selected(
     forwarding_stub=None,
 ) -> tuple[frozenset[int], tuple[TailExitApproval, ...]]:
     instruction_by_rva = {instruction.ip: instruction for instruction in decoded.instructions}
+    range_ends = frozenset(end for _begin, end in spec.range_bounds)
     previous_by_rva = {
         current.ip: previous
         for previous, current in zip(decoded.instructions, decoded.instructions[1:])
@@ -903,7 +944,7 @@ def _reachable_selected(
 
     def enqueue_fallthrough(instruction: Any) -> None:
         next_rva = instruction.ip + instruction.len
-        if next_rva >= spec.end_rva:
+        if next_rva not in instruction_by_rva:
             raise DirectControlFlowError(
                 f"selected function {spec.name!r} has reachable fallthrough "
                 f"outside its extent at RVA 0x{instruction.ip:X}"
@@ -924,12 +965,12 @@ def _reachable_selected(
         kind = _direct_kind(instruction)
         if kind == "call":
             target = _direct_target(instruction, kind)
-            if spec.rva <= target < spec.end_rva:
+            if spec.contains(target):
                 pending.append(target)
             enqueue_fallthrough(instruction)
         elif kind == "jump":
             target = _direct_target(instruction, kind)
-            if spec.rva <= target < spec.end_rva:
+            if spec.contains(target):
                 pending.append(target)
                 continue
             approval = approval_by_edge.get((spec.rva, instruction.ip, target))
@@ -947,7 +988,7 @@ def _reachable_selected(
             used_approvals.append(approval)
         elif kind in {"conditional_jump", "loop"}:
             target = _direct_target(instruction, kind)
-            if not spec.rva <= target < spec.end_rva:
+            if not spec.contains(target):
                 raise DirectControlFlowError(
                     f"selected function {spec.name!r} has reachable {kind} exit "
                     f"at RVA 0x{instruction.ip:X} to RVA 0x{target:X}"
@@ -963,7 +1004,8 @@ def _reachable_selected(
         elif flow == FlowControl.NEXT:
             previous = previous_by_rva.get(instruction.ip)
             if (instruction.mnemonic == Mnemonic.NOP
-                    and instruction.ip + instruction.len == spec.end_rva
+                    and instruction.ip + instruction.len in range_ends
+                    and instruction.ip + instruction.len not in instruction_by_rva
                     and previous is not None
                     and previous.mnemonic == Mnemonic.CALL
                     and previous.ip + previous.len == instruction.ip):
@@ -1003,7 +1045,7 @@ def _validate_direct_targets(
             same_selected = (
                 source_selected is not None
                 and target_selected is not None
-                and source_selected.rva == target_selected.rva
+                and source_selected is target_selected
             )
             if (
                 target_selected is not None
@@ -1052,25 +1094,49 @@ def analyze_direct_control_flow(
     runtime_ranges = _normalize_runtime_functions(parsed)
 
     exact_runtime = set(runtime_ranges)
+    extra_selected_ranges = []
     for spec in selected:
-        selected_range = (spec.rva, spec.end_rva)
-        if selected_range in exact_runtime:
-            continue
-        for begin, end in runtime_ranges:
-            if begin < spec.end_rva and spec.rva < end:
-                raise DirectControlFlowError(
-                    f"selected function {spec.name!r} partially overlaps runtime "
-                    f"function 0x{begin:X}..0x{end:X}"
-                )
+        for range_rva, range_size in spec.ranges:
+            range_end = range_rva + range_size
+            if (range_rva, range_end) in exact_runtime:
+                continue
+            for begin, end in runtime_ranges:
+                if begin < range_end and range_rva < end:
+                    raise DirectControlFlowError(
+                        f"selected function {spec.name!r} partially overlaps runtime "
+                        f"function 0x{begin:X}..0x{end:X}"
+                    )
+            extra_selected_ranges.append((range_rva, range_end))
+
+    def jump_table_context(begin: int, end: int):
+        owner = next(
+            (
+                spec for spec in selected
+                if (begin, end) in spec.range_bounds
+            ),
+            None,
+        )
+        if owner is None or len(owner.ranges) == 1:
+            return None
+        return tuple(
+            (
+                range_rva,
+                range_rva + range_size,
+                _read_executable(
+                    sections, range_rva, range_size,
+                    f"selected function {owner.name!r} range",
+                ),
+            )
+            for range_rva, range_size in owner.ranges
+        )
 
     runtime_decodes = tuple(
-        _decode_runtime(sections, begin, end) for begin, end in runtime_ranges
+        _decode_runtime(
+            sections, begin, end, range_blobs=jump_table_context(begin, end)
+        )
+        for begin, end in runtime_ranges
     )
-    extra_selected_ranges = tuple(
-        (spec.rva, spec.end_rva)
-        for spec in selected
-        if (spec.rva, spec.end_rva) not in exact_runtime
-    )
+    extra_selected_ranges = tuple(extra_selected_ranges)
     selected_decodes = tuple(
         _decode_runtime(sections, begin, end)
         for begin, end in extra_selected_ranges
@@ -1081,13 +1147,30 @@ def analyze_direct_control_flow(
     _validate_direct_targets(decodes, selected)
     decoded_by_begin = {item.begin_rva: item for item in decodes}
     decoded_entries = frozenset(decoded_by_begin)
+
+    def selected_decode(spec: SelectedFunctionRange) -> _RuntimeDecode:
+        instructions = tuple(sorted(
+            (
+                instruction
+                for range_rva, _range_size in spec.ranges
+                for instruction in decoded_by_begin[range_rva].instructions
+            ),
+            key=lambda instruction: instruction.ip,
+        ))
+        return _RuntimeDecode(
+            spec.rva,
+            spec.end_rva,
+            instructions,
+            frozenset(instruction.ip for instruction in instructions),
+        )
+
     selected_reachable = {}
     selected_flows = []
     used_approvals = set()
     forwarding_stub = _forwarding_stub_checker(sections, decoded_entries)
     for spec in selected:
         reachable, approvals = _reachable_selected(
-            spec, decoded_by_begin[spec.rva], tail_exit_policy, decoded_entries,
+            spec, selected_decode(spec), tail_exit_policy, decoded_entries,
             forwarding_stub,
         )
         selected_reachable[spec.rva] = reachable

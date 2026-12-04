@@ -9,6 +9,7 @@ bounds check proves, or NOP/INT3 padding.
 from __future__ import annotations
 
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +34,8 @@ def _image_base_lea(register: str, at: int) -> bytes:
 
 def _function(*, bound: int = 3, cases: int = 4, guard: str = "ja",
               between: str = "", table_targets=None, pad: bytes = b"\x0f\x1f\x00",
-              two_level: bool = False) -> tuple[bytes, int]:
+              two_level: bool = False,
+              table_rva_override: int | None = None) -> tuple[bytes, int]:
     """Build `switch (ecx)` with an embedded dword (or byte-index) table."""
     # Assemble in pieces so the jump-table addresses are exact.
     prefix = bytearray(_KS.asm(f"cmp ecx, {bound}", addr=BEGIN)[0])
@@ -74,7 +76,11 @@ def _function(*, bound: int = 3, cases: int = 4, guard: str = "ja",
         struct.pack_into("<I", prefix, body_placeholder + 11, table_rva)
     else:
         table_rva = BEGIN + len(prefix)
-        struct.pack_into("<I", prefix, body_placeholder + 3, table_rva)
+        encoded_table_rva = (
+            table_rva if table_rva_override is None else table_rva_override
+        )
+        struct.pack_into("<I", prefix, body_placeholder + 3, encoded_table_rva)
+        table_rva = encoded_table_rva
     for target in targets:
         prefix += struct.pack("<I", target)
     return bytes(prefix), table_rva
@@ -88,6 +94,73 @@ def test_dense_switch_table_is_recovered() -> None:
     for slot in range(4):
         target = struct.unpack_from("<I", code, table - BEGIN + 4 * slot)[0]
         assert target in starts
+
+
+def test_dense_switch_table_may_read_another_owned_range() -> None:
+    code, table = _function()
+    prefix = code[:table - BEGIN]
+    table_bytes = code[table - BEGIN:]
+    ranges = (
+        (BEGIN, BEGIN + len(prefix), prefix),
+        (table, table + len(table_bytes), table_bytes),
+    )
+
+    instructions, tables = dcf.decode_with_embedded_jump_tables(
+        prefix, BEGIN, range_blobs=ranges
+    )
+
+    assert tables == ((table, 16),)
+    starts = {item.ip for item in instructions}
+    for slot in range(4):
+        target = struct.unpack_from("<I", table_bytes, 4 * slot)[0]
+        assert target in starts
+
+
+def test_selected_chain_decode_uses_jump_tables_across_its_ranges() -> None:
+    table_rva = 0x2000
+    code, table = _function(table_rva_override=table_rva)
+    assert table == table_rva
+    table_bytes = code[-16:]
+    prefix = code[:-16]
+    fragment = table_bytes + b"\xcc" * 4
+    fragment_end = table_rva + len(fragment)
+    section_end = fragment_end
+    raw = bytearray(b"\xcc" * (section_end - BEGIN))
+    raw[:len(prefix)] = prefix
+    raw[table_rva - BEGIN:table_rva - BEGIN + len(fragment)] = fragment
+    records = [
+        SimpleNamespace(
+            begin_rva=BEGIN,
+            end_rva=BEGIN + len(prefix),
+            unwind_info_rva=0x3000,
+            unwind_flags=0,
+        ),
+        SimpleNamespace(
+            begin_rva=table_rva,
+            end_rva=fragment_end,
+            unwind_info_rva=0x3001,
+            unwind_flags=0,
+        ),
+    ]
+    parsed = SimpleNamespace(
+        sections=[SimpleNamespace(
+            name=".text", rva=BEGIN, virtual_size=len(raw), raw=bytes(raw),
+            characteristics=dcf.IMAGE_SCN_MEM_EXECUTE,
+        )],
+        runtime_functions=tuple(records),
+    )
+    spec = SimpleNamespace(
+        name="chain",
+        rva=BEGIN,
+        size=len(prefix),
+        ranges=((BEGIN, len(prefix)), (table_rva, len(fragment))),
+    )
+
+    proof = dcf.analyze_direct_control_flow(parsed, [spec], production=False)
+
+    assert proof.selected_functions[0].ranges == (
+        (BEGIN, len(prefix)), (table_rva, len(fragment)),
+    )
 
 
 def test_byte_index_two_level_table_is_recovered() -> None:

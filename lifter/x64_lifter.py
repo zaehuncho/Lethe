@@ -242,15 +242,21 @@ def _lbl(addr: int) -> str:
 
 class _Lifter:
     def __init__(self, code: bytes, base: int, optimize_flags: bool = True,
-                 strict_frame: bool = False) -> None:
+                 strict_frame: bool = False,
+                 ranges: tuple[tuple[int, int], ...] | None = None) -> None:
         self.code = code
         self.base = base
-        self.end = base + len(code)
+        self.ranges = _normalize_range_layout(len(code), base, ranges)
+        self.range_bounds = _range_bounds(self.ranges)
+        self.end = max(end for _begin, end in self.range_bounds)
         self.optimize_flags = optimize_flags
         self.strict_frame = strict_frame
         self.a = _Asm()
         self._lblctr = 0
         self.live_flags_by_ip: dict[int, set[str]] = {}
+
+    def _owns_rva(self, rva: int) -> bool:
+        return _in_ranges(self.range_bounds, rva)
 
     def _get_live_flags(self, ip: int) -> set[str]:
         # With flag optimization off, every flag is live. Returning None here
@@ -1262,7 +1268,7 @@ class _Lifter:
         x64 image) would yield the untruncated address."""
         if instr.memory_base not in (Register.RIP, Register.EIP):
             raise LiftUnsupported("unrecognized IP-relative memory base")
-        if self.strict_frame and self.base <= instr.memory_displacement < self.end:
+        if self.strict_frame and self._owns_rva(instr.memory_displacement):
             # The selected range is tombstoned: a code address taken inside it
             # (a `_local_unwind` / RtlUnwindEx target, a self-read) would
             # reach INT3 bytes instead of the original instruction.
@@ -1902,7 +1908,7 @@ class _Lifter:
         if instr.op_kind(0) != OpKind.NEAR_BRANCH64:
             raise LiftUnsupported("indirect / non-near branch")
         tgt = instr.near_branch_target
-        if not (self.base <= tgt < self.end):
+        if not self._owns_rva(tgt):
             raise LiftUnsupported("branch target outside lifted function")
         return tgt
 
@@ -2017,11 +2023,16 @@ class _Lifter:
 
     # -- top-level -------------------------------------------------------
     def lift(self) -> str:
-        instructions = _decode_exact(self.code, self.base)
+        instructions, _ranges = _decode_exact_ranges(
+            self.code, self.base, self.ranges
+        )
         if self.optimize_flags:
-            self.live_flags_by_ip = _compute_flag_liveness(instructions, self.base, self.end)
+            self.live_flags_by_ip = _compute_flag_liveness(
+                instructions, self.base, self.end, contains=self._owns_rva
+            )
         call_analysis = _analyze_internal_calls(
-            instructions, self.base, self.end, strict_frame=self.strict_frame
+            instructions, self.base, self.end, strict_frame=self.strict_frame,
+            ranges=self.ranges,
         )
         internal_returns = frozenset(call_analysis.internal_return_rvas)
         top_level_returns = frozenset(call_analysis.top_level_return_rvas)
@@ -2218,9 +2229,12 @@ _CONDITION_FLAG_READS = {
 }
 
 
-def _compute_flag_liveness(instructions, base: int, end: int) -> dict[int, set[str]]:
+def _compute_flag_liveness(
+        instructions, base: int, end: int, *, contains=None) -> dict[int, set[str]]:
     """Backward dataflow analysis: computes live-out flags for each instruction."""
     starts = {instr.ip for instr in instructions}
+    if contains is None:
+        contains = lambda rva: base <= rva < end
     gen: dict[int, set[str]] = {}
     kill: dict[int, set[str]] = {}
     succs: dict[int, list[int]] = {}
@@ -2299,14 +2313,16 @@ def _compute_flag_liveness(instructions, base: int, end: int) -> dict[int, set[s
     live_out = {instr.ip: set() for instr in instructions}
 
     def leaves(instr) -> bool:
-        # RET, a tail jump out of the extent, or the last instruction: the
-        # flags are observable afterwards (the oracle compares them).
-        if instr.mnemonic == Mnemonic.RET or instr.ip + instr.len == end:
+        # RET, a tail jump out of the owned ranges, or fall-through out of a
+        # fragment: the flags are observable afterwards (the oracle compares
+        # them). Adjacent fragments are not exits because their first byte is
+        # an instruction start in `starts`.
+        if instr.mnemonic == Mnemonic.RET or instr.ip + instr.len not in starts:
             return True
         if instr.mnemonic == Mnemonic.JMP:
             if instr.op_kind(0) != OpKind.NEAR_BRANCH64:
                 return True
-            return not base <= instr.near_branch_target < end
+            return not contains(instr.near_branch_target)
         return False
 
     for instr in instructions:
@@ -2347,6 +2363,60 @@ def _decode_exact(code: bytes, base: int):
             f"decoder consumed 0x{cursor - base:X} bytes, expected 0x{len(code):X}"
         )
     return instructions
+
+
+def _normalize_range_layout(
+        code_len: int, base: int,
+        ranges: tuple[tuple[int, int], ...] | None) -> tuple[tuple[int, int], ...]:
+    """Validate sorted non-overlapping owned ranges for one logical function.
+
+    ``code`` is the concatenation of the ranges in sorted order. ``base`` is
+    the logical entry and therefore must be the start of one range. Ranges may
+    be adjacent: fall-through from one into the next is then ordinary internal
+    control flow even though the unwind records remain distinct.
+    """
+    if ranges is None:
+        return ((base, code_len),)
+    if not isinstance(ranges, tuple) or not ranges:
+        raise LiftUnsupported("range layout must be a nonempty tuple")
+    normalized = []
+    for item in ranges:
+        if (not isinstance(item, tuple) or len(item) != 2
+                or type(item[0]) is not int or type(item[1]) is not int
+                or item[0] < 0 or item[1] <= 0
+                or item[0] + item[1] > 0x1_0000_0000):
+            raise LiftUnsupported("range layout contains an invalid range")
+        normalized.append(item)
+    if normalized != sorted(normalized):
+        raise LiftUnsupported("range layout must be sorted by RVA")
+    for previous, current in zip(normalized, normalized[1:]):
+        if current[0] < previous[0] + previous[1]:
+            raise LiftUnsupported("range layout entries overlap")
+    if sum(size for _rva, size in normalized) != code_len:
+        raise LiftUnsupported("range layout sizes do not match the code bytes")
+    if base not in {rva for rva, _size in normalized}:
+        raise LiftUnsupported("range layout does not contain the entry range")
+    return tuple(normalized)
+
+
+def _range_bounds(ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
+    return tuple((rva, rva + size) for rva, size in ranges)
+
+
+def _in_ranges(bounds: tuple[tuple[int, int], ...], rva: int) -> bool:
+    return any(begin <= rva < end for begin, end in bounds)
+
+
+def _decode_exact_ranges(
+        code: bytes, base: int,
+        ranges: tuple[tuple[int, int], ...] | None = None):
+    normalized = _normalize_range_layout(len(code), base, ranges)
+    instructions = []
+    offset = 0
+    for rva, size in normalized:
+        instructions.extend(_decode_exact(code[offset:offset + size], rva))
+        offset += size
+    return tuple(instructions), normalized
 
 
 def _is_fault_padding(instruction, previous) -> bool:
@@ -2626,13 +2696,16 @@ _VOLATILE_GPRS = frozenset({
 })
 
 
-def _external_call_kind(instruction, base: int, end: int):
-    """Classify a CALL leaving the extent as (kind, target_rva) or None when it
-    stays inside. Raises for call forms the native call-out cannot reproduce."""
+def _external_call_kind(instruction, base: int, end: int, *, contains=None):
+    """Classify a CALL leaving the owned ranges as (kind, target_rva) or None
+    when it stays inside. Raises for call forms the native call-out cannot
+    reproduce."""
+    if contains is None:
+        contains = lambda rva: base <= rva < end
     kind0 = instruction.op_kind(0)
     if kind0 == OpKind.NEAR_BRANCH64:
         target = instruction.near_branch_target
-        if base <= target < end:
+        if contains(target):
             return None
         if not 0 < target < (1 << 32):
             raise LiftUnsupported(
@@ -2653,17 +2726,19 @@ def _external_call_kind(instruction, base: int, end: int):
     raise LiftUnsupported(f"indirect / non-near call at 0x{instruction.ip:X}")
 
 
-def _tail_exit_kind(instruction, base: int, end: int):
-    """(kind, target_rva) for a JMP that leaves the extent -- a direct `jmp
-    rel` to another function ("direct") or `jmp qword ptr [rip+disp]` through
-    an image pointer slot ("rip_memory") -- else None (an in-extent jump, or a
-    form the analysis rejects as indirect)."""
+def _tail_exit_kind(instruction, base: int, end: int, *, contains=None):
+    """(kind, target_rva) for a JMP that leaves the owned ranges -- a direct
+    `jmp rel` to another function ("direct") or `jmp qword ptr [rip+disp]`
+    through an image pointer slot ("rip_memory") -- else None (an internal
+    jump, or a form the analysis rejects as indirect)."""
     if instruction.mnemonic != Mnemonic.JMP:
         return None
+    if contains is None:
+        contains = lambda rva: base <= rva < end
     kind0 = instruction.op_kind(0)
     if kind0 == OpKind.NEAR_BRANCH64:
         target = instruction.near_branch_target
-        if base <= target < end:
+        if contains(target):
             return None
         if not 0 < target < (1 << 32):
             raise LiftUnsupported(
@@ -2676,7 +2751,7 @@ def _tail_exit_kind(instruction, base: int, end: int):
             and instruction.segment_prefix == Register.NONE
             and int(MemorySizeExt.size(instruction.memory_size)) == 8):
         slot = instruction.memory_displacement & MASK64
-        if base <= slot < end or not 0 < slot < (1 << 32):
+        if contains(slot) or not 0 < slot < (1 << 32):
             raise LiftUnsupported(
                 f"jump pointer slot 0x{slot:X} at 0x{instruction.ip:X} is not an "
                 "image RVA outside the extent"
@@ -2688,6 +2763,7 @@ def _tail_exit_kind(instruction, base: int, end: int):
 def _analyze_internal_calls(
     instructions, base: int, end: int, *, strict_frame: bool = False,
     stack_limit: int = GUEST_STACK_BYTES,
+    ranges: tuple[tuple[int, int], ...] | None = None,
 ) -> InternalCallAnalysis:
     """Prove finite CALL/RET contexts, classify every RET, and locate native
     call-outs.
@@ -2699,8 +2775,27 @@ def _analyze_internal_calls(
     rise above the entry RSP, the outer RET must see a balanced frame, and
     every native call-out must keep the Win64 16-byte call alignment.
     """
+    code_len = sum(instruction.len for instruction in instructions)
+    if ranges is None:
+        ranges = ((base, end - base),)
+    ranges = _normalize_range_layout(code_len, base, ranges)
+    range_bounds = _range_bounds(ranges)
+    range_ends = frozenset(end for _begin, end in range_bounds)
+
+    def contains(rva: int) -> bool:
+        return _in_ranges(range_bounds, rva)
+
     instruction_by_ip = {instruction.ip: instruction for instruction in instructions}
     starts = frozenset(instruction_by_ip)
+
+    def fallthrough_target(next_ip: int) -> int | None:
+        if next_ip in starts:
+            return next_ip
+        if next_ip in range_ends:
+            return None
+        raise LiftUnsupported(
+            f"control flow falls through to non-instruction 0x{next_ip:X}"
+        )
     previous_by_ip = {
         current.ip: previous
         for previous, current in zip(instructions, instructions[1:])
@@ -2712,7 +2807,7 @@ def _analyze_internal_calls(
         if instruction.op_kind(0) != OpKind.NEAR_BRANCH64:
             raise LiftUnsupported(f"indirect / non-near {kind} at 0x{instruction.ip:X}")
         target = instruction.near_branch_target
-        if not (base <= target < end):
+        if not contains(target):
             raise LiftUnsupported(f"{kind} target outside lifted function at 0x{instruction.ip:X}")
         if target not in starts:
             raise LiftUnsupported(
@@ -2723,7 +2818,7 @@ def _analyze_internal_calls(
     # Reject unsupported call shapes even when their bytes are unreachable.
     for instruction in instructions:
         if instruction.mnemonic == Mnemonic.CALL:
-            external = _external_call_kind(instruction, base, end)
+            external = _external_call_kind(instruction, base, end, contains=contains)
             if external is None:
                 direct_target(instruction, "call")
                 calls.append(instruction.ip)
@@ -2752,7 +2847,7 @@ def _analyze_internal_calls(
             deepest_seen = None
         elif deepest_seen is not None:
             deepest_seen = max(deepest_seen, -rsp)
-        if ip == end:
+        if ip is None:
             if return_stack:
                 raise LiftUnsupported("internal call can fall through without RET")
             continue
@@ -2788,7 +2883,9 @@ def _analyze_internal_calls(
                 kept = frozenset(
                     item for item in aliases if item[0] not in _VOLATILE_GPRS
                 )
-                pending.append((next_ip, return_stack, call_entries, rsp, kept))
+                pending.append((
+                    fallthrough_target(next_ip), return_stack, call_entries, rsp, kept
+                ))
                 continue
             target = direct_target(instruction, "call")
             if target in call_entries:
@@ -2799,7 +2896,7 @@ def _analyze_internal_calls(
                 raise LiftUnsupported(
                     f"internal call depth exceeds {CALL_STACK_CAPACITY} frames"
                 )
-            nested_returns = return_stack + (next_ip,)
+            nested_returns = return_stack + (fallthrough_target(next_ip),)
             max_depth = max(max_depth, len(nested_returns))
             callee_rsp = None if rsp is None else rsp - 8
             if strict_frame and callee_rsp is not None and -callee_rsp > stack_limit:
@@ -2832,8 +2929,9 @@ def _analyze_internal_calls(
                     f"int3 at 0x{ip:X} is reachable and is not no-return call padding"
                 )
             fault_padding.add(ip)
-        elif mnemonic == Mnemonic.JMP and _tail_exit_kind(instruction, base, end):
-            kind, target = _tail_exit_kind(instruction, base, end)
+        elif mnemonic == Mnemonic.JMP and _tail_exit_kind(
+                instruction, base, end, contains=contains):
+            kind, target = _tail_exit_kind(instruction, base, end, contains=contains)
             if return_stack:
                 raise LiftUnsupported(
                     f"tail jump at 0x{ip:X} inside an internal call is not modeled"
@@ -2851,8 +2949,11 @@ def _analyze_internal_calls(
             pending.append(
                 (direct_target(instruction, "branch"), return_stack, call_entries, rsp, aliases)
             )
-            pending.append((next_ip, return_stack, call_entries, rsp, aliases))
-        elif (next_ip == end
+            pending.append((
+                fallthrough_target(next_ip), return_stack, call_entries, rsp, aliases
+            ))
+        elif (next_ip in range_ends
+              and next_ip not in starts
               and _is_final_nop_padding(instruction, previous_by_ip.get(ip))):
             fault_padding.add(ip)
         elif instruction.flow_control == FlowControl.NEXT:
@@ -2861,7 +2962,10 @@ def _analyze_internal_calls(
             )
             if deepest is not None and deepest_seen is not None:
                 deepest_seen = max(deepest_seen, -deepest)
-            pending.append((next_ip, return_stack, call_entries, new_rsp, new_aliases))
+            pending.append((
+                fallthrough_target(next_ip), return_stack, call_entries,
+                new_rsp, new_aliases
+            ))
         else:
             raise LiftUnsupported(
                 f"unsupported control flow at 0x{instruction.ip:X}"
@@ -2923,24 +3027,37 @@ def _analyze_internal_calls(
     )
 
 
-def analyze_internal_calls(code: bytes, base: int = 0x1000) -> InternalCallAnalysis:
+def analyze_internal_calls(
+        code: bytes, base: int = 0x1000, *,
+        ranges: tuple[tuple[int, int], ...] | None = None) -> InternalCallAnalysis:
     """Return the proven CALL/RET topology under the production native-frame
-    contract (see `_analyze_internal_calls`), or raise LiftUnsupported."""
-    instructions = _decode_exact(code, base)
+    contract (see `_analyze_internal_calls`), or raise LiftUnsupported.
+
+    Without ``ranges`` the bytes are one contiguous extent exactly as before.
+    With ranges, ``code`` is the concatenation of the sorted owned fragments
+    and direct control may move between any of their instruction boundaries.
+    """
+    instructions, normalized = _decode_exact_ranges(code, base, ranges)
+    end = max(rva + size for rva, size in normalized)
     return _analyze_internal_calls(
-        instructions, base, base + len(code), strict_frame=True
+        instructions, base, end, strict_frame=True, ranges=normalized
     )
 
 
 def lift_function(code: bytes, base: int = 0x1000, optimize_flags: bool = True,
-                  *, strict_frame: bool = False) -> str:
+                  *, strict_frame: bool = False,
+                  ranges: tuple[tuple[int, int], ...] | None = None) -> str:
     """Lift x64 machine code into Daedalus VM assembly, or raise LiftUnsupported.
 
     `base` is the virtual address the code is decoded at (for branch targets).
+    ``ranges`` optionally names sorted non-overlapping fragments whose bytes
+    are concatenated in `code`; direct branches/calls among those fragments
+    are internal while everything outside them remains a native exit.
     Production callers pass ``strict_frame=True`` so the bytecode is only
     produced for functions that honor the native bridge's stack contract; the
     lenient default keeps instruction-level oracle snippets (for example a
     lone ``pop rsp``) liftable."""
     return _Lifter(
-        code, base, optimize_flags=optimize_flags, strict_frame=strict_frame
+        code, base, optimize_flags=optimize_flags, strict_frame=strict_frame,
+        ranges=ranges,
     ).lift()
