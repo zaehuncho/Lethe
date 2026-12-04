@@ -75,17 +75,25 @@ SHUFFLED_OPCODES = {
     'cleanup_pop_quiet'     : (0x3A, 0, 'none'),
     'call_import'           : (0x5A, 2, 'imm'),
     'jmp_import'            : (0x7A, 2, 'imm'),
+    'xadd8'                 : (0x3B, 0, 'none'),
+    'xadd16'                : (0x19, 0, 'none'),
+    'xadd32'                : (0xC2, 0, 'none'),
+    'xadd64'                : (0x78, 0, 'none'),
+    'xchg8'                 : (0x1D, 0, 'none'),
+    'xchg16'                : (0x73, 0, 'none'),
+    'xchg32'                : (0x28, 0, 'none'),
+    'xchg64'                : (0x44, 0, 'none'),
 }
 
 # Decoy wire bytes (single-byte no-op instructions for noise insertion)
-DECOY_WIRE_BYTES = [0x3B, 0x19, 0xC2, 0x78, 0x1D, 0x73, 0x28, 0x44, 0x4D, 0xCD, 0x8F, 0x4E, 0xB0, 0x79, 0x57, 0x7D, 0x8E]
+DECOY_WIRE_BYTES = [0x4D, 0xCD, 0x8F, 0x4E, 0xB0, 0x79, 0x57, 0x7D, 0x8E, 0x21, 0xA1, 0xF7, 0xBE, 0x38, 0xEE, 0x10, 0xCB]
 
 # Fraction of real instructions to pad with randomly-inserted decoy bytes
 NOISE_RATIO = 0.15
 
 # Reproducible build seed (hex)
 BUILD_SEED = 'a8088df29c2372fba7637e9d737e308b4d4c667752d7e986da66d51581dad14d'
-OPCODE_MAPPING_SHA256 = 'efdb9ff7eea23eadbfbd336fe17ad7942fc30b075e6a12d41afbbd0a5ca14fca'
+OPCODE_MAPPING_SHA256 = 'b4e28c2d43bf39b2f85398237c7c2f8215869ae60825ec14c5387676b4ec3cf2'
 HANDLER_VARIANTS = {'add': 1, 'sub': 0, 'xor': 1, 'and': 0, 'or': 0, 'neg': 0, 'cmp_eq': 1, 'cmp_ne': 0}
 HANDLER_VARIANT_SHA256 = 'ad5d30f90147d20e34ac5653cd66c164cbb9430208f47be0ee18173a863f2235'
 

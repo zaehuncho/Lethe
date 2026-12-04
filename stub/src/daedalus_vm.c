@@ -23,8 +23,11 @@
 #ifdef DVM_SHUFFLED
 #include "daedalus_opcodes_shuffled.h"
 #else
+/* Identity (unshuffled) opcode mapping hash: shuffle_opcodes.opcode_mapping_sha256
+ * over the canonical table with wire == canonical for every entry. Matches
+ * lifter/virtualization_plan.py OpcodeTable.canonical().sha256. */
 #define DVM_OPCODE_MAPPING_SHA256 \
-    "d7279c7aa1c36515a0cc03f935fbf8f83c07648547ffb46b3541e07899fac5ff"
+    "676c8be314bf5d578e1e18b1848df90c6632e20770b4dbc3dc4edb75814b52ce"
 #define DVM_HANDLER_VARIANT_SHA256 \
     "41b31ad73ed541bd478cc97567fdee815d4154666608703b7e1ac2ebcc8b873d"
 #define DVM_HANDLER_VARIANT_ADD    0
@@ -49,6 +52,7 @@ __declspec(dllexport) const char daedalus_handler_variant_sha256[] =
 #define NOMINMAX
 #endif
 #include <windows.h>      /* GetEnvironmentVariableA, SetEnvironmentVariableA      */
+#include <intrin.h>       /* _InterlockedExchangeAdd{,8,16,64}, _InterlockedExchange{,8,16,64} */
 
 /* Forward-declare the MASM trampoline for N_CALL_PTR (daedalus_trampoline.asm). */
 extern uint64_t daedalus_trampoline_call(void *func, int argc, const uint64_t *argv);
@@ -574,6 +578,84 @@ static int dvm_run(DaedalusVM *vm)
             uint64_t addr, val;
             if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
             *(uint64_t *)(uintptr_t)addr = val;
+            vm->pc += 1;
+            break;
+        }
+
+        /* ---- atomic read-modify-write --------------------------------- */
+        /* pop val, pop addr; the interlocked intrinsic performs the RMW as
+         * one bus-locked operation and returns the OLD memory value, which is
+         * pushed zero-extended at the access width (matching load{width}).
+         * MSVC spells the 32-bit intrinsics without a width suffix. */
+        case DVM_XADD8: {
+            uint64_t addr, val;
+            if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
+            if (dvm_push(vm, (uint64_t)(uint8_t)_InterlockedExchangeAdd8(
+                    (volatile char *)(uintptr_t)addr, (char)val)))
+                return -1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_XADD16: {
+            uint64_t addr, val;
+            if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
+            if (dvm_push(vm, (uint64_t)(uint16_t)_InterlockedExchangeAdd16(
+                    (volatile short *)(uintptr_t)addr, (short)val)))
+                return -1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_XADD32: {
+            uint64_t addr, val;
+            if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
+            if (dvm_push(vm, (uint64_t)(uint32_t)_InterlockedExchangeAdd(
+                    (volatile long *)(uintptr_t)addr, (long)val)))
+                return -1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_XADD64: {
+            uint64_t addr, val;
+            if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
+            if (dvm_push(vm, (uint64_t)_InterlockedExchangeAdd64(
+                    (volatile long long *)(uintptr_t)addr, (long long)val)))
+                return -1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_XCHG8: {
+            uint64_t addr, val;
+            if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
+            if (dvm_push(vm, (uint64_t)(uint8_t)_InterlockedExchange8(
+                    (volatile char *)(uintptr_t)addr, (char)val)))
+                return -1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_XCHG16: {
+            uint64_t addr, val;
+            if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
+            if (dvm_push(vm, (uint64_t)(uint16_t)_InterlockedExchange16(
+                    (volatile short *)(uintptr_t)addr, (short)val)))
+                return -1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_XCHG32: {
+            uint64_t addr, val;
+            if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
+            if (dvm_push(vm, (uint64_t)(uint32_t)_InterlockedExchange(
+                    (volatile long *)(uintptr_t)addr, (long)val)))
+                return -1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_XCHG64: {
+            uint64_t addr, val;
+            if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
+            if (dvm_push(vm, (uint64_t)_InterlockedExchange64(
+                    (volatile long long *)(uintptr_t)addr, (long long)val)))
+                return -1;
             vm->pc += 1;
             break;
         }

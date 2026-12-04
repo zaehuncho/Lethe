@@ -281,6 +281,25 @@ class RefVM:
                 if not isinstance(buf, bytearray):
                     raise DaedalusError("store into read-only data")
                 buf[idx:idx + size] = (val & ((1 << (8 * size)) - 1)).to_bytes(size, 'little')
+            elif m in ('xadd8', 'xadd16', 'xadd32', 'xadd64',
+                       'xchg8', 'xchg16', 'xchg32', 'xchg64'):
+                # Atomic read-modify-write (mirror daedalus_vm.c DVM_XADD*/DVM_XCHG*):
+                # pop val, pop addr, perform the RMW at the mnemonic width, push
+                # the OLD zero-extended value. The interpreter is single-threaded,
+                # so atomicity is trivially faithful. xadd wraps mod 2^(8*size).
+                size = int(m[4:]) // 8
+                val = self._pop(); addr = self._pop()
+                buf, idx = self._mem_ref(addr, size)
+                if not isinstance(buf, bytearray):
+                    raise DaedalusError("atomic RMW into read-only data")
+                mask = (1 << (8 * size)) - 1
+                old = int.from_bytes(buf[idx:idx + size], 'little')
+                if m.startswith('xadd'):
+                    new = (old + (val & mask)) & mask
+                else:
+                    new = val & mask
+                buf[idx:idx + size] = new.to_bytes(size, 'little')
+                self._push(old)
             elif m == 'push_arg':
                 if operand >= len(self.args):
                     raise DaedalusError("arg index OOB")

@@ -171,6 +171,16 @@ def test_mov_immediate_to_memory_uses_decoded_destination_width(
         ("dec word ptr [rbx+80]", ("ZF", "SF", "OF")),
         ("neg dword ptr [rbx+88]", _FLAGS),
         ("not qword ptr [rbx+96]", _FLAGS),
+        # LOCK-prefixed narrow forms commit through the bus-locked xadd{w}
+        # VM op; inc/dec still preserve CF exactly like the unlocked forms.
+        ("lock add byte ptr [rbx+1], al", _FLAGS),
+        ("lock sub word ptr [rbx+5], 0x1234", _FLAGS),
+        ("lock add word ptr [rbx+104], ax", _FLAGS),
+        ("lock sub byte ptr [rbx+108], al", _FLAGS),
+        ("lock inc byte ptr [rbx+72]", ("ZF", "SF", "OF")),
+        ("lock dec word ptr [rbx+80]", ("ZF", "SF", "OF")),
+        ("lock xadd byte ptr [rbx+112], al", _FLAGS),
+        ("lock xadd word ptr [rbx+116], ax", _FLAGS),
     ),
 )
 def test_scalar_memory_destination_rmw_forms(
@@ -469,8 +479,12 @@ def test_fuzz_setcc_cmovcc_and_dirty_parent_aliases() -> None:
 @pytest.mark.parametrize(
     "source,reason",
     (
-        ("xchg qword ptr [rbx], rax", "atomic"),
-        ("lock add dword ptr [rbx], 1", "LOCK-prefixed"),
+        # LOCK memory add/sub/inc/dec/xadd and memory XCHG now lift through the
+        # atomic xadd{w}/xchg{w} VM ops; the forms without an atomic primitive
+        # (logical, unary, adc/sbb) must still fail closed.
+        ("lock xor qword ptr [rbx], rax", "LOCK-prefixed"),
+        ("lock not dword ptr [rbx]", "LOCK-prefixed"),
+        ("lock sbb qword ptr [rbx], rax", "LOCK-prefixed"),
         ("movzx eax, byte ptr fs:[rbx]", "segment-overridden"),
     ),
 )

@@ -338,7 +338,28 @@ typedef enum VvmOpcode {
      * is the guest argument window in qwords, see dvm_x64_callout_service);
      * DVM_JMP_IMPORT is still reserved and faults like any unknown opcode. */
     DVM_CALL_IMPORT            = 0xB0, /* native call-out: window_qwords: u16      */
-    DVM_JMP_IMPORT             = 0xB1  /* SS3.2 tail-call via IAT slot:   import_index: u16 */
+    DVM_JMP_IMPORT             = 0xB1, /* SS3.2 tail-call via IAT slot:   import_index: u16 */
+
+    /*
+     * Atomic read-modify-write opcodes -- DISPATCHED.
+     *
+     * 0xB2-0xB9 continues the 0xB0-0xB1 carve-block precedent: the next free
+     * range, clear of 0x00-0x37 (real opcodes), 0x80-0x90 (decoys), and 0xFF
+     * (trap). These carry real dispatch cases in daedalus_vm.c built on the
+     * MSVC interlocked intrinsics: pop val, pop addr; DVM_XADD*w does
+     * *addr += val atomically at width w and pushes the OLD zero-extended
+     * value, DVM_XCHG*w swaps atomically and pushes the OLD value. They are
+     * the VM backend for LOCK-prefixed x64 RMW forms (lock add/sub/inc/dec,
+     * lock xadd) and memory XCHG lifted by lifter/x64_lifter.py.
+     */
+    DVM_XADD8                  = 0xB2, /* pop val, addr; lock += on u8,  push old */
+    DVM_XADD16                 = 0xB3, /* pop val, addr; lock += on u16, push old */
+    DVM_XADD32                 = 0xB4, /* pop val, addr; lock += on u32, push old */
+    DVM_XADD64                 = 0xB5, /* pop val, addr; lock += on u64, push old */
+    DVM_XCHG8                  = 0xB6, /* pop val, addr; lock swap on u8,  push old */
+    DVM_XCHG16                 = 0xB7, /* pop val, addr; lock swap on u16, push old */
+    DVM_XCHG32                 = 0xB8, /* pop val, addr; lock swap on u32, push old */
+    DVM_XCHG64                 = 0xB9  /* pop val, addr; lock swap on u64, push old */
 } VvmOpcode;
 
 /* ---- VM state ----------------------------------------------------------- */

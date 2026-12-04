@@ -126,6 +126,23 @@ OPCODES = {
     # later agent implements P1 (SS3.1-SS3.5).
     'call_import':            (0xB0, 2, 'imm'),    # SS3.2 call via resolved IAT slot
     'jmp_import':             (0xB1, 2, 'imm'),    # SS3.2 tail-call via resolved IAT slot
+    # -- atomic read-modify-write opcodes --
+    # 0xB2-0xB9 continues the carve-block precedent of 0xB0-0xB1: the next free
+    # range, clear of 0x00-0x37 real opcodes, 0x80-0x90 decoys, and 0xFF trap.
+    # The frozen base ISA (0x00..0x37, pinned by tests/test_daedalus_fetch_length.py)
+    # is untouched. These ARE dispatched (unlike the reserved blocks above):
+    # pop val, pop addr; xadd*w does *addr += val atomically at width w and
+    # pushes the OLD zero-extended value; xchg*w swaps and pushes the OLD value.
+    # They are the VM backend for LOCK-prefixed x64 RMW forms and memory XCHG
+    # lifted by lifter/x64_lifter.py.
+    'xadd8':                  (0xB2, 0, 'none'),   # atomic += on uint8_t, push old
+    'xadd16':                 (0xB3, 0, 'none'),   # atomic += on uint16_t, push old
+    'xadd32':                 (0xB4, 0, 'none'),   # atomic += on uint32_t, push old
+    'xadd64':                 (0xB5, 0, 'none'),   # atomic += on uint64_t, push old
+    'xchg8':                  (0xB6, 0, 'none'),   # atomic swap on uint8_t, push old
+    'xchg16':                 (0xB7, 0, 'none'),   # atomic swap on uint16_t, push old
+    'xchg32':                 (0xB8, 0, 'none'),   # atomic swap on uint32_t, push old
+    'xchg64':                 (0xB9, 0, 'none'),   # atomic swap on uint64_t, push old
 }
 
 

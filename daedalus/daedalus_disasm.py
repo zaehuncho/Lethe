@@ -104,6 +104,19 @@ OPCODE_TABLE = {
     # default: case is untouched).
     0xB0: ('call_import',            2, 'imm'),
     0xB1: ('jmp_import',             2, 'imm'),
+    # -- atomic read-modify-write opcodes (dispatched) --
+    # See daedalus_asm.py's OPCODES table (single source of truth kept in sync
+    # by hand). 0xB2-0xB9 continues the 0xB0-0xB1 carve-block precedent. Unlike
+    # the reserved blocks these execute for real: pop val, pop addr, perform the
+    # atomic RMW at the mnemonic's width, push the OLD zero-extended value.
+    0xB2: ('xadd8',                  0, 'none'),
+    0xB3: ('xadd16',                 0, 'none'),
+    0xB4: ('xadd32',                 0, 'none'),
+    0xB5: ('xadd64',                 0, 'none'),
+    0xB6: ('xchg8',                  0, 'none'),
+    0xB7: ('xchg16',                 0, 'none'),
+    0xB8: ('xchg32',                 0, 'none'),
+    0xB9: ('xchg64',                 0, 'none'),
 }
 
 

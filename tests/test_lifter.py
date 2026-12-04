@@ -625,6 +625,125 @@ def test_fuzz_mem_ops():
         oracle.check(asm("; ".join(lines)), init=init, mem=_MEM)
 
 
+# ---------------------------------------------------------------------------
+# atomic read-modify-write: LOCK-prefixed RMW, XADD, memory XCHG
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("src", [
+    "lock add dword ptr [rbx], 1",
+    "lock add qword ptr [rbx], 0x12345678",
+    "lock add dword ptr [rbx], eax",
+    "lock add qword ptr [rbx+16], rax",
+    "lock sub dword ptr [rbx], 1",
+    "lock sub qword ptr [rbx+8], rax",
+    "lock sub dword ptr [rbx+24], 0x7FFFFFFF",
+    "lock inc dword ptr [rbx]",
+    "lock inc qword ptr [rbx+8]",
+    "lock dec dword ptr [rbx+4]",
+    "lock dec qword ptr [rbx+32]",
+])
+def test_lock_rmw_dword_qword(src):
+    oracle.check(
+        asm(src),
+        init=_init(rax=0x1122334455667788, rbx=oracle.MEM_BASE),
+        mem=_MEM)
+
+
+def test_lock_rmw_wraparound_and_flags():
+    # 0xFFFFFFFF + 1 wraps the dword to 0: CF=1, ZF=1 -- the atomic commit and
+    # the flag inputs must both come from the OLD memory value.
+    mem = bytearray(_MEM)
+    mem[0:4] = (0xFFFFFFFF).to_bytes(4, "little")
+    oracle.check(asm("lock add dword ptr [rbx], 1"),
+                 init=_init(rbx=oracle.MEM_BASE), mem=bytes(mem))
+    # dec from 0 borrows: CF preserved (inc/dec never touch it), SF/OF exact.
+    mem[8:12] = (0).to_bytes(4, "little")
+    oracle.check(asm("lock dec dword ptr [rbx+8]"),
+                 init=_init(rbx=oracle.MEM_BASE), mem=bytes(mem))
+    # inc of 0x7FFFFFFF overflows into the sign bit: OF=1.
+    mem[16:20] = (0x7FFFFFFF).to_bytes(4, "little")
+    oracle.check(asm("lock inc dword ptr [rbx+16]"),
+                 init=_init(rbx=oracle.MEM_BASE), mem=bytes(mem))
+
+
+def test_lock_rmw_source_register_overlaps_effective_address():
+    # RBX is both the memory base and the addend: the effective address must
+    # be captured before the atomic commit, and the register writeback must
+    # not corrupt it.
+    oracle.check(asm("lock add [rbx], ebx"),
+                 init=_init(rbx=oracle.MEM_BASE), mem=_MEM)
+    oracle.check(asm("lock xadd [rbx], rbx"),
+                 init=_init(rbx=oracle.MEM_BASE), mem=_MEM)
+
+
+@pytest.mark.parametrize("src", [
+    "xadd [rbx], eax",
+    "xadd [rbx], rax",
+    "lock xadd [rbx], eax",
+    "lock xadd qword ptr [rbx+16], rcx",
+    "xadd [rbx+7], cx",
+])
+def test_xadd_memory_forms(src):
+    oracle.check(
+        asm(src),
+        init=_init(rax=0x8877665544332211, rbx=oracle.MEM_BASE,
+                   rcx=0x0102030405060708),
+        mem=_MEM)
+
+
+@pytest.mark.parametrize("src", [
+    "xchg [rbx], eax",
+    "xchg [rbx], rax",
+    "xchg eax, [rbx]",
+    "xchg rax, [rbx+8]",
+    "xchg cx, [rbx+9]",
+    "xchg cl, [rbx+13]",
+    "lock xchg [rbx], eax",
+])
+def test_xchg_memory_forms(src):
+    oracle.check(
+        asm(src),
+        init=_init(rax=0x1122334455667788, rbx=oracle.MEM_BASE,
+                   rcx=0xDEADBEEF),
+        flags=(), mem=_MEM)
+
+
+def test_xadd_register_forms():
+    oracle.check(asm("xadd eax, ebx"), init=_init(rax=5, rbx=7))
+    oracle.check(asm("xadd rax, rbx"),
+                 init=_init(rax=0x7FFFFFFFFFFFFFFF, rbx=2))
+    oracle.check(asm("xadd al, cl"), init=_init(rax=0xAB, rcx=0xCD))
+    # Aliased operands double on real hardware (the destination write wins);
+    # Unicorn agrees, so the lift must reproduce the doubling exactly.
+    oracle.check(asm("xadd eax, eax"), init=_init(rax=0xFFFFFFFF))
+    oracle.check(asm("xadd rax, rax"), init=_init(rax=0x8000000000000001))
+
+
+def test_xadd_writeback_is_old_memory_value():
+    # The source register must end with the pre-increment memory content,
+    # not the sum: memory at [rbx] starts as the _MEM pattern bytes.
+    oracle.check(asm("lock xadd [rbx], eax"),
+                 init=_init(rax=1, rbx=oracle.MEM_BASE), mem=_MEM)
+
+
+def test_fuzz_lock_rmw():
+    rng = random.Random(0x10C4D)
+    for _ in range(120):
+        width, reg = rng.choice([("dword", "eax"), ("qword", "rax")])
+        disp = rng.randrange(0, 200, 8)
+        op = rng.choice(["add", "sub"])
+        if rng.random() < 0.5:
+            operand = str(rng.randint(-(2 ** 31), 2 ** 31 - 1))
+        else:
+            operand = reg
+        lines = [f"lock {op} {width} ptr [rbx+{disp}], {operand}"]
+        unary = rng.choice([None, "inc", "dec"])
+        if unary:
+            lines.append(f"lock {unary} {width} ptr [rbx+{disp}]")
+        init = [rng.getrandbits(64) for _ in range(16)]
+        init[L.GPR_NAMES.index("rbx")] = oracle.MEM_BASE
+        oracle.check(asm("; ".join(lines)), init=init, mem=_MEM)
+
+
 @pytest.mark.parametrize("src", [
     "call rax",             # call
     "ret 8",                # callee stack cleanup cannot use the common thunk
@@ -638,9 +757,12 @@ def test_fuzz_mem_ops():
     "lea rax, fs:[rbx]",    # segment-overridden lea
     # memory forms still outside the faithful subset
     "mov rax, fs:[rbx]",    # segment-overridden load
-    # Atomic memory exchange and LOCK-prefixed RMW are not synthesized.
-    "xchg [rbx], eax",
-    "lock add dword ptr [rbx], 1",
+    # LOCK-prefixed memory RMW forms without an atomic add primitive stay out
+    # (logical ops, unary, adc/sbb); register-only LOCK forms are invalid
+    # encodings iced refuses to decode at all.
+    "lock xor dword ptr [rbx], eax",
+    "lock neg dword ptr [rbx]",
+    "lock adc qword ptr [rbx], rax",
 ])
 def test_bailouts(src):
     with pytest.raises(L.LiftUnsupported):

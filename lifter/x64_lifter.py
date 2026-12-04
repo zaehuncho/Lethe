@@ -26,8 +26,12 @@ commits no register) on divide-by-zero or quotient overflow; SHLD/SHRD cover the
 32/64-bit register-destination double shifts; RIP-relative lea/load/store are
 ASLR-corrected through the live image-base local. Direct non-recursive calls to
 proven instruction boundaries inside the same selected extent preserve
-architectural stack effects and use shadow-validated VM returns. Atomic XCHG/LOCK
-forms, 64-bit DIV/IDIV, SHLD/SHRD memory or 16-bit forms, SIMD,
+architectural stack effects and use shadow-validated VM returns. LOCK-prefixed
+memory forms of ADD/SUB/INC/DEC and XADD lift through the bus-locked xadd{w} VM
+op (committing the sum atomically and recovering the old value for flags and
+register writeback), and memory XCHG -- implicitly locked on x86 -- lifts
+through the xchg{w} VM op. LOCK-prefixed logical/unary/adc/sbb memory forms,
+64-bit DIV/IDIV, SHLD/SHRD memory or 16-bit forms, SIMD,
 external/indirect/recursive calls, and unmodeled widths remain explicit
 whole-function bailouts.
 """
@@ -354,14 +358,21 @@ class _Lifter:
         off, width = self._reg_info(reg)      # bails on unsupported sub-register
         return reg, width
 
-    def _read_rmw_destination(self, instr):
+    def _read_rmw_destination(self, instr, *, atomic: bool = False):
         """Read operand zero into SA and preserve its destination geometry.
 
         Returns ``(register_or_none, width)``. For a memory destination the
         effective address is captured in T5 before any source evaluation, so a
         later store uses the exact address selected by the source instruction.
-        LOCK-prefixed forms remain rejected because VM load/operate/store is not
-        an atomic bus transaction.
+
+        LOCK-prefixed memory forms are only accepted with ``atomic=True`` (the
+        add/sub/inc/dec paths, which commit through the bus-locked xadd{w} VM
+        op). In that case SA is NOT populated here -- the atomic op itself
+        returns the old memory value, and the caller stores it into SA after
+        evaluating the source. Other LOCK-prefixed forms (logical RMW, unary,
+        shifts, adc/sbb) remain rejected: the VM has no atomic xor/and/or
+        primitive. LOCK on a register-only form is architecturally invalid and
+        iced decodes it as a bad instruction, so it never reaches this path.
         """
         kind = instr.op_kind(0)
         if kind == OpKind.REGISTER:
@@ -369,11 +380,14 @@ class _Lifter:
             self.rd_reg(dst); self.wr_local(SA)
             return dst, width
         if kind == OpKind.MEMORY:
-            if instr.has_lock_prefix:
-                raise LiftUnsupported("LOCK-prefixed memory RMW is not atomic in the VM")
+            locked = instr.has_lock_prefix
+            if locked and not atomic:
+                raise LiftUnsupported(
+                    "LOCK-prefixed memory RMW is only supported for add/sub/inc/dec")
             width = self._memory_width(instr)
             self._emit_effective_address(instr); self.wr_local(T5)
-            self.rd_local(T5); self.a(f"load{width}"); self.wr_local(SA)
+            if not locked:
+                self.rd_local(T5); self.a(f"load{width}"); self.wr_local(SA)
             return None, width
         raise LiftUnsupported("expected a register or memory destination")
 
@@ -448,17 +462,44 @@ class _Lifter:
         if width < 64:
             self.push_imm(_width_mask(width)); self.a("and")
 
+    def _locked_atomic_addend(self, instr, vmop: str) -> bool:
+        """True when this instruction is a LOCK-prefixed memory add/sub that
+        commits through the bus-locked xadd{w} VM op."""
+        return (instr.has_lock_prefix
+                and instr.op_kind(0) == OpKind.MEMORY
+                and vmop in ("add", "sub"))
+
+    def _emit_locked_xadd(self, vmop: str, width: int) -> None:
+        """Commit ``lock add/sub [mem], SB`` atomically and leave SA = old value.
+
+        Emits rd_local(T5) then the width-truncated addend (the two's-complement
+        negation of SB for sub) then xadd{w}: the VM op pops val then addr,
+        performs *addr += val as one bus-locked operation and pushes the OLD
+        zero-extended memory value, which lands in SA -- exactly what the
+        non-atomic path's load{width} produced, so result/flag computation
+        below is shared verbatim. The trailing store is skipped: the atomic op
+        already committed the updated memory."""
+        self.rd_local(T5)
+        self.rd_local(SB)
+        if vmop == "sub":
+            self.a("neg")
+        self.a(f"xadd{width}")
+        self.wr_local(SA)
+
     def _binop(self, instr, vmop: str, kind: str, writeback: bool = True,
                set_cf: bool = True) -> None:
         """dst = dst OP src, computing flags. kind in {add,sub,logical}."""
-        dst, width = self._read_rmw_destination(instr)
+        atomic = writeback and self._locked_atomic_addend(instr, vmop)
+        dst, width = self._read_rmw_destination(instr, atomic=atomic)
         signbit = _width_signbit(width)
         # SB = src (same width as dst; immediate masked to width)
         self.push_operand(instr, 1, width); self.wr_local(SB)
+        if atomic:
+            self._emit_locked_xadd(vmop, width)
         # SR = (SA OP SB) masked to width
         self.rd_local(SA); self.rd_local(SB); self.a(vmop)
         self._mask_sr(width); self.wr_local(SR)
-        if writeback:
+        if writeback and not atomic:
             self._write_rmw_destination(dst, width)
         live = self._get_live_flags(instr.ip)
         if kind == "add":
@@ -594,16 +635,80 @@ class _Lifter:
         self.a.label(write); self.wr_reg(dst)
 
     def _xchg(self, instr) -> None:
-        if instr.op_kind(0) != OpKind.REGISTER or instr.op_kind(1) != OpKind.REGISTER:
-            raise LiftUnsupported("xchg memory forms require atomic semantics")
-        left, width = self.require_reg(instr, 0)
-        right, right_width = self.require_reg(instr, 1)
-        if right_width != width:
+        if instr.op_kind(0) == OpKind.REGISTER and instr.op_kind(1) == OpKind.REGISTER:
+            left, width = self.require_reg(instr, 0)
+            right, right_width = self.require_reg(instr, 1)
+            if right_width != width:
+                raise LiftUnsupported("xchg operands have different widths")
+            self.rd_reg(left); self.wr_local(SA)
+            self.rd_reg(right); self.wr_local(SB)
+            self.rd_local(SB); self.wr_reg(left)
+            self.rd_local(SA); self.wr_reg(right)
+            return
+        # Memory form: exactly one memory operand, exactly one register. XCHG
+        # with memory is implicitly bus-locked on x86 (no LOCK prefix needed),
+        # and the xchg{w} VM op is the matching atomic swap. No flags.
+        kinds = (instr.op_kind(0), instr.op_kind(1))
+        if kinds.count(OpKind.MEMORY) != 1 or kinds.count(OpKind.REGISTER) != 1:
+            raise LiftUnsupported("xchg requires a register pair or one memory operand")
+        reg_index = 0 if kinds[0] == OpKind.REGISTER else 1
+        reg, reg_width = self.require_reg(instr, reg_index)
+        width = self._memory_width(instr)
+        if reg_width != width:
             raise LiftUnsupported("xchg operands have different widths")
-        self.rd_reg(left); self.wr_local(SA)
-        self.rd_reg(right); self.wr_local(SB)
-        self.rd_local(SB); self.wr_reg(left)
-        self.rd_local(SA); self.wr_reg(right)
+        self._emit_effective_address(instr); self.wr_local(T5)
+        # xchg{w} pops val then addr, swaps atomically, pushes the OLD memory
+        # value -- which is exactly what the architecture writes back into the
+        # register operand.
+        self.rd_local(T5); self.rd_reg(reg); self.a(f"xchg{width}")
+        self.wr_reg(reg)
+
+    def _xadd(self, instr) -> None:
+        if instr.op_count != 2 or instr.op_kind(1) != OpKind.REGISTER:
+            raise LiftUnsupported("xadd requires a register source operand")
+        src, src_width = self.require_reg(instr, 1)
+        kind0 = instr.op_kind(0)
+        memory_form = kind0 == OpKind.MEMORY
+        if memory_form:
+            width = self._memory_width(instr)
+            dst = None
+        elif kind0 == OpKind.REGISTER:
+            dst, width = self.require_reg(instr, 0)
+        else:
+            raise LiftUnsupported("xadd destination must be a register or memory")
+        if src_width != width:
+            raise LiftUnsupported("xadd operands have different widths")
+        if memory_form:
+            # xadd [mem], reg: temp = *mem; *mem += reg; reg = temp. The memory
+            # half commits through the bus-locked xadd{w} VM op (faithful with
+            # or without a LOCK prefix: the interpreter is single-threaded);
+            # the op's pushed OLD value is the architectural writeback into
+            # the source register. Flags are exactly ADD's.
+            self._emit_effective_address(instr); self.wr_local(T5)
+            self.rd_reg(src); self.wr_local(SB)
+            self.rd_local(T5); self.rd_local(SB); self.a(f"xadd{width}")
+            self.wr_local(SA)
+        else:
+            self.rd_reg(dst); self.wr_local(SA)
+            self.rd_reg(src); self.wr_local(SB)
+        # SA = original destination value and SB = original source value for
+        # both forms. SR = (SA + SB) masked to width -- the sum xadd produces.
+        self.rd_local(SA); self.rd_local(SB); self.a("add")
+        self._mask_sr(width); self.wr_local(SR)
+        if memory_form:
+            # The atomic op already committed the sum to memory; the source
+            # register receives the OLD memory value.
+            self.rd_local(SA); self.wr_reg(src)
+        else:
+            # SRC receives the old destination value and DEST the sum. Writing
+            # SRC first and DEST last reproduces real hardware when both operands
+            # name the same register (xadd eax,eax doubles: the DEST write is the
+            # one that survives, proven against both Unicorn and physical x64 --
+            # the Intel pseudocode's sequential reading is misleading there).
+            self.rd_local(SA); self.wr_reg(src)
+            self.rd_local(SR); self.wr_reg(dst)
+        live = self._get_live_flags(instr.ip)
+        self.flags_add(signbit=_width_signbit(width), live_flags=live)
 
     def _bswap(self, instr) -> None:
         dst, width = self.require_reg(instr, 0)
@@ -671,12 +776,17 @@ class _Lifter:
 
     def _incdec(self, instr, add: bool) -> None:
         # inc/dec: like add/sub of 1 but PRESERVE CF (x64 semantics).
-        dst, width = self._read_rmw_destination(instr)
+        vmop = "add" if add else "sub"
+        atomic = self._locked_atomic_addend(instr, vmop)
+        dst, width = self._read_rmw_destination(instr, atomic=atomic)
         signbit = _width_signbit(width)
         self.push_imm(1); self.wr_local(SB)
+        if atomic:
+            self._emit_locked_xadd(vmop, width)
         self.rd_local(SA); self.rd_local(SB)
-        self.a("add" if add else "sub"); self._mask_sr(width); self.wr_local(SR)
-        self._write_rmw_destination(dst, width)
+        self.a(vmop); self._mask_sr(width); self.wr_local(SR)
+        if not atomic:
+            self._write_rmw_destination(dst, width)
         live = self._get_live_flags(instr.ip)
         (self.flags_add if add else self.flags_sub)(set_cf=False, signbit=signbit, live_flags=live)
 
@@ -1823,6 +1933,8 @@ class _Lifter:
                 self._shld_shrd(instr, left=False)
             elif m == Mnemonic.XCHG:
                 self._xchg(instr)
+            elif m == Mnemonic.XADD:
+                self._xadd(instr)
             elif m == Mnemonic.BSWAP:
                 self._bswap(instr)
             elif m in _SETCC:
@@ -1930,7 +2042,8 @@ def _compute_flag_liveness(instructions, base: int, end: int) -> dict[int, set[s
         elif m in (Mnemonic.ADC, Mnemonic.SBB):
             g.add("CF")
             k |= ALL_FLAGS
-        elif m in (Mnemonic.ADD, Mnemonic.SUB, Mnemonic.CMP, Mnemonic.NEG):
+        elif m in (Mnemonic.ADD, Mnemonic.SUB, Mnemonic.CMP, Mnemonic.NEG,
+                   Mnemonic.XADD):
             k |= ALL_FLAGS
         elif m in (Mnemonic.AND, Mnemonic.OR, Mnemonic.XOR, Mnemonic.TEST):
             k |= ALL_FLAGS

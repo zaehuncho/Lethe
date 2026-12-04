@@ -46,8 +46,12 @@ static uint32_t dvm_roll_width(uint8_t canon_op)
     }
 }
 
-/* 1 iff `op` is a defined opcode (canonical byte). Range-based: the ISA is a
- * contiguous 0x00..0x37 today; a byte outside that is a decode fault.
+/* 1 iff `op` is a defined opcode (canonical byte). Range-based: the base ISA is
+ * a contiguous 0x00..0x37 and the atomic read-modify-write block is 0xB2..0xB9
+ * (daedalus_vm.h DVM_XADD8..DVM_XCHG64); any other byte is a decode fault. The
+ * atomic block carries zero inline operand bytes (dvm_roll_width's default), so
+ * lifting LOCK-prefixed x64 forms into rolling/paged containers decodes exactly
+ * like the base memory ops.
  *
  * NOTE (rolling vs decoys): shuffled builds can mint DECOY opcodes that unmap to
  * canonical 0x80..0x90. Those are NOT supported inside a rolling container --
@@ -58,7 +62,7 @@ static uint32_t dvm_roll_width(uint8_t canon_op)
  * encoder optable together. */
 static int dvm_roll_opcode_valid(uint8_t op)
 {
-    return op <= 0x37;
+    return op <= 0x37 || (op >= 0xB2 && op <= 0xB9);
 }
 
 #ifdef DVM_SHUFFLED
