@@ -5,7 +5,7 @@ the end of an authenticated bytecode page really spans into the next page.  A
 length that is too SHORT would make a handler read operand bytes that were
 never fetched, so every base-ISA entry must equal 1 + operand width from
 daedalus_asm.OPCODES and shuffle_opcodes.CANONICAL_OPCODES, and every opcode
-outside the frozen 0x00..0x37 base ISA must fall back to the full fetch window.
+outside the contiguous 0x00..0x3A base ISA must fall back to the full fetch window.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from daedalus import daedalus_asm, shuffle_opcodes
 ROOT = Path(__file__).resolve().parents[1]
 VM_SOURCE = ROOT / "stub" / "src" / "daedalus_vm.c"
 VM_HEADER = ROOT / "stub" / "src" / "daedalus_vm.h"
-BASE_ISA_LAST = 0x37
+BASE_ISA_LAST = 0x3A
 
 
 def _fetch_length_function() -> str:
@@ -54,13 +54,13 @@ def test_fetch_window_covers_the_longest_instruction() -> None:
     assert re.search(r"uint8_t\s+fetch_window\[%d\];" % window, header)
     widest = max(width for _op, width, _kind in daedalus_asm.OPCODES.values())
     assert window == 1 + widest
-    assert "return op <= DVM_PICK ? 1u : DVM_FETCH_WINDOW;" in _fetch_length_function()
+    assert "return op <= DVM_STORE128A ? 1u : DVM_FETCH_WINDOW;" in _fetch_length_function()
 
 
 def test_every_base_isa_length_matches_the_assembler() -> None:
     enum = _c_enum_values()
     explicit = _explicit_lengths()
-    assert enum["DVM_PICK"] == BASE_ISA_LAST
+    assert enum["DVM_STORE128A"] == BASE_ISA_LAST
     by_value = {value: name for name, value in enum.items()}
     asm = {opcode: width for opcode, width, _kind in daedalus_asm.OPCODES.values()}
     canonical = {opcode: width

@@ -71,7 +71,7 @@ def test_tier2_opcodes_do_not_collide_with_existing_opcodes():
 def test_existing_opcode_count_unchanged_below_reserved_range():
     # Additive-only: everything below 0xA0 is exactly the pre-Tier-2 ISA.
     below_90 = {op for op in daedalus_asm.OPCODES.values() if op[0] < 0xA0}
-    assert len(below_90) == 0x38  # 0x00..0x37 inclusive
+    assert len(below_90) == 0x3B  # 0x00..0x3A inclusive
 
 
 # ---------------------------------------------------------------------------

@@ -170,6 +170,19 @@ def test_xmm_argument_and_return_values_pass_through_the_vm() -> None:
     )
 
 
+def test_lifted_volatile_xmm_state_synchronizes_across_a_native_call() -> None:
+    # The caller's lifted MOVQ must reach the native callee in XMM0, and the
+    # callee's volatile XMM0 result must become the caller's post-call VM state.
+    xmm = [0xDEADBEEFCAFEBABE, 0, 0, 0, 0, 0]
+    _check(
+        "sub rsp, 0x28; mov rbx, 0x1234567890ABCDEF; movq xmm0, rbx; "
+        f"mov rcx, 0x1122334455667788; call {_f(F1_RVA)}; "
+        "movq rax, xmm0; add rsp, 0x28; ret",
+        {F1_RVA: "movq xmm0, rcx; ret"},
+        xmm=xmm,
+    )
+
+
 def test_heap_writes_and_nested_native_calls() -> None:
     data = bytearray(0x100)
     _check(

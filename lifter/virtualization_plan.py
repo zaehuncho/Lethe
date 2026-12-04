@@ -1364,7 +1364,7 @@ def compile_virtualization_manifest(
             "unwind_materialized_and_registered": False,
             "whole_function_only": True,
             "xfg_function_hash_emitted": reserve_xfg_hash_slots,
-            "xmm_state_supported": False,
+            "xmm_state_supported": True,
             "return_address_shadow_validated": has_internal_calls,
         }
         if descriptor_version == DESCRIPTOR_VERSION_PAGED:

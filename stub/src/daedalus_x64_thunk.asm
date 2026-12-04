@@ -41,10 +41,10 @@
 ; unwind pass the same handler wipes the abandoned VM. The shim's return slot
 ; is copied at entry and rewritten before RET (the guest may have reused it).
 ;
-; XMM0-XMM5 are captured into the context and restored on exit: lifted code
-; never touches vector state, so values passed to and returned from native
-; callees flow through the VM, and the interpreter's own use of volatile XMM
-; registers is invisible to the caller.
+; XMM0-XMM15 are captured into the context because lifted VM code models the
+; complete legacy vector register file. Volatile XMM0-XMM5 are restored from
+; the final VM context (including native call-out results); nonvolatile
+; XMM6-XMM15 are restored from private entry copies as the Win64 ABI requires.
 ;
 ; On success, volatile GPRs come from the VM, RAX is the function return, and
 ; Win64 nonvolatiles are restored from private copies. Physical return RFLAGS
@@ -87,12 +87,12 @@ CTX_R13             EQU CTX + 104
 CTX_R14             EQU CTX + 112
 CTX_R15             EQU CTX + 120
 CTX_RFLAGS          EQU CTX + 128
-CTX_XMM             EQU CTX + 136       ; XMM0..XMM5, 16 bytes each
-CTX_VM_STATE        EQU CTX + 232
-CTX_UNWIND_SLOTS    EQU CTX + 240
-CTX_TAIL_TARGET     EQU CTX + 248       ; DaedalusX64Context is 256 bytes
+CTX_XMM             EQU CTX + 136       ; XMM0..XMM15, 16 bytes each
+CTX_VM_STATE        EQU CTX + 392
+CTX_UNWIND_SLOTS    EQU CTX + 400
+CTX_TAIL_TARGET     EQU CTX + 408       ; DaedalusX64Context is 416 bytes
 
-SAVE_RBX            EQU CTX + 256
+SAVE_RBX            EQU CTX + 416
 SAVE_RBP            EQU SAVE_RBX + 8
 SAVE_RSI            EQU SAVE_RBX + 16
 SAVE_RDI            EQU SAVE_RBX + 24
@@ -100,7 +100,17 @@ SAVE_R12            EQU SAVE_RBX + 32
 SAVE_R13            EQU SAVE_RBX + 40
 SAVE_R14            EQU SAVE_RBX + 48
 SAVE_R15            EQU SAVE_RBX + 56
-RET_COPY            EQU SAVE_RBX + 64   ; private copy of the return-to-shim
+SAVE_XMM6           EQU SAVE_RBX + 64   ; private Win64-nonvolatile copies
+SAVE_XMM7           EQU SAVE_XMM6 + 16
+SAVE_XMM8           EQU SAVE_XMM6 + 32
+SAVE_XMM9           EQU SAVE_XMM6 + 48
+SAVE_XMM10          EQU SAVE_XMM6 + 64
+SAVE_XMM11          EQU SAVE_XMM6 + 80
+SAVE_XMM12          EQU SAVE_XMM6 + 96
+SAVE_XMM13          EQU SAVE_XMM6 + 112
+SAVE_XMM14          EQU SAVE_XMM6 + 128
+SAVE_XMM15          EQU SAVE_XMM6 + 144
+RET_COPY            EQU SAVE_XMM6 + 160 ; private copy of the return-to-shim
 U_RBX               EQU RET_COPY + 8    ; unwind-visible nonvolatile slots
 U_RBP               EQU U_RBX + 8
 U_RSI               EQU U_RBX + 16
@@ -182,7 +192,7 @@ daedalus_x64_enter_common PROC FRAME
     .savereg r15, U_R15
     .endprolog
 
-    ; Capture the remaining GPRs (untouched so far) and XMM0-XMM5.
+    ; Capture the remaining GPRs (untouched so far) and XMM0-XMM15.
     mov     [rsp + CTX_RCX], rcx
     mov     [rsp + CTX_RDX], rdx
     mov     [rsp + CTX_RBX], rbx
@@ -203,6 +213,16 @@ daedalus_x64_enter_common PROC FRAME
     movups  [rsp + CTX_XMM + 48], xmm3
     movups  [rsp + CTX_XMM + 64], xmm4
     movups  [rsp + CTX_XMM + 80], xmm5
+    movups  [rsp + CTX_XMM + 96], xmm6
+    movups  [rsp + CTX_XMM + 112], xmm7
+    movups  [rsp + CTX_XMM + 128], xmm8
+    movups  [rsp + CTX_XMM + 144], xmm9
+    movups  [rsp + CTX_XMM + 160], xmm10
+    movups  [rsp + CTX_XMM + 176], xmm11
+    movups  [rsp + CTX_XMM + 192], xmm12
+    movups  [rsp + CTX_XMM + 208], xmm13
+    movups  [rsp + CTX_XMM + 224], xmm14
+    movups  [rsp + CTX_XMM + 240], xmm15
     mov     QWORD PTR [rsp + CTX_VM_STATE], 0
     lea     rax, [rsp + U_RBX]
     mov     [rsp + CTX_UNWIND_SLOTS], rax
@@ -217,6 +237,16 @@ daedalus_x64_enter_common PROC FRAME
     mov     [rsp + SAVE_R13], r13
     mov     [rsp + SAVE_R14], r14
     mov     [rsp + SAVE_R15], r15
+    movups  [rsp + SAVE_XMM6], xmm6
+    movups  [rsp + SAVE_XMM7], xmm7
+    movups  [rsp + SAVE_XMM8], xmm8
+    movups  [rsp + SAVE_XMM9], xmm9
+    movups  [rsp + SAVE_XMM10], xmm10
+    movups  [rsp + SAVE_XMM11], xmm11
+    movups  [rsp + SAVE_XMM12], xmm12
+    movups  [rsp + SAVE_XMM13], xmm13
+    movups  [rsp + SAVE_XMM14], xmm14
+    movups  [rsp + SAVE_XMM15], xmm15
 
     ; The exact return address is the two-byte short jump. Its following qword
     ; is the generated function's descriptor pointer.
@@ -259,6 +289,19 @@ dvm_restore_context:
     movups  xmm3, [rsp + CTX_XMM + 48]
     movups  xmm4, [rsp + CTX_XMM + 64]
     movups  xmm5, [rsp + CTX_XMM + 80]
+
+    ; XMM6-XMM15 are Win64-nonvolatile: internal lifted writes stay VM-local
+    ; while the ABI boundary restores the caller's entry values.
+    movups  xmm6, [rsp + SAVE_XMM6]
+    movups  xmm7, [rsp + SAVE_XMM7]
+    movups  xmm8, [rsp + SAVE_XMM8]
+    movups  xmm9, [rsp + SAVE_XMM9]
+    movups  xmm10, [rsp + SAVE_XMM10]
+    movups  xmm11, [rsp + SAVE_XMM11]
+    movups  xmm12, [rsp + SAVE_XMM12]
+    movups  xmm13, [rsp + SAVE_XMM13]
+    movups  xmm14, [rsp + SAVE_XMM14]
+    movups  xmm15, [rsp + SAVE_XMM15]
 
     ; VM-produced volatile state is observable on success. On failure these are
     ; the original captured values. RSP is restored structurally below.

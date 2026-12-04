@@ -21,6 +21,7 @@ from daedalus_ref import RefVM  # noqa: E402
 import x64_lifter as L  # noqa: E402
 
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_64  # noqa: E402
+from unicorn import x86_const as _uc_x86  # noqa: E402
 from unicorn.x86_const import (  # noqa: E402
     UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
     UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
@@ -38,6 +39,7 @@ _UC_REGS = [UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
             UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
             UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
             UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15]
+_UC_XMMS = [getattr(_uc_x86, f"UC_X86_REG_XMM{i}") for i in range(16)]
 FLAG_BIT = {"CF": 0, "PF": 2, "ZF": 6, "SF": 7, "OF": 11}
 _FLAG_LOCAL = {"CF": L.CF, "PF": L.PF, "ZF": L.ZF, "SF": L.SF, "OF": L.OF}
 
@@ -46,8 +48,8 @@ def _default_init():
     return [0] * 16
 
 
-def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE,
-                gs_base=0):
+def _run_unicorn_state(code: bytes, init, mem=None, mem_base=MEM_BASE,
+                       code_base=BASE, xmm_init=None, gs_base=0):
     mu = Uc(UC_ARCH_X86, UC_MODE_64)
     if gs_base:
         from unicorn.x86_const import UC_X86_REG_GS_BASE
@@ -68,12 +70,32 @@ def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE,
     mu.reg_write(UC_X86_REG_EFLAGS, 0x2)   # minimal: modeled arithmetic flags = 0
     for reg, val in zip(_UC_REGS, init):
         mu.reg_write(reg, val & MASK64)
+    initial_xmm = list(xmm_init) if xmm_init is not None else [0] * 16
+    if len(initial_xmm) != 16:
+        raise ValueError("xmm_init must contain exactly 16 register values")
+    for reg, val in zip(_UC_XMMS, initial_xmm):
+        mu.reg_write(reg, val & ((1 << 128) - 1))
     mu.emu_start(code_base, code_base + len(code))
     regs = [mu.reg_read(reg) & MASK64 for reg in _UC_REGS]
+    xmms = [mu.reg_read(reg) & ((1 << 128) - 1) for reg in _UC_XMMS]
     ef = mu.reg_read(UC_X86_REG_EFLAGS)
     flags = {f: (ef >> b) & 1 for f, b in FLAG_BIT.items()}
     out_mem = bytes(mu.mem_read(mem_base, len(mem))) if mem is not None else None
+    return regs, flags, out_mem, xmms
+
+
+def run_unicorn(code: bytes, init, mem=None, mem_base=MEM_BASE, code_base=BASE,
+                gs_base=0):
+    regs, flags, out_mem, _xmms = _run_unicorn_state(
+        code, init, mem, mem_base, code_base, gs_base=gs_base)
     return regs, flags, out_mem
+
+
+def run_unicorn_xmm(code: bytes, init=None, xmm_init=None, mem=None,
+                    mem_base=MEM_BASE, code_base=BASE, gs_base=0):
+    return _run_unicorn_state(
+        code, list(init) if init is not None else _default_init(), mem,
+        mem_base, code_base, xmm_init, gs_base)
 
 
 def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
@@ -97,6 +119,69 @@ def run_daedalus(code: bytes, init, mem=None, mem_base=MEM_BASE,
              for f, off in _FLAG_LOCAL.items()}
     out_mem = bytes(vm.mem) if mem is not None else None
     return regs, flags, out_mem
+
+
+def run_daedalus_xmm(code: bytes, init=None, xmm_init=None, mem=None,
+                     mem_base=MEM_BASE, lift_base=BASE, image_base=0, *,
+                     optimize_flags=True, gs_base=0):
+    init = list(init) if init is not None else _default_init()
+    initial_xmm = list(xmm_init) if xmm_init is not None else [0] * 16
+    if len(initial_xmm) != 16:
+        raise ValueError("xmm_init must contain exactly 16 register values")
+    blob = daedalus_asm.assemble(L.lift_function(
+        code, base=lift_base, optimize_flags=optimize_flags))
+    ds = struct.unpack_from("<H", blob, 0)[0]
+    data, prog = blob[2:2 + ds], blob[2 + ds:]
+    vm = RefVM(prog, data, args=[],
+               mem=(bytes(mem) if mem is not None else None), mem_base=mem_base)
+    for i in range(16):
+        vm.locals[i * 8:i * 8 + 8] = (init[i] & MASK64).to_bytes(8, "little")
+        offset = L.XMM_BASE + i * L.XMM_LANE_SIZE
+        value = initial_xmm[i] & ((1 << 128) - 1)
+        vm.locals[offset:offset + 16] = value.to_bytes(16, "little")
+    vm.locals[L.IMAGE_BASE:L.IMAGE_BASE + 8] = (
+        image_base & MASK64).to_bytes(8, "little")
+    vm.locals[L.GS_BASE:L.GS_BASE + 8] = (gs_base & MASK64).to_bytes(8, "little")
+    vm.run()
+    regs = [int.from_bytes(vm.locals[i * 8:i * 8 + 8], "little") for i in range(16)]
+    flags = {name: int.from_bytes(vm.locals[offset:offset + 8], "little")
+             for name, offset in _FLAG_LOCAL.items()}
+    xmms = [
+        int.from_bytes(
+            vm.locals[L.XMM_BASE + i * L.XMM_LANE_SIZE:
+                      L.XMM_BASE + (i + 1) * L.XMM_LANE_SIZE], "little")
+        for i in range(16)
+    ]
+    out_mem = bytes(vm.mem) if mem is not None else None
+    return regs, flags, out_mem, xmms
+
+
+def check_xmm(code: bytes, init=None, xmm_init=None,
+              flags=("CF", "PF", "ZF", "SF", "OF"), *, mem=None,
+              mem_base=MEM_BASE, lift_base=BASE, image_base=0,
+              code_base=BASE, optimize_flags=True, gs_base=0):
+    init = list(init) if init is not None else _default_init()
+    initial_xmm = list(xmm_init) if xmm_init is not None else [0] * 16
+    ur, uf, um, ux = run_unicorn_xmm(
+        code, init, initial_xmm, mem, mem_base, code_base, gs_base)
+    dr, df, dm, dx = run_daedalus_xmm(
+        code, init, initial_xmm, mem, mem_base, lift_base, image_base,
+        optimize_flags=optimize_flags, gs_base=gs_base)
+    if mem is not None:
+        assert um == dm, (f"memory mismatch:\n  unicorn ={um.hex()}\n"
+                          f"  daedalus={dm.hex()}")
+    for index, (native, lifted) in enumerate(zip(ur, dr)):
+        assert native == lifted, (
+            f"reg {L.GPR_NAMES[index]} mismatch: unicorn=0x{native:016X} "
+            f"daedalus=0x{lifted:016X}")
+    for index, (native, lifted) in enumerate(zip(ux, dx)):
+        assert native == lifted, (
+            f"xmm{index} mismatch: unicorn=0x{native:032X} "
+            f"daedalus=0x{lifted:032X}")
+    for flag in flags:
+        assert uf[flag] == df[flag], (
+            f"flag {flag} mismatch: unicorn={uf[flag]} daedalus={df[flag]}")
+    return (ur, uf, ux), (dr, df, dx)
 
 
 def check(code: bytes, init=None, flags=("CF", "PF", "ZF", "SF", "OF"), mem=None,
@@ -303,8 +388,10 @@ def check_function_exits(code: bytes, init=None,
 #     `window_qwords` qwords at the guest RSP (home space + stack arguments);
 #   * every guest GPR except RSP and the arithmetic flags go in; every GPR
 #     except RSP and the callee's flags come back;
-#   * XMM0-XMM5 (the Win64 volatile vector argument/return registers the VM
-#     never touches) pass through the call-out unchanged by the interpreter;
+#   * XMM0-XMM5 (the Win64 volatile vector argument/return registers) are
+#     synchronized from the VM-local XMM state into the callee and back;
+#     XMM6-XMM15 remain VM-local across the call because the Win64 ABI makes
+#     them nonvolatile;
 #   * pointer writes into guest memory land directly; a byte the callee changed
 #     in its own argument-area copy is written back to the guest window.
 # The only state allowed to differ is guest-stack memory below the call-time
@@ -415,7 +502,11 @@ class UnicornCallout:
         for name, bit in FLAG_BIT.items():
             eflags |= flags[name] << bit
         mu.reg_write(UC_X86_REG_EFLAGS, eflags)
-        for reg, value in zip(_xmm_regs(), self.xmm):
+        current_xmm = []
+        for index in range(6):
+            off = L.XMM_BASE + index * L.XMM_LANE_SIZE
+            current_xmm.append(int.from_bytes(vm.locals[off:off + 16], "little"))
+        for reg, value in zip(_xmm_regs(), current_xmm):
             mu.reg_write(reg, value)
         mu.emu_start(target, CALLOUT_SENTINEL)
         if mu.reg_read(UC_X86_REG_RSP) != callee_rsp + 8:
@@ -429,6 +520,9 @@ class UnicornCallout:
             off = _FLAG_LOCAL[name]
             vm.locals[off:off + 8] = ((ef >> bit) & 1).to_bytes(8, "little")
         self.xmm = [mu.reg_read(reg) for reg in _xmm_regs()]
+        for index, value in enumerate(self.xmm):
+            off = L.XMM_BASE + index * L.XMM_LANE_SIZE
+            vm.locals[off:off + 16] = (value & ((1 << 128) - 1)).to_bytes(16, "little")
         # Pointer writes land directly in guest memory ...
         vm.mem[:] = bytes(mu.mem_read(self.stack_base, len(vm.mem)))
         for index, (base, blob) in enumerate(vm.regions):
@@ -450,8 +544,8 @@ def check_native_calls(code: bytes, init=None,
 
     `callees` maps image RVAs to native callee code, `slots` maps pointer-slot
     RVAs to target RVAs (an IAT-like table read by `call [rip+disp]`), `data`
-    seeds a writable heap region at MEM_BASE, and `xmm` seeds XMM0-XMM5 (the
-    lifted body never touches them; callees may). Unicorn runs everything
+    seeds a writable heap region at MEM_BASE, and `xmm` seeds volatile
+    XMM0-XMM5. Unicorn runs everything
     natively; the VM runs the lifted bytecode with `UnicornCallout`. GPRs, the
     requested flags, XMM0-XMM5, the heap, the pointer slots and the guest stack
     must match, except guest-stack bytes below a call-time RSP that a native
@@ -543,6 +637,9 @@ def check_native_calls(code: bytes, init=None,
                mem_base=stack_base, callout=callout, regions=regions)
     for i in range(16):
         vm.locals[i * 8:i * 8 + 8] = (init[i] & MASK64).to_bytes(8, "little")
+    for i in range(6):
+        off = L.XMM_BASE + i * L.XMM_LANE_SIZE
+        vm.locals[off:off + 16] = (xmm[i] & ((1 << 128) - 1)).to_bytes(16, "little")
     vm.locals[L.IMAGE_BASE:L.IMAGE_BASE + 8] = (
         runtime_image_base & MASK64).to_bytes(8, "little")
     halt = vm.run()

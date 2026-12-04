@@ -198,7 +198,7 @@ def test_valid_local_branch_leaf_emits_complete_manifest() -> None:
         "unwind_materialized_and_registered": False,
         "whole_function_only": True,
         "xfg_function_hash_emitted": False,
-        "xmm_state_supported": False,
+        "xmm_state_supported": True,
         "return_address_shadow_validated": False,
     }
     assert function.internal_call_rvas == ()

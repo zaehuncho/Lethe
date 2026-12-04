@@ -108,6 +108,9 @@ CANONICAL_OPCODES = OrderedDict([
     ('store16',        (0x35, 0, 'none')),
     ('rot3',           (0x36, 0, 'none')),
     ('pick',           (0x37, 1, 'imm')),
+    ('store128',       (0x38, 0, 'none')),
+    ('load128a',       (0x39, 0, 'none')),
+    ('store128a',      (0x3A, 0, 'none')),
     # -- tier-2 exception/unwind opcodes (reserved; P0 scaffolding only) --
     # Mirrors daedalus_asm.py's OPCODES 1:1 -- see lifter/EXCEPTION_FRAME_DESIGN.md
     # SS8 and lifter/exception_frame.py. 0xA0-0xA9 (not the spec's example
@@ -140,7 +143,7 @@ CANONICAL_OPCODES = OrderedDict([
     ('jmp_import',             (0xB1, 2, 'imm')),
     # -- atomic read-modify-write opcodes (dispatched) --
     # Mirrors daedalus_asm.py's OPCODES 1:1. 0xB2-0xB9 continues the 0xB0-0xB1
-    # carve-block precedent, clear of 0x00-0x37 real opcodes, 0x80-0x90 decoys,
+    # carve-block precedent, clear of 0x00-0x3A real opcodes, 0x80-0x90 decoys,
     # and 0xFF trap. Unlike the reserved blocks above these carry real dispatch
     # cases in daedalus_vm.c (MSVC interlocked intrinsics); they are the VM
     # backend for LOCK-prefixed x64 RMW forms and memory XCHG. Zero inline
@@ -158,7 +161,7 @@ CANONICAL_OPCODES = OrderedDict([
     ('xchg64',                 (0xB9, 0, 'none')),
 ])
 
-NUM_REAL = len(CANONICAL_OPCODES)       # 76 (56 base + 10 tier-2 + 2 indirect + 8 atomic)
+NUM_REAL = len(CANONICAL_OPCODES)       # 79 (59 base + 10 tier-2 + 2 indirect + 8 atomic)
 NUM_DECOYS = 17                         # ~30% of real count
 DECOY_CANONICAL_BASE = 0x80             # canonical IDs 0x80..0x90
 TRAP_CANONICAL = 0xFF                   # unmap value for trap slots
@@ -465,7 +468,7 @@ def emit_c_header(result):
     lines.append(
         "/* Maps wire byte -> canonical byte for dispatch.                     */")
     lines.append(
-        "/*   real: 0x00..0x37, 0xA0..0xA9, 0xB0..0xB9  |  decoy: 0x80..0x90 */")
+        "/*   real: 0x00..0x3A, 0xA0..0xA9, 0xB0..0xB9  |  decoy: 0x80..0x90 */")
     lines.append("")
     lines.append("static const uint8_t DVM_OPCODE_UNMAP[256] = {")
     for row in range(16):
@@ -571,7 +574,7 @@ def verify_shuffle(result):
                 handler_variants):
             errors.append("FAIL: handler variant profile hash mismatch")
 
-    # 1. All 56 real opcodes must have unique wire bytes.
+    # 1. All 79 real opcodes must have unique wire bytes.
     real_wires = list(real_map.values())
     if len(real_wires) != len(set(real_wires)):
         dups = [w for w in real_wires if real_wires.count(w) > 1]

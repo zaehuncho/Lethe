@@ -247,7 +247,7 @@ def test_unreachable_code_is_dead_and_lifts_to_a_trap() -> None:
 
 
 def test_reachable_unsupported_code_still_rejects() -> None:
-    reachable = _asm("test ecx, ecx; jz odd; ret; odd: movaps xmm0, [rcx]; ret")
+    reachable = _asm("test ecx, ecx; jz odd; ret; odd: addps xmm0, xmm1; ret")
     with pytest.raises(lifter.LiftUnsupported):
         lifter.lift_function(reachable, base=_CODE_RVA, strict_frame=True)
 
@@ -303,7 +303,9 @@ def test_code_address_inside_the_extent_is_rejected_in_production(source) -> Non
 def test_locals_layout_matches_runtime_header() -> None:
     header = (ROOT / "stub/src/daedalus_vm.h").read_text(encoding="utf-8")
     assert lifter.GUEST_RIP == 512 and lifter.GS_BASE == 520
-    assert lifter.LOCALS_NEEDED == 536
+    assert lifter.XMM_BASE == 536
+    assert lifter.LOCALS_NEEDED == 792
     assert "#define DVM_X64_LOCAL_GUEST_RIP 512" in header
     assert "#define DVM_X64_LOCAL_GS_BASE  520" in header
-    assert "#define DVM_X64_LOCALS_REQUIRED 536" in header
+    assert "#define DVM_X64_LOCAL_XMM_BASE  536" in header
+    assert "#define DVM_X64_LOCALS_REQUIRED 792" in header

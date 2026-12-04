@@ -74,6 +74,9 @@ OPCODE_TABLE = {
     0x35: ('store16',        0, 'none'),
     0x36: ('rot3',           0, 'none'),
     0x37: ('pick',           1, 'imm'),
+    0x38: ('store128',       0, 'none'),
+    0x39: ('load128a',       0, 'none'),
+    0x3A: ('store128a',      0, 'none'),
     # -- tier-2 exception/unwind opcodes (reserved; P0 scaffolding only) --
     # See lifter/EXCEPTION_FRAME_DESIGN.md SS8 (P0 rollout gate) and
     # daedalus_asm.py's OPCODES table (single source of truth kept in sync

@@ -87,7 +87,16 @@ extern "C" {
 /* VA a top-level tail jump leaves to (0 = ordinary return); exported into
  * DaedalusX64Context.tail_target for the entry shim to jump to. */
 #define DVM_X64_LOCAL_TAIL_TARGET 528
-#define DVM_X64_LOCALS_REQUIRED 536
+/* Sixteen legacy XMM registers as two little-endian qwords each. Placed after
+ * the Cut 12/13 native-frame locals so no existing offset moves. */
+#define DVM_X64_XMM_COUNT       16u
+#define DVM_X64_XMM_LANES       2u
+#define DVM_X64_XMM_QWORDS      32u
+#define DVM_X64_XMM_VOLATILE_COUNT 6u
+#define DVM_X64_XMM_VOLATILE_QWORDS 12u
+#define DVM_X64_LOCAL_XMM_BASE  536
+#define DVM_X64_XMM_STRIDE      16
+#define DVM_X64_LOCALS_REQUIRED 792
 
 #define DVM_X64_RFLAGS_CF (UINT64_C(1) << 0)
 #define DVM_X64_RFLAGS_PF (UINT64_C(1) << 2)
@@ -108,17 +117,16 @@ extern "C" {
  * RSP that the common bridge keeps free of its own state; the lifter proves
  * every selected function stays inside it (lifter/x64_lifter.py
  * GUEST_STACK_BYTES). A call-out copies at most that much of the guest frame
- * as the callee's home space + stack arguments. XMM0-XMM5 (the Win64 volatile
- * vector argument/return registers, never touched by lifted code) are carried
- * in the context so values pass through the VM to and from native callees. */
+ * as the callee's home space + stack arguments. All sixteen XMM registers are
+ * captured in the context for lifted VM-local state; only volatile XMM0-XMM5
+ * are carried into and back from native callees, exactly like the Win64 ABI. */
 #define DVM_X64_GUEST_STACK_BYTES 4096u
 #define DVM_X64_CALLOUT_WINDOW_QWORDS 512u
-#define DVM_X64_XMM_QWORDS 12u
 
 typedef struct DaedalusX64Context {
     uint64_t gpr[DVM_X64_GPR_COUNT];
     uint64_t rflags;
-    uint64_t xmm[DVM_X64_XMM_QWORDS];   /* XMM0..XMM5, low qword first */
+    uint64_t xmm[DVM_X64_XMM_QWORDS];   /* XMM0..XMM15, low qword first */
     /* Exception plumbing (stub/src/daedalus_x64_thunk.asm). vm_state points at
      * the running DaedalusVM while daedalus_vm_exec_x64* executes, else 0.
      * unwind_slots, set by the common bridge, points at its unwind-visible
@@ -143,7 +151,7 @@ typedef struct DaedalusX64Callout {
     uint64_t return_va;                /* +144 original return-site VA (unwind) */
     uint64_t unwind_rsp;               /* +152 guest RSP at the CALL (unwind)   */
     uint64_t window_bytes;             /* +160 guest argument window, 32..4096  */
-    uint64_t xmm[DVM_X64_XMM_QWORDS];  /* +168 in/out XMM0..XMM5               */
+    uint64_t xmm[DVM_X64_XMM_VOLATILE_QWORDS]; /* +168 in/out XMM0..XMM5     */
     uint64_t vm_state;                 /* +264 owning DaedalusVM (unwind wipe)  */
 } DaedalusX64Callout;
 
@@ -175,7 +183,7 @@ int daedalus_x64_callout(DaedalusX64Callout *frame);
 #define DVM_X64_DESCRIPTOR_SIZE    24u
 #define DVM_X64_PAGED_DESCRIPTOR_VERSION 4u
 #define DVM_X64_PAGED_DESCRIPTOR_SIZE    40u
-#define DVM_X64_CONTEXT_SIZE       256u
+#define DVM_X64_CONTEXT_SIZE       416u
 
 typedef struct DaedalusX64Descriptor {
     uint32_t version;
@@ -284,6 +292,9 @@ typedef enum VvmOpcode {
     DVM_STORE16     = 0x35, /* pop val, pop addr -> *(uint16_t *)addr = val  */
     DVM_ROT3        = 0x36, /* rotate top 3: [c b a] -> [a c b] (top=b)     */
     DVM_PICK        = 0x37, /* 1 byte n: copy stack[sp-1-n] to top (0=DUP)  */
+    DVM_STORE128    = 0x38, /* pop hi,lo,addr -> one unaligned 16-byte store */
+    DVM_LOAD128A    = 0x39, /* aligned addr -> replace with low, push high     */
+    DVM_STORE128A   = 0x3A, /* pop hi,lo,aligned addr -> one aligned store    */
 
     /*
      * Tier-2 exception/unwind opcodes -- RESERVED, NOT DISPATCHED.
@@ -326,7 +337,7 @@ typedef enum VvmOpcode {
      * 0x2C is DVM_DIV. Repurposing them would break the existing wire-format
      * round-trip. 0xB0-0xB1 is the next free range above the 0xA0-0xA9
      * exception block (lifter/EXCEPTION_FRAME_DESIGN.md SS8), clear of
-     * 0x00-0x37 (real opcodes), 0x80-0x90 (decoys), and 0xFF (trap).
+     * 0x00-0x3A (real opcodes), 0x80-0x90 (decoys), and 0xFF (trap).
      *
      * These values are not referenced by any `case` in daedalus_vm.c's
      * dispatch switch in this pass -- a wire byte in this range still falls
@@ -344,7 +355,7 @@ typedef enum VvmOpcode {
      * Atomic read-modify-write opcodes -- DISPATCHED.
      *
      * 0xB2-0xB9 continues the 0xB0-0xB1 carve-block precedent: the next free
-     * range, clear of 0x00-0x37 (real opcodes), 0x80-0x90 (decoys), and 0xFF
+     * range, clear of 0x00-0x3A (real opcodes), 0x80-0x90 (decoys), and 0xFF
      * (trap). These carry real dispatch cases in daedalus_vm.c built on the
      * MSVC interlocked intrinsics: pop val, pop addr; DVM_XADD*w does
      * *addr += val atomically at width w and pushes the OLD zero-extended
@@ -451,9 +462,8 @@ typedef struct DaedalusVM {
     VvmRolling     roll;       /* history-keyed decode state (per-run)       */
 #endif
     /* x64 call-out state (DVM_CALL_IMPORT). Only daedalus_vm_exec_x64* enable
-     * call-outs; the vector registers are imported from / committed to the
-     * DaedalusX64Context like the GPR locals. */
-    uint64_t       x64_xmm[DVM_X64_XMM_QWORDS];
+     * call-outs. XMM locals are authoritative; XMM0-XMM5 are synchronized with
+     * each native call-out frame. */
     int            x64_callouts;
     uint64_t       x64_context;   /* DaedalusX64Context* (unwind wipe), or 0 */
 } DaedalusVM;

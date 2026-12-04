@@ -90,13 +90,16 @@ OPCODES = {
     'store16':        (0x35, 0, 'none'),
     'rot3':           (0x36, 0, 'none'),
     'pick':           (0x37, 1, 'imm'),
+    'store128':       (0x38, 0, 'none'),
+    'load128a':       (0x39, 0, 'none'),
+    'store128a':      (0x3A, 0, 'none'),
     # -- tier-2 exception/unwind opcodes (reserved; P0 scaffolding only) --
     # Space 0xA0-0xA9 reserved per lifter/EXCEPTION_FRAME_DESIGN.md SS8 (P0
     # rollout gate). The spec names 0x90-0x99 as an example range, but that
     # collides with shuffle_opcodes.py's DECOY_CANONICAL_BASE (0x80) + 17
     # decoy slots (0x80..0x90 inclusive) -- 0x90 is a decoy canonical ID in
     # that per-build obfuscation layer, so a real opcode can never use it.
-    # 0xA0-0xA9 is the next free range (clear of 0x00-0x37 real opcodes,
+    # 0xA0-0xA9 is the next free range (clear of 0x00-0x3A real opcodes,
     # 0x80-0x90 decoys, and 0xFF trap). See shuffle_opcodes.py's
     # CANONICAL_OPCODES, which mirrors this same range. No interpreter logic
     # lands in this pass -- see lifter/exception_frame.py for the
@@ -120,7 +123,7 @@ OPCODES = {
     # the required u16 import_index. Repurposing them would break the
     # existing wire-format round-trip. 0xB0-0xB1 is the next free range above
     # the 0xA0-0xA9 exception block (lifter/EXCEPTION_FRAME_DESIGN.md SS8),
-    # clear of 0x00-0x37 real opcodes, 0x80-0x90 decoys, and 0xFF trap.
+    # clear of 0x00-0x3A real opcodes, 0x80-0x90 decoys, and 0xFF trap.
     # No interpreter logic lands in this pass -- see lifter/import_dispatch.py
     # for the Python dispatch stub that raises NotImplementedError until a
     # later agent implements P1 (SS3.1-SS3.5).
@@ -128,8 +131,8 @@ OPCODES = {
     'jmp_import':             (0xB1, 2, 'imm'),    # SS3.2 tail-call via resolved IAT slot
     # -- atomic read-modify-write opcodes --
     # 0xB2-0xB9 continues the carve-block precedent of 0xB0-0xB1: the next free
-    # range, clear of 0x00-0x37 real opcodes, 0x80-0x90 decoys, and 0xFF trap.
-    # The frozen base ISA (0x00..0x37, pinned by tests/test_daedalus_fetch_length.py)
+    # range, clear of 0x00-0x3A real opcodes, 0x80-0x90 decoys, and 0xFF trap.
+    # The contiguous base ISA (0x00..0x3A, pinned by tests/test_daedalus_fetch_length.py)
     # is untouched. These ARE dispatched (unlike the reserved blocks above):
     # pop val, pop addr; xadd*w does *addr += val atomically at width w and
     # pushes the OLD zero-extended value; xchg*w swaps and pushes the OLD value.

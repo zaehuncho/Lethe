@@ -27,7 +27,7 @@
  * over the canonical table with wire == canonical for every entry. Matches
  * lifter/virtualization_plan.py OpcodeTable.canonical().sha256. */
 #define DVM_OPCODE_MAPPING_SHA256 \
-    "676c8be314bf5d578e1e18b1848df90c6632e20770b4dbc3dc4edb75814b52ce"
+    "8f1bd1fb5520a2f7b14a53bbcae332efd735919ce9751b2912d0a6003aefe51d"
 #define DVM_HANDLER_VARIANT_SHA256 \
     "41b31ad73ed541bd478cc97567fdee815d4154666608703b7e1ac2ebcc8b873d"
 #define DVM_HANDLER_VARIANT_ADD    0
@@ -56,6 +56,42 @@ __declspec(dllexport) const char daedalus_handler_variant_sha256[] =
 
 /* Forward-declare the MASM trampoline for N_CALL_PTR (daedalus_trampoline.asm). */
 extern uint64_t daedalus_trampoline_call(void *func, int argc, const uint64_t *argv);
+
+/* One-instruction MASM boundaries for DVM_STORE128/LOAD128A/STORE128A.
+ * Small unit harnesses that link this file without the MASM helper resolve
+ * portable fallbacks so the interpreter links; production lethe_stub_x64 and
+ * the XMM-native proofs link the real single-instruction boundaries. The
+ * fallbacks are intentionally only link fillers for harnesses that never
+ * execute 128-bit opcodes: they cannot reproduce cross-page store atomicity
+ * or the exact aligned-SSE fault vector. */
+extern void dvm_store128_unaligned(void *destination, uint64_t low, uint64_t high);
+extern void dvm_load128_aligned(const void *source, uint64_t *low, uint64_t *high);
+extern void dvm_store128_aligned(void *destination, uint64_t low, uint64_t high);
+void dvm_store128_unaligned_fallback(void *destination, uint64_t low, uint64_t high)
+{
+    uint64_t *out = (uint64_t *)destination;
+    out[0] = low;
+    out[1] = high;
+}
+void dvm_load128_aligned_fallback(const void *source, uint64_t *low, uint64_t *high)
+{
+    const uint64_t *in = (const uint64_t *)source;
+    if (((uintptr_t)source & 15u) != 0)
+        *((volatile uint64_t *)(uintptr_t)0) = 0;
+    *low = in[0];
+    *high = in[1];
+}
+void dvm_store128_aligned_fallback(void *destination, uint64_t low, uint64_t high)
+{
+    uint64_t *out = (uint64_t *)destination;
+    if (((uintptr_t)destination & 15u) != 0)
+        *((volatile uint64_t *)(uintptr_t)0) = 0;
+    out[0] = low;
+    out[1] = high;
+}
+#pragma comment(linker, "/alternatename:dvm_store128_unaligned=dvm_store128_unaligned_fallback")
+#pragma comment(linker, "/alternatename:dvm_load128_aligned=dvm_load128_aligned_fallback")
+#pragma comment(linker, "/alternatename:dvm_store128_aligned=dvm_store128_aligned_fallback")
 
 /* Native x64 call-out (daedalus_x64_callout.asm). Unit-test harnesses that link
  * this file without the MASM routine resolve the name to a fail-closed
@@ -175,10 +211,11 @@ static int dvm_paged_open(DaedalusVM *vm, uint32_t page_index)
 
 /* Total encoded length (opcode + inline operands) of a canonical opcode, used
  * only to decide whether an instruction near the end of a page really crosses
- * into the next page. Opcodes outside the frozen 0x00..0x37 base ISA return the
- * full fetch window, i.e. exactly the pre-existing behaviour, so ISA additions
- * stay correct without touching this table. tests/test_daedalus_fetch_length.py
- * pins every entry against daedalus_asm.OPCODES. */
+ * into the next page. Opcodes outside the contiguous 0x00..0x3A base ISA return
+ * the full fetch window, i.e. exactly the pre-existing conservative behaviour,
+ * so future ISA additions stay correct without touching this table.
+ * tests/test_daedalus_fetch_length.py pins every entry against
+ * daedalus_asm.OPCODES. */
 #define DVM_FETCH_WINDOW 9u
 static __forceinline uint32_t dvm_fetch_length(uint8_t op)
 {
@@ -192,7 +229,7 @@ static __forceinline uint32_t dvm_fetch_length(uint8_t op)
     case DVM_PUSH_IMM64:
         return 9u;
     default:
-        return op <= DVM_PICK ? 1u : DVM_FETCH_WINDOW;
+        return op <= DVM_STORE128A ? 1u : DVM_FETCH_WINDOW;
     }
 }
 
@@ -325,9 +362,13 @@ static __forceinline uint64_t dvm_sem_cmp_ne(uint64_t a, uint64_t b)
 
 /* ---- x64 native call-out (DVM_CALL_IMPORT) ------------------------------ */
 
+static void dvm_x64_local_write(DaedalusVM *vm, uint32_t off, uint64_t value);
+static uint64_t dvm_x64_local_read(const DaedalusVM *vm, uint32_t off);
+
 /* Mirrors daedalus_ref.py RefVM 'call_import' + lifter/oracle.py
- * UnicornCallout. Guest GPRs, CF/PF/ZF/SF/OF and XMM0-XMM5 go to the callee;
- * every GPR except RSP, the callee's arithmetic flags and XMM0-XMM5 come back.
+ * UnicornCallout. Guest GPRs, CF/PF/ZF/SF/OF and volatile XMM0-XMM5 go to the callee
+ * from the authoritative VM-local XMM state; every GPR except RSP, the
+ * callee's arithmetic flags and XMM0-XMM5 come back into those locals.
  * The MASM routine copies `window_qwords` qwords from the guest RSP as the
  * callee's home space + stack arguments and writes back only bytes the callee
  * changed there. Returns 0, or -1 (VM fault) on a malformed request. */
@@ -360,8 +401,11 @@ static int dvm_x64_callout_service(DaedalusVM *vm, uint64_t target,
     frame.return_va = return_va;
     frame.unwind_rsp = frame.gpr[DVM_X64_RSP];
     frame.window_bytes = (uint64_t)window_qwords * 8u;
-    for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
-        frame.xmm[i] = vm->x64_xmm[i];
+    for (i = 0; i < DVM_X64_XMM_VOLATILE_QWORDS; i++) {
+        uint32_t off = DVM_X64_LOCAL_XMM_BASE +
+            (i / 2u) * DVM_X64_XMM_STRIDE + (i & 1u) * 8u;
+        frame.xmm[i] = dvm_x64_local_read(vm, off);
+    }
     frame.vm_state = (uint64_t)(uintptr_t)vm;
 
     rc = daedalus_x64_callout(&frame);
@@ -379,8 +423,11 @@ static int dvm_x64_callout_service(DaedalusVM *vm, uint64_t target,
             vm->locals[flag_map[i].local] =
                 (uint8_t)((frame.rflags & flag_map[i].bit) ? 1u : 0u);
         }
-        for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
-            vm->x64_xmm[i] = frame.xmm[i];
+        for (i = 0; i < DVM_X64_XMM_VOLATILE_QWORDS; i++) {
+            uint32_t off = DVM_X64_LOCAL_XMM_BASE +
+                (i / 2u) * DVM_X64_XMM_STRIDE + (i & 1u) * 8u;
+            dvm_x64_local_write(vm, off, frame.xmm[i]);
+        }
     }
     scrub = (volatile uint8_t *)&frame;
     for (i = 0; i < (uint32_t)sizeof(frame); i++)
@@ -578,6 +625,40 @@ static int dvm_run(DaedalusVM *vm)
             uint64_t addr, val;
             if (dvm_pop(vm, &val) || dvm_pop(vm, &addr)) return -1;
             *(uint64_t *)(uintptr_t)addr = val;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_STORE128: {
+            uint64_t addr, low, high;
+            if (dvm_pop(vm, &high) || dvm_pop(vm, &low) || dvm_pop(vm, &addr))
+                return -1;
+            dvm_store128_unaligned((void *)(uintptr_t)addr, low, high);
+            vm->pc += 1;
+            break;
+        }
+        case DVM_LOAD128A: {
+            uint64_t addr, low, high;
+            if (vm->sp <= 0 || vm->sp >= DVM_STACK_SIZE)
+                return -1;
+            addr = vm->stack[vm->sp - 1];
+            dvm_load128_aligned((const void *)(uintptr_t)addr, &low, &high);
+            /* Commit stack state only after the aligned read succeeds. */
+            vm->stack[vm->sp - 1] = low;
+            vm->stack[vm->sp] = high;
+            vm->sp += 1;
+            vm->pc += 1;
+            break;
+        }
+        case DVM_STORE128A: {
+            uint64_t addr, low, high;
+            if (vm->sp < 3)
+                return -1;
+            addr = vm->stack[vm->sp - 3];
+            low = vm->stack[vm->sp - 2];
+            high = vm->stack[vm->sp - 1];
+            dvm_store128_aligned((void *)(uintptr_t)addr, low, high);
+            /* Preserve the operand stack when the aligned store faults. */
+            vm->sp -= 3;
             vm->pc += 1;
             break;
         }
@@ -1425,8 +1506,11 @@ static void dvm_x64_import(DaedalusVM *vm,
     dvm_x64_local_write(vm, DVM_X64_LOCAL_GS_BASE,
                         (uint64_t)(uintptr_t)NtCurrentTeb());
     dvm_x64_local_write(vm, DVM_X64_LOCAL_TAIL_TARGET, 0);
-    for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
-        vm->x64_xmm[i] = context->xmm[i];
+    for (i = 0; i < DVM_X64_XMM_QWORDS; i++) {
+        uint32_t off = DVM_X64_LOCAL_XMM_BASE +
+            (i / 2u) * DVM_X64_XMM_STRIDE + (i & 1u) * 8u;
+        dvm_x64_local_write(vm, off, context->xmm[i]);
+    }
     vm->x64_callouts = 1;
     vm->x64_context = (uint64_t)(uintptr_t)context;
 }
@@ -1561,8 +1645,11 @@ static void dvm_x64_export(const DaedalusVM *vm,
     if (dvm_x64_local_read(vm, DVM_X64_LOCAL_OF) & 1u)
         flags |= DVM_X64_RFLAGS_OF;
     context->rflags = flags;
-    for (i = 0; i < DVM_X64_XMM_QWORDS; i++)
-        context->xmm[i] = vm->x64_xmm[i];
+    for (i = 0; i < DVM_X64_XMM_QWORDS; i++) {
+        uint32_t off = DVM_X64_LOCAL_XMM_BASE +
+            (i / 2u) * DVM_X64_XMM_STRIDE + (i & 1u) * 8u;
+        context->xmm[i] = dvm_x64_local_read(vm, off);
+    }
     context->tail_target = dvm_x64_local_read(vm, DVM_X64_LOCAL_TAIL_TARGET);
 }
 

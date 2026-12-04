@@ -281,6 +281,43 @@ class RefVM:
                 if not isinstance(buf, bytearray):
                     raise DaedalusError("store into read-only data")
                 buf[idx:idx + size] = (val & ((1 << (8 * size)) - 1)).to_bytes(size, 'little')
+            elif m == 'store128':
+                high = self._pop(); low = self._pop(); addr = self._pop()
+                buf, idx = self._mem_ref(addr, 16)
+                if not isinstance(buf, bytearray):
+                    raise DaedalusError("store into read-only data")
+                buf[idx:idx + 16] = (low.to_bytes(8, 'little') +
+                                     high.to_bytes(8, 'little'))
+            elif m == 'load128a':
+                # Aligned form: inspect but do not pop the address until the
+                # architectural load is known not to fault. On success the
+                # address is replaced by the low lane and the high lane pushes.
+                if not self.stack:
+                    raise DaedalusError("stack underflow")
+                if len(self.stack) >= DVM_STACK_SIZE:
+                    raise DaedalusError("stack overflow")
+                addr = self.stack[-1]
+                if addr & 15:
+                    raise DaedalusError("aligned 128-bit load is unaligned")
+                buf, idx = self._mem_ref(addr, 16)
+                low = int.from_bytes(buf[idx:idx + 8], 'little')
+                high = int.from_bytes(buf[idx + 8:idx + 16], 'little')
+                self.stack[-1] = low
+                self.stack.append(high)
+            elif m == 'store128a':
+                # Peek at addr/low/high so an alignment or memory fault leaves
+                # both memory and the VM operand stack uncommitted.
+                if len(self.stack) < 3:
+                    raise DaedalusError("stack underflow")
+                addr, low, high = self.stack[-3:]
+                if addr & 15:
+                    raise DaedalusError("aligned 128-bit store is unaligned")
+                buf, idx = self._mem_ref(addr, 16)
+                if not isinstance(buf, bytearray):
+                    raise DaedalusError("store into read-only data")
+                buf[idx:idx + 16] = (low.to_bytes(8, 'little') +
+                                     high.to_bytes(8, 'little'))
+                del self.stack[-3:]
             elif m in ('xadd8', 'xadd16', 'xadd32', 'xadd64',
                        'xchg8', 'xchg16', 'xchg32', 'xchg64'):
                 # Atomic read-modify-write (mirror daedalus_vm.c DVM_XADD*/DVM_XCHG*):

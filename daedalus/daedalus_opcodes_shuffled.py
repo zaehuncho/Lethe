@@ -63,37 +63,40 @@ SHUFFLED_OPCODES = {
     'store16'               : (0x02, 0, 'none'),
     'rot3'                  : (0xB3, 0, 'none'),
     'pick'                  : (0x97, 1, 'imm'),
-    'fault_raise'           : (0x72, 4, 'imm'),
-    'fault_raise_record'    : (0xFC, 2, 'imm'),
-    'fault_begin_try'       : (0xF8, 2, 'imm'),
-    'fault_end_try'         : (0xB5, 2, 'imm'),
-    'fault_handler_dispatch': (0xDE, 2, 'imm'),
-    'fault_continue'        : (0x5C, 0, 'none'),
-    'fault_rethrow'         : (0x83, 0, 'none'),
-    'cleanup_push'          : (0xD0, 2, 'imm'),
-    'cleanup_pop'           : (0x9A, 0, 'none'),
-    'cleanup_pop_quiet'     : (0x3A, 0, 'none'),
-    'call_import'           : (0x5A, 2, 'imm'),
-    'jmp_import'            : (0x7A, 2, 'imm'),
-    'xadd8'                 : (0x3B, 0, 'none'),
-    'xadd16'                : (0x19, 0, 'none'),
-    'xadd32'                : (0xC2, 0, 'none'),
-    'xadd64'                : (0x78, 0, 'none'),
-    'xchg8'                 : (0x1D, 0, 'none'),
-    'xchg16'                : (0x73, 0, 'none'),
-    'xchg32'                : (0x28, 0, 'none'),
-    'xchg64'                : (0x44, 0, 'none'),
+    'store128'              : (0x72, 0, 'none'),
+    'load128a'              : (0xFC, 0, 'none'),
+    'store128a'             : (0xF8, 0, 'none'),
+    'fault_raise'           : (0xB5, 4, 'imm'),
+    'fault_raise_record'    : (0xDE, 2, 'imm'),
+    'fault_begin_try'       : (0x5C, 2, 'imm'),
+    'fault_end_try'         : (0x83, 2, 'imm'),
+    'fault_handler_dispatch': (0xD0, 2, 'imm'),
+    'fault_continue'        : (0x9A, 0, 'none'),
+    'fault_rethrow'         : (0x3A, 0, 'none'),
+    'cleanup_push'          : (0x5A, 2, 'imm'),
+    'cleanup_pop'           : (0x7A, 0, 'none'),
+    'cleanup_pop_quiet'     : (0x3B, 0, 'none'),
+    'call_import'           : (0x19, 2, 'imm'),
+    'jmp_import'            : (0xC2, 2, 'imm'),
+    'xadd8'                 : (0x78, 0, 'none'),
+    'xadd16'                : (0x1D, 0, 'none'),
+    'xadd32'                : (0x73, 0, 'none'),
+    'xadd64'                : (0x28, 0, 'none'),
+    'xchg8'                 : (0x44, 0, 'none'),
+    'xchg16'                : (0x4D, 0, 'none'),
+    'xchg32'                : (0xCD, 0, 'none'),
+    'xchg64'                : (0x8F, 0, 'none'),
 }
 
 # Decoy wire bytes (single-byte no-op instructions for noise insertion)
-DECOY_WIRE_BYTES = [0x4D, 0xCD, 0x8F, 0x4E, 0xB0, 0x79, 0x57, 0x7D, 0x8E, 0x21, 0xA1, 0xF7, 0xBE, 0x38, 0xEE, 0x10, 0xCB]
+DECOY_WIRE_BYTES = [0x4E, 0xB0, 0x79, 0x57, 0x7D, 0x8E, 0x21, 0xA1, 0xF7, 0xBE, 0x38, 0xEE, 0x10, 0xCB, 0xA0, 0x05, 0x85]
 
 # Fraction of real instructions to pad with randomly-inserted decoy bytes
 NOISE_RATIO = 0.15
 
 # Reproducible build seed (hex)
 BUILD_SEED = 'a8088df29c2372fba7637e9d737e308b4d4c667752d7e986da66d51581dad14d'
-OPCODE_MAPPING_SHA256 = 'b4e28c2d43bf39b2f85398237c7c2f8215869ae60825ec14c5387676b4ec3cf2'
+OPCODE_MAPPING_SHA256 = '8e4324e3ee8f0de1c07b12a54daa03748d127dc5c0f073df9b8ba67906abfb69'
 HANDLER_VARIANTS = {'add': 1, 'sub': 0, 'xor': 1, 'and': 0, 'or': 0, 'neg': 0, 'cmp_eq': 1, 'cmp_ne': 0}
 HANDLER_VARIANT_SHA256 = 'ad5d30f90147d20e34ac5653cd66c164cbb9430208f47be0ee18173a863f2235'
 
