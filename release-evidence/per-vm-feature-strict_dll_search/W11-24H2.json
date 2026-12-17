@@ -1,0 +1,23 @@
+﻿{
+    "schema":  1,
+    "vm_name":  "W11-24H2",
+    "vm_snapshot":  "windows-sandbox-fresh",
+    "artifact_kind":  "exe",
+    "artifact_sha256":  "c2eb50ed1a46e1ff1e2f28d6849fcb17f4b139c30ab4eec99d6f8a20cfdbca81",
+    "guest_artifact_sha256":  "c2eb50ed1a46e1ff1e2f28d6849fcb17f4b139c30ab4eec99d6f8a20cfdbca81",
+    "stub_sha256":  "f8c78c011fab8d749fde6fc1517455f6b6ca173b05aff6c54485f68f272bafc0",
+    "source_commit":  "24bc752d9f237a1581c84d6c713a4475d4cdf2e3",
+    "windows_version":  "10.0.26100",
+    "defender_signature_date":  "2026-12-16T18:42:30Z",
+    "defender_signature_age_hours":  5,
+    "defender_scan_verdict":  "clean",
+    "defender_scan_output":  "Scan starting...\r\nScan finished.\r\nScanning C:\\scan-staging\\strict_dll_search.exe found no threats.\r\n\n",
+    "authenticode_status":  "NotSigned",
+    "authenticode_signer":  "",
+    "authenticode_timestamp_valid":  false,
+    "launch_exit_code":  0,
+    "launch_crash_dump_path":  null,
+    "launch_duration_ms":  426,
+    "evidence_captured_at":  "2026-12-17T00:37:47Z",
+    "feature":  "hardening.strict_dll_search"
+}

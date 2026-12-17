@@ -1,0 +1,96 @@
+{
+  "artifact": "lethe_stub_x64.dll",
+  "cmake_generator": "Visual Studio 17 2022",
+  "cmake_platform": "x64",
+  "cmake_version": "4.4.0",
+  "compiler_id": "MSVC",
+  "compiler_version": "19.44.35228.0",
+  "configuration": "Release",
+  "ctest": {
+    "passed": 12,
+    "total": 12
+  },
+  "ctest_version": "4.4.0",
+  "dependency_locks": {
+    "pyproject.toml": "fb8509806c796c97bc50054ff663d49d0e0eceacdd6df73c96710de0cf8abf67",
+    "uv.lock": "cbb1daa244a4d69841c35df3289e13c5e0feda5b897ecbdf97a0ab63d3741de5"
+  },
+  "dvm_block_runtime": true,
+  "dvm_handler_variant_sha256": "e87f507975f7b49071ad9d8d2c24eff262db62f59f3b46e4b72c616d71a36601",
+  "dvm_native_map_sha256": "9a75a8f85dcbdc1f7442049d7708a842b1c6da056adadc2d0c11e035f13d085b",
+  "dvm_opcode_mapping_sha256": "6fef0e869787c7ac60119669004a2e1a76bf57ea94383d8fa51907011b82eacf",
+  "dvm_operand_masks_sha256": "e49fe35ba687a2382fba9238bd41a0187ea7f50c15f9647836153686e42501e9",
+  "dvm_paged_runtime": true,
+  "dvm_python_map_sha256": "c514315d5c5979af07e0d1510679f314087051b8adda4e0cd434cc98dafad382",
+  "dvm_rolling": false,
+  "dvm_shuffle_seed": "1daa83d801003a566dd92bed09f5bd6eddf385de99ad57c30e624402475d3425",
+  "dvm_value_mask_sha256": "9af4503c9c9abb41eea5092a556e650c142f63a897db99ff7c6c515b2d3a9a83",
+  "evidence": [
+    {
+      "path": "evidence/source-policy.json",
+      "sha256": "536d386697f173048b759f21240a05d99de8f6888e2a59fd35ef194970183c91"
+    },
+    {
+      "path": "evidence/uv-sync.json",
+      "sha256": "f97392519ddec32ea5cb4f2ad320f2f35824e53916a320531e1179ddae7f2971"
+    },
+    {
+      "path": "evidence/cmake-configure.json",
+      "sha256": "a6817ffa3c8493a7be1d446b8fae8f2f9fe4d70386d3f5b674dcc57ada3b87aa"
+    },
+    {
+      "path": "evidence/cmake-build.json",
+      "sha256": "4282f7d6babc04a2d8ee0b265ed0e8b7f6f464b6ed3ddc172635dabd3b5eacc7"
+    },
+    {
+      "path": "evidence/ctest-inventory.json",
+      "sha256": "c10c134772420521a6f9b92a66b5b058029a5f3f7b621517a9f008e351a519b4"
+    },
+    {
+      "path": "evidence/ctest.json",
+      "sha256": "32c5d6dc0c5cb04a5b50d844301ef8cc4c8b9ec04f2d1b53512230c1b55d45db"
+    },
+    {
+      "path": "evidence/roundtrip-fixture-build.json",
+      "sha256": "894cef8fb91457ce9221857ac42284a451d2dfb9e236e21b1e49f04c91efb0bd"
+    },
+    {
+      "path": "evidence/roundtrip.json",
+      "sha256": "248e53e42200e922a1d4d83da7d0755dc4421d6d510607d6dc8573cebf19f69d"
+    },
+    {
+      "path": "evidence/production-corpus-build.json",
+      "sha256": "f6a9f71400a0986b132847583e8b18985c3c6358e7903ec24dc1528a23772bc8"
+    },
+    {
+      "path": "evidence/production-corpus.json",
+      "sha256": "1a6ac09beb30c36be6376a37ce83a85e54e3ef166bb51074f9d7f60c71e9878a"
+    },
+    {
+      "path": "evidence/production-gate.json",
+      "sha256": "b38e73589add1811f749ac3caf23e0981ae8fe56c2e3a938ed7d52c6ba0de9cd"
+    },
+    {
+      "path": "evidence/production-evidence.json",
+      "sha256": "2b85a60708c4609c009516ffecfbab3e58f23137a2365d896e1fdb1787c6c4fb"
+    }
+  ],
+  "native_roundtrip": "passed",
+  "native_roundtrip_actual": {
+    "passed": 19,
+    "total": 19
+  },
+  "native_sources_sha256": "33d1498b16867ba8bcaf4f950172a02c224917e19a209988de00920e3ce6d3cb",
+  "production_scope": "v1",
+  "provenance_status": "clean",
+  "python_version": "3.12.10",
+  "reproducible_link": "/Brepro",
+  "schema": 1,
+  "sha256": "f8c78c011fab8d749fde6fc1517455f6b6ca173b05aff6c54485f68f272bafc0",
+  "size_bytes": 254976,
+  "source_commit": "0121eafe8ddc402fd84731c740d04bf21d38396f",
+  "source_dirty": false,
+  "uv_version": "0.11.29",
+  "warning_policy": "/W4 /WX /Brepro",
+  "windows_sdk_version": ""
+}

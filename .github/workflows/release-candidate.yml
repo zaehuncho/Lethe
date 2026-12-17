@@ -1,0 +1,96 @@
+name: stage native release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Full committed source SHA to reproduce
+        required: true
+        type: string
+      shuffle_seed:
+        description: Even-length lowercase hexadecimal Daedalus shuffle seed
+        required: true
+        type: string
+      release_artifact_path:
+        description: Optional path to the exact packed v1 EXE in the evidence checkout
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # Give the "release" environment required reviewers in the repository
+    # settings, so a dispatch waits for the owner's approval.
+    environment: release
+    steps:
+      # Before any code from the checkout runs: inputs must be plain values,
+      # so none can become an extra promote_stub.py argument.
+      - name: Validate inputs
+        shell: powershell
+        env:
+          LETHE_RELEASE_COMMIT: ${{ inputs.source_commit }}
+          LETHE_RELEASE_SEED: ${{ inputs.shuffle_seed }}
+          LETHE_RELEASE_ARTIFACT: ${{ inputs.release_artifact_path }}
+        run: |
+          if ($env:LETHE_RELEASE_COMMIT -cnotmatch '^[0-9a-f]{40}$') { throw 'source_commit must be a full 40-digit lowercase commit SHA' }
+          if ($env:LETHE_RELEASE_SEED -cnotmatch '^([0-9a-f]{2}){1,64}$') { throw 'shuffle_seed must be lowercase hex, an even number of digits, at most 128' }
+          if ($env:LETHE_RELEASE_ARTIFACT -and ($env:LETHE_RELEASE_ARTIFACT -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$' -or $env:LETHE_RELEASE_ARTIFACT -match '\.\.')) {
+            throw 'release_artifact_path must be a relative path of letters, digits, . _ - and /, without ..'
+          }
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Only a commit already on main can become a release candidate: a fork's
+      # pull-request head is fetchable by SHA, but is not on main.
+      - name: Require a commit on main
+        shell: powershell
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'source_commit is not on main' }
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install locked environment
+        run: |
+          python -m pip install uv==0.11.29
+          uv sync --frozen --group dev
+      - name: Run v1 EXE release gates
+        shell: powershell
+        env:
+          LETHE_RELEASE_COMMIT: ${{ inputs.source_commit }}
+          LETHE_RELEASE_SEED: ${{ inputs.shuffle_seed }}
+          LETHE_RELEASE_ARTIFACT: ${{ inputs.release_artifact_path }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne $env:LETHE_RELEASE_COMMIT) {
+            throw "Checkout mismatch: expected $env:LETHE_RELEASE_COMMIT, got $actual"
+          }
+          $releaseArtifact = @()
+          if ($env:LETHE_RELEASE_ARTIFACT) {
+            $releaseArtifact = @('--release-artifact', $env:LETHE_RELEASE_ARTIFACT)
+          }
+          .\.venv\Scripts\python.exe .\tools\promote_stub.py --scope v1-exe `
+            --source-commit $env:LETHE_RELEASE_COMMIT --shuffle-seed $env:LETHE_RELEASE_SEED `
+            --stage-dir .\.test-release-candidate @releaseArtifact
+          exit $LASTEXITCODE
+      - name: Retain staging evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lethe-native-candidate-${{ inputs.source_commit }}
+          path: |
+            .test-release-candidate/evidence/
+            .test-release-candidate/promotion-result.json
+            .test-release-candidate/lethe_stub_x64.dll
+            .test-release-candidate/lethe_stub_x64.manifest.json
+            .test-release-candidate/lethe_stub_x64.dll.manifest.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+

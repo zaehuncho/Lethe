@@ -1,0 +1,29 @@
+# Single-host deployment. From the repository root:
+#   docker compose -f shard_server/docker-compose.yml run --rm shard-server \
+#       python -m shard_server init --hostname shard.example.com
+#   docker compose -f shard_server/docker-compose.yml up -d
+services:
+  shard-server:
+    build:
+      context: ..
+      dockerfile: shard_server/Dockerfile
+    image: lethe-shard-server:latest
+    restart: unless-stopped
+    ports:
+      - "443:8443"
+    volumes:
+      - shard-data:/data
+    environment:
+      LETHE_SHARD_WORKERS: "2"
+      # Optional: inject secrets from a secret manager instead of /data/secrets
+      # LETHE_SHARD_DATA_KEY: "<64 hex>"
+      # LETHE_SHARD_IP_SALT: "<64 hex>"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+volumes:
+  shard-data:

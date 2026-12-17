@@ -1,0 +1,102 @@
+{
+  "files": {
+    "bootstrap/CMakeLists.txt": "cd68382c3b0b6e9fddae3e8336e2c65b2042f3fd5eea85f3f5dfc8e44008f413",
+    "bootstrap/broker_binding.h.in": "7c84039742262004317fcf50610c7f9b893e468d5fb75fac2480737e38d44577",
+    "bootstrap/broker_handoff.c": "681d6a0b52ae1fa725d9b4159b8cdcf1a93dc90bd94339940ef0a30f1567b714",
+    "bootstrap/broker_handoff.h": "f7f76263e1fdf18bdad828ec2502d2dd7a7e423aa470a319d734761d973d6f9b",
+    "bootstrap/shard_bootstrap.c": "1266d2821989963f5bc7998592551380c25a551c4474346961db87138fc36f2f",
+    "bootstrap/tests/broker_handoff_test.c": "73d4c025375976ce032f4cc6f352be08f5d5819664bc297346e76d846be960b8",
+    "daedalus/generate_programs.py": "c0e0a3b47493d7b48b8ed1ed2ac3dbb2a3794738c299690a85a71e1b3e6eef35",
+    "lethe.py": "25ce5f0438b9523520fc320d993aeb97aab2f29ab76372f1b770854b83b20044",
+    "packer/assemble.py": "367511865f8b588a547ba653ebbc8e53d0c55e6fda4d2035b5744b79a52657ce",
+    "packer/container.py": "60bfdfbd29dd429f6e4ebe03f5774dd349eb1aa7b8c5bfe8ecca756a53448ad8",
+    "packer/keyed_validation.py": "de386de31054dcdb4651a842ecdc92214061ebaf8b2e5fb3ca0945dee6dae742",
+    "packer/orchestrator.py": "8e8a2b6a725b812120060a4b10eebba02d9e0706c637af7637957ec978ee66ed",
+    "packer/report.py": "8a958ab186aa378368035fd8eaded105a85c316e10770a0cc18d40d60b994241",
+    "stub/src/pack_info.h": "171f7db08723afd858cd881cf9157e3b968c7d8dd4db09262607c7e57224f510",
+    "stub/src/pe_loader.c": "489469bf88bd3664bb7f0015aaec421db7b50ef1dd2e21c6851d41bef5230c40"
+  },
+  "forbidden_markers": [
+    "NV_RT_GATE",
+    "orion-entitlement-v1",
+    "/api/shard/retrieve",
+    "CryptUnprotectData",
+    "WinHttpOpen",
+    "shard_xor.vasm",
+    "X-Orion-Admin-Secret",
+    "LETHE_SHARD_ADMIN_SECRET",
+    "LETHE_SHARD_EDGE_AUTH",
+    "LETHE_SHARD_ADMIN_TOTP",
+    "LETHE_SHARD_PUBLISHER_SECRET"
+  ],
+  "protocol": "venice-server-shard-v3-pipe",
+  "release_command": {
+    "forbidden_flags": [
+      "--anti-debug",
+      "--memory-guard"
+    ],
+    "required_flags": [
+      "--process-hardening",
+      "--server-shard",
+      "--enable-experimental-server-shard",
+      "--shard-reason",
+      "--allow-static-server-shard"
+    ],
+    "requires_default_cli": true
+  },
+  "required_markers": {
+    "bootstrap/CMakeLists.txt": [
+      "LETHE_BROKER_SHA256",
+      "LETHE_BROKER_SHA256_NORMALIZED",
+      "must be exactly 64 hexadecimal characters"
+    ],
+    "bootstrap/broker_binding.h.in": [
+      "LETHE_BROKER_SHA256_HEX",
+      "@LETHE_BROKER_BINDING_MARKER_PREFIX@@LETHE_BROKER_SHA256_NORMALIZED@"
+    ],
+    "bootstrap/broker_handoff.c": [
+      "BCRYPT_SHA256_ALGORITHM",
+      "BCryptFinishHash",
+      "TokenElevation"
+    ],
+    "bootstrap/broker_handoff.h": [
+      "lethe_sha256_file_handle",
+      "lethe_current_process_elevated"
+    ],
+    "bootstrap/shard_bootstrap.c": [
+      "VSG3",
+      "FILE_TYPE_PIPE",
+      "launch_sibling_broker",
+      "LETHE_BROKER_SHA256_HEX",
+      "lethe_current_process_elevated(&elevated)"
+    ],
+    "bootstrap/tests/broker_handoff_test.c": [
+      "SHA-256(\"abc\")",
+      "LETHE_BROKER_BINDING_MARKER_PREFIX"
+    ],
+    "packer/assemble.py": [
+      "The stub reads one 32-byte shard only from the broker's VSG3 stdin frame"
+    ],
+    "packer/container.py": [
+      "FLAG_SERVER_SHARD_PIPE = 1 << 9"
+    ],
+    "packer/keyed_validation.py": [
+      "FLAG_SERVER_SHARD_PIPE"
+    ],
+    "packer/orchestrator.py": [
+      "/api/shard/v3/store",
+      "V3 KMS gate",
+      "offline release signature"
+    ],
+    "stub/src/pack_info.h": [
+      "LETHE_FLAG_SERVER_SHARD_PIPE 0x200u"
+    ],
+    "stub/src/pe_loader.c": [
+      "\"VSG3\"",
+      "LETHE_FLAG_SERVER_SHARD_PIPE",
+      "No environment, command-line, disk, or cache fallback exists"
+    ]
+  },
+  "schema": "lethe.venice_server_shard_v3_qualification.v1",
+  "v3_source_commit": "f5b796b2560571bd6f8ba9dd8c5d970529a9bdec"
+}

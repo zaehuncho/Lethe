@@ -1,0 +1,6 @@
+; Import library source for the stub's only CSPRNG import (crypto.c).
+; bcryptprimitives.dll is a KnownDLL (mapped from \KnownDlls, never from the
+; application folder); the Windows SDK ships no import library for it.
+LIBRARY bcryptprimitives.dll
+EXPORTS
+    ProcessPrng

@@ -1,0 +1,36 @@
+{
+  "aggregated_at": "2026-12-17T00:42:22Z",
+  "artifact_kind": "exe",
+  "artifact_sha256": "677cf0f7f549879983f69f992bc66f90aeaec17b470a7ecdba144d8921fda626",
+  "fail_count": 0,
+  "feature": "virtualization.whole_program",
+  "pass_count": 1,
+  "schema": 1,
+  "source_commit": "24bc752d9f237a1581c84d6c713a4475d4cdf2e3",
+  "stub_sha256": "f8c78c011fab8d749fde6fc1517455f6b6ca173b05aff6c54485f68f272bafc0",
+  "vms": [
+    {
+      "artifact_kind": "exe",
+      "artifact_sha256": "677cf0f7f549879983f69f992bc66f90aeaec17b470a7ecdba144d8921fda626",
+      "authenticode_signer": "",
+      "authenticode_status": "NotSigned",
+      "authenticode_timestamp_valid": false,
+      "defender_scan_output": "Scan starting...\r\nScan finished.\r\nScanning C:\\scan-staging\\virtualization_all.exe found no threats.\r\n\n",
+      "defender_scan_verdict": "clean",
+      "defender_signature_age_hours": 5,
+      "defender_signature_date": "2026-12-16T18:42:30Z",
+      "evidence_captured_at": "2026-12-17T00:42:17Z",
+      "feature": "virtualization.whole_program",
+      "guest_artifact_sha256": "677cf0f7f549879983f69f992bc66f90aeaec17b470a7ecdba144d8921fda626",
+      "launch_crash_dump_path": null,
+      "launch_duration_ms": 1058,
+      "launch_exit_code": 0,
+      "schema": 1,
+      "source_commit": "24bc752d9f237a1581c84d6c713a4475d4cdf2e3",
+      "stub_sha256": "f8c78c011fab8d749fde6fc1517455f6b6ca173b05aff6c54485f68f272bafc0",
+      "vm_name": "W11-24H2",
+      "vm_snapshot": "windows-sandbox-fresh",
+      "windows_version": "10.0.26100"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+#pragma once
+
+/*
+ * Generated only by the production bootstrap CMake configure step. This digest
+ * is release metadata, not a shared secret: it binds the pipe-only bootstrap
+ * to the exact unpacked broker that owns device proof and shard issuance.
+ *
+ * The names below are build-time settings (see bootstrap/CMakeLists.txt). CMake
+ * restricts them to characters that are safe inside a C string literal.
+ */
+#define LETHE_BROKER_SHA256_HEX "@LETHE_BROKER_SHA256_NORMALIZED@"
+#define LETHE_BROKER_BINDING_MARKER_PREFIX "@LETHE_BROKER_BINDING_MARKER_PREFIX@"
+#define LETHE_BROKER_SHA256_MARKER \
+    "@LETHE_BROKER_BINDING_MARKER_PREFIX@@LETHE_BROKER_SHA256_NORMALIZED@"
+
+#define LETHE_PRODUCT_DISPLAY_NAME "@LETHE_PRODUCT_DISPLAY_NAME@"
+#define LETHE_BROKER_EXE_NAME "@LETHE_BROKER_EXE_NAME@"
+#define LETHE_PACKED_EXE_NAME "@LETHE_PACKED_EXE_NAME@"

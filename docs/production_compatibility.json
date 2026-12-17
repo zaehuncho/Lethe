@@ -1,0 +1,644 @@
+{
+  "schema": 1,
+  "product": "Lethe",
+  "platform": "Windows x64 unmanaged PE32+",
+  "status_values": [
+    "proven",
+    "failing",
+    "blocked",
+    "partial",
+    "experimental",
+    "unverified"
+  ],
+  "features": [
+    {
+      "id": "input.unmanaged_pe32_plus",
+      "title": "Unmanaged AMD64 PE32+ input contract",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "proven",
+      "evidence": [
+        {
+          "type": "pytest",
+          "path": "tests/test_pe_preflight_strict.py",
+          "claim": "Architecture and managed-image rejection are fail-closed."
+        }
+      ]
+    },
+    {
+      "id": "output.transactional_validation",
+      "title": "Transactional output publication and keyed validation",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "proven",
+      "evidence": [
+        {
+          "type": "pytest",
+          "path": "tests/test_release_safety.py",
+          "claim": "Invalid or failed staging never replaces the existing output."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_keyed_validation.py",
+          "claim": "The staged container is authenticated before publication."
+        }
+      ]
+    },
+    {
+      "id": "loader.normal_imports",
+      "title": "Normal imports and IAT reconstruction",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["exe.core.runtime", "dll.dynamic.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/roundtrip.ps1",
+          "claim": "Native fixtures call imported Windows and CRT functions."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_pe_inventories.py",
+          "claim": "Import inventory is bounded and structurally validated."
+        }
+      ]
+    },
+    {
+      "id": "loader.dir64_aslr",
+      "title": "DIR64 relocations at a non-preferred ASLR base",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["exe.core.shape", "exe.core.runtime", "dll.dynamic.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/sample/compat_core_exe.c",
+          "claim": "The packed fixture reports reloc=1 and aslr=1 at runtime."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_loader_relocation_contracts.py",
+          "claim": "Relocation parser and native loader contracts are fail-closed."
+        }
+      ]
+    },
+    {
+      "id": "loader.resources_after_hardening",
+      "title": "Win32 resource lookup after anti-dump hardening",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": [
+        "exe.core.shape",
+        "exe.core.runtime",
+        "dll.resource.offset_root.shape",
+        "dll.resource.offset_root.geometry",
+        "dll.resource.offset_root.runtime"
+      ],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/sample/compat_core_exe.c",
+          "claim": "FindResourceW, LoadResource, and LockResource are checked from protected code."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "A DLL whose resource root begins 0x40 bytes inside its owner section preserves the exact DataDirectory pair and byte-matches FindResourceW/LoadResource runtime output."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_resource_directory_preservation.py",
+          "claim": "Analyzer-to-assembler resource owner storage stays distinct from the exact resource directory RVA and size."
+        }
+      ]
+    },
+    {
+      "id": "loader.tls_lifecycle_exe",
+      "title": "EXE static TLS data and callback lifecycle",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "proven",
+      "native_checks": [
+        "exe.tls_unwind.shape",
+        "exe.tls_unwind.pack",
+        "exe.tls_unwind.runtime"
+      ],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/roundtrip.ps1",
+          "claim": "The packed EXE proves main-thread and post-start worker TLS callback/data isolation."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_loader_tls_lifecycle_contracts.py",
+          "claim": "TLS lifecycle source contracts are inspected."
+        }
+      ]
+    },
+    {
+      "id": "loader.tls_lifecycle_dll",
+      "title": "DLL static TLS data and callback lifecycle",
+      "applies_to": ["dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["dll.dynamic.runtime", "dll.tls.preexisting"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/roundtrip.ps1",
+          "claim": "Loading-thread, post-load worker, pre-existing worker, callback, and 64-byte alignment behavior are compared with the original DLL."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_loader_tls_lifecycle_contracts.py",
+          "claim": "TLS lifecycle source contracts are inspected."
+        }
+      ]
+    },
+    {
+      "id": "loader.exceptions_unwind_exe",
+      "title": "EXE x64 exception and unwind registration",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["exe.tls_unwind.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/sample/sample_exe.c",
+          "claim": "A packed C++ throw/catch returns caught=-1 with exact exit parity."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_loader_unwind_contracts.py",
+          "claim": "Runtime function-table registration contracts are inspected."
+        }
+      ]
+    },
+    {
+      "id": "loader.exceptions_unwind_dll",
+      "title": "DLL x64 exception and unwind registration",
+      "applies_to": ["dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["dll.unwind.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/sample/unwind_dll.cpp",
+          "claim": "A guarded DLL export throws and catches through x64 unwind metadata across eight load/call/unload cycles."
+        }
+      ]
+    },
+    {
+      "id": "loader.delay_imports",
+      "title": "Delay-load import resolution",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["exe.delay.shape", "exe.delay.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/sample/compat_exe.c",
+          "claim": "A real /DELAYLOAD dependency call is checked after process startup."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "A modern GuardCF delay-load input is packed and byte-compared at runtime."
+        }
+      ]
+    },
+    {
+      "id": "loader.delay_imports_dll",
+      "title": "DLL delay-load import resolution",
+      "applies_to": ["dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": [
+        "dll.delay.shape",
+        "dll.delay.pack",
+        "dll.delay.runtime"
+      ],
+      "evidence": [
+        {
+          "type": "pytest",
+          "path": "tests/test_delay_import_preservation.py",
+          "claim": "Only bounded RVA-based delay descriptors are accepted and the outer PE preserves the helper-visible directory pair."
+        },
+        {
+          "type": "native",
+          "path": "tests/sample/compat_delay_dll_host.c",
+          "claim": "The dependency is absent before the first delayed call, present afterward, explicitly unloaded, and remains clean over eight DLL reload cycles."
+        }
+      ]
+    },
+    {
+      "id": "mitigation.load_config_cfg_xfg",
+      "title": "Load-config, CFG, XFG, CastGuard, and volatile metadata",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": [
+        "exe.guardcf.suppression_shape",
+        "exe.guardcf.suppression_pack",
+        "exe.guardcf.suppression"
+      ],
+      "evidence": [
+        {
+          "type": "pytest",
+          "path": "tests/test_cfg_preservation.py",
+          "claim": "The preservation plan inventories source, interior, and generated targets, lifts the source-compatible 8-byte XFG function hash at function_rva - 8 for every generated thunk, caches it on parsed.generated_cfg_xfg_hashes for a manifestless assemble-time replan, and fails closed only when a hash is unreadable."
+        },
+        {
+          "type": "native",
+          "path": "tests/build_samples.ps1",
+          "claim": "Current MSVC fixtures carry modern GuardCF/XFG load-config variants."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_xfg_virtualization_preflight.py",
+          "claim": "A real MSVC /guard:xfg executable is selectively virtualized; the lifted 8-byte XFG hash is re-emitted at thunk_rva - 8 inside the generated executable section with the 16-byte thunk alignment preserved; preservation_supported is true with zero blockers; and the signed-shape packed output passes structural and keyed validation."
+        }
+      ]
+    },
+    {
+      "id": "virtualization.selected_functions",
+      "title": "Selected-function virtualization of lifter-accepted functions, verified at pack time (--virtualize-function)",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "Covers only the functions the lifter accepts; the pack refuses any function it cannot lift, and pack-time lift verification (always required in v1) refuses any function whose bytecode disagrees with its original x64. Needs a clean-VM capture (vm_matrix_feature_virtualization.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --virtualize-function in the default block format). The clean-VM capture covers the EXE path; the DLL path is covered by native corpus checks only. 64-bit DIV/IDIV fault delivery, SIMD/FP bodies and the full indirect/address-taken closure stay outside the accepted subset.",
+      "native_checks": [
+        "exe.virtualization.runtime",
+        "dll.virtualization.runtime"
+      ],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/test_native_virtualization_corpus.py",
+          "claim": "Five selected first-party functions, including one-operand MUL/IMUL with RDX:RAX results, execute identically after virtualization."
+        },
+        {
+          "type": "native",
+          "path": "tests/test_native_virtualization_app_corpus.py",
+          "claim": "Fifty application-shaped first-party functions print exactly what the original prints in both bytecode formats; no mis-lift was found."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_lift_verify.py",
+          "claim": "Pack-time lift verification refuses a divergent or uncomparable function."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_bytecode_pages.py",
+          "claim": "Authenticated bytecode page construction and tamper rejection are covered."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE and the guarded DLL, with the functions the selection tool picks virtualized, keep their normal output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "hardening.anti_debug",
+      "title": "Anti-debug checks (--anti-debug on)",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "Anti-debug has local false-positive, CPU-load, and DLL host-safety evidence, but no clean-VM capture (vm_matrix_feature_anti_debug.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --anti-debug on); it is not yet approved opt-in for v1. The clean-VM capture covers the EXE path; the DLL path is covered by native corpus checks only.",
+      "native_checks": ["exe.hardening.anti_debug.runtime", "dll.hardening.anti_debug.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/test_memguard_soak_native.py",
+          "claim": "Clean launches of an anti-debug pack never false-positive."
+        },
+        {
+          "type": "native",
+          "path": "tests/test_tamper_monitor_load.py",
+          "claim": "Clean anti-debug runs under full CPU load never fail closed."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_stub_safety_contracts.py",
+          "claim": "A DLL's anti-debug detection returns failure without killing the host, and anti-debug never reads its own thread context."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE and the guarded DLL packed with --anti-debug on keep their normal output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "hardening.memory_guard",
+      "title": "Executable-page memory guard and idle-page eviction (--memory-guard, --memory-guard-evict)",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "The memory guard and its eviction sweep have local fault-injection, dump-resistance, concurrency, CFG/CET, Rust-runtime, and long-soak evidence on one machine, but no clean-VM capture (vm_matrix_feature_memory_guard.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --memory-guard --memory-guard-evict); it is not yet approved opt-in for v1.",
+      "native_checks": ["exe.hardening.memory_guard.runtime", "exe.hardening.memory_guard_evict.runtime"],
+      "evidence": [
+        {
+          "type": "pytest",
+          "path": "tests/test_memguard_fault_hardening.py",
+          "claim": "Known memory-guard fault paths have source-level regression checks."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_memguard_cycling.py",
+          "claim": "The eviction sweep's suspension, slew-limit, and shutdown invariants are pinned."
+        },
+        {
+          "type": "native",
+          "path": "tests/test_memguard_soak_native.py",
+          "claim": "Single- and multi-threaded sweep stress, CFG, CET shadow stacks, and Rust runtime threads run exactly under the guard."
+        },
+        {
+          "type": "native",
+          "path": "tests/test_dump_resistance.py",
+          "claim": "Resident plaintext is measured from a separate process for plain, guarded, and evicting packs."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_memguard_runtime_redteam.py",
+          "claim": "Memory-guard runtime red-team findings have regression pins."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE packed with --memory-guard, and with --memory-guard-evict, keeps its normal output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "hardening.memory_guard_bind",
+      "title": "Integrity-bound memory-guard page keys (--memory-guard-bind)",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "Integrity binding has local native evidence that a stub patch, or a debugger with anti-debug on, turns into a failed page activation, but no clean-VM capture (vm_matrix_feature_memory_guard_bind.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --anti-debug on --memory-guard --memory-guard-bind). It folds anti-debug state into page keys and refines the memory guard, so it can be promoted only with or after hardening.anti_debug and hardening.memory_guard.",
+      "native_checks": ["exe.hardening.memory_guard_bind.runtime"],
+      "evidence": [
+        {
+          "type": "pytest",
+          "path": "tests/test_memguard_dump_hardening.py",
+          "claim": "The bind and evict flags agree across C, Python, loader, payload, report, and CLI, and require the memory guard."
+        },
+        {
+          "type": "native",
+          "path": "tests/test_memguard_soak_native.py",
+          "claim": "A stub patch becomes a failed activation, and debugger attach folds into page keys only with anti-debug on."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE packed with --anti-debug on --memory-guard --memory-guard-bind keeps its normal output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "hardening.tamper_monitor",
+      "title": "Runtime tamper monitor (--tamper-monitor)",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "The tamper monitor has local native attack, CPU-load, and CFG evidence, but no clean-VM capture (vm_matrix_feature_tamper_monitor.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --tamper-monitor); it is not yet approved opt-in for v1.",
+      "native_checks": ["exe.hardening.tamper_monitor.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/test_tamper_monitor_native.py",
+          "claim": "A monitored pack runs normally, and suspending, terminating, or patching around the monitor fails closed."
+        },
+        {
+          "type": "native",
+          "path": "tests/test_tamper_monitor_load.py",
+          "claim": "Clean monitored runs under full CPU load never fail closed, and detections keep exit code 13."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_tamper_monitor_contracts.py",
+          "claim": "The monitor's keyed self-check, heartbeat, and fail-closed path are pinned."
+        },
+        {
+          "type": "native",
+          "path": "tests/test_tamper_monitor_cfg.py",
+          "claim": "A /guard:cf program packed with --tamper-monitor runs to its normal exit instead of fast-failing."
+        },
+        {
+          "type": "pytest",
+          "path": "tests/test_tamper_flag_abi.py",
+          "claim": "The tamper-monitor flag agrees across the packer and the stub."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE packed with --tamper-monitor keeps its normal output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "hardening.process_hardening",
+      "title": "Irreversible EXE process mitigations (--process-hardening)",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "Process hardening has local native evidence in combination with anti-debug and the memory guard and against DLL planting, but no clean-VM capture (vm_matrix_feature_process_hardening.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --process-hardening); it is not yet approved opt-in for v1.",
+      "native_checks": ["exe.hardening.process_hardening.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/test_native_runtime_hardening_stress.py",
+          "claim": "Every combination of anti-debug, memory guard, and process hardening runs repeatedly with exact output, and a tampered pack fails closed."
+        },
+        {
+          "type": "native",
+          "path": "tests/test_dll_planting_native.py",
+          "claim": "Process hardening takes the System32 copy of static imports."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE packed with --process-hardening keeps its normal output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "hardening.strict_dll_search",
+      "title": "System32-only DLL search after the imports load (--strict-dll-search, with --process-hardening)",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "Strict DLL search has local native evidence but no clean-VM capture (vm_matrix_feature_strict_dll_search.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --process-hardening --strict-dll-search); it is not yet approved opt-in for v1.",
+      "native_checks": ["exe.hardening.strict_dll_search.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/test_dll_planting_native.py",
+          "claim": "With strict DLL search a later bare-name LoadLibrary takes the System32 copy, not a planted one."
+        },
+        {
+          "type": "unit",
+          "path": "tests/test_strict_dll_search.py",
+          "claim": "The option requires process hardening, and the stub and validator refuse the flag without it."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE packed with --process-hardening --strict-dll-search keeps its normal output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "virtualization.paged_format",
+      "title": "Selected-function virtualization in the 1 KiB page envelope (--virtualize-paged), verified at pack time",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "The paged virtualization format has local native evidence but no clean-VM capture (vm_matrix_feature_virtualization_paged.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --virtualize-paged and a selection); it is not yet approved opt-in for v1.",
+      "native_checks": ["exe.virtualization_paged.runtime", "dll.virtualization_paged.runtime"],
+      "evidence": [
+        {
+          "type": "unit",
+          "path": "tests/test_lift_verify.py",
+          "claim": "Every selected function runs against its original x64 at pack time; a disagreement refuses the pack."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE and DLL with the selection tool's functions virtualized in the paged format keep their output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "virtualization.whole_program",
+      "title": "Whole-program virtualization of every function the lifter accepts (--virtualize-all), verified at pack time",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "Whole-program virtualization has local native evidence but no clean-VM capture (vm_matrix_feature_virtualization_all.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a packed EXE built with --virtualize-all); it is not yet approved opt-in for v1.",
+      "native_checks": ["exe.virtualization_all.runtime", "dll.virtualization_all.runtime"],
+      "evidence": [
+        {
+          "type": "unit",
+          "path": "tests/test_lift_verify.py",
+          "claim": "Every virtualized function runs against its original x64 at pack time; a disagreement refuses the pack."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "The sample EXE and DLL with every liftable function virtualized keep their output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "obfuscation.compile_time",
+      "title": "Compile-time LLVM obfuscation of a first-party build (lethe-obf, LLVM 18.1.8), then packed",
+      "applies_to": ["exe"],
+      "required": true,
+      "status": "experimental",
+      "blocker": "Compile-time obfuscation has local native evidence but no clean-VM capture (vm_matrix_feature_obfuscation.json: a W11-24H2 or W11-25H2 guest, Windows Sandbox allowed, running a --v1-release pack of tools/obfuscation_fixture.py's obfuscated build); it is not yet approved opt-in for v1.",
+      "native_checks": ["exe.obfuscation.build", "exe.obfuscation.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "obfuscation/tests/test_oracle.py",
+          "claim": "21 programs across levels, seeds and transform toggles behave exactly like their plain builds."
+        },
+        {
+          "type": "native-harness",
+          "path": "tests/production_corpus.ps1",
+          "claim": "tools/obfuscation_fixture.py builds the fixture plain and at level 3 with string encryption: same output, larger code, the probe string gone; the obfuscated build packed keeps its output and exit status."
+        }
+      ]
+    },
+    {
+      "id": "dll.loader_lock_initialization",
+      "title": "DLL loader-lock dependency initialization",
+      "applies_to": ["dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["dll.dynamic.runtime", "dll.noentry.runtime", "dll.reject.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/roundtrip.ps1",
+          "claim": "All protected imports are represented in the outer import table and captured before DllMain; native hosts cover success, no-entry, and rejected attach cleanup."
+        }
+      ]
+    },
+    {
+      "id": "dll.dynamic_exports",
+      "title": "Dynamic-load exports and unload/reload lifecycle",
+      "applies_to": ["dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["dll.dynamic.runtime", "dll.reload.runtime", "dll.noentry.runtime", "dll.reject.runtime", "dll.tlsfree.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/sample/host.c",
+          "claim": "One dynamic host resolves and calls the test exports."
+        }
+      ]
+    },
+    {
+      "id": "dll.static_import_exports",
+      "title": "Static-import consumers of packed DLL exports",
+      "applies_to": ["dll"],
+      "required": true,
+      "status": "proven",
+      "native_checks": ["dll.static.runtime"],
+      "evidence": [
+        {
+          "type": "native",
+          "path": "tests/sample/static_host.c",
+          "claim": "A native static-import host resolves the authenticated plaintext export snapshot before StubDllMain."
+        }
+      ]
+    },
+    {
+      "id": "provenance.fresh_native_stub",
+      "title": "Clean-source native stub provenance",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "blocked",
+      "blocker": "The tracked prebuilt manifest is legacy-unverified and cannot be used for a release artifact.",
+      "evidence": [
+        {
+          "type": "pytest",
+          "path": "tests/test_prebuilt_manifest.py",
+          "claim": "Legacy or mismatched native prebuilts are rejected."
+        },
+        {
+          "type": "manifest",
+          "path": "stub/prebuilt/lethe_stub_x64.manifest.json",
+          "claim": "The tracked prebuilt records legacy-unverified provenance."
+        }
+      ]
+    },
+    {
+      "id": "release.clean_vm_matrix",
+      "title": "Clean-VM Windows compatibility and scanner evidence",
+      "applies_to": ["exe", "dll"],
+      "required": true,
+      "status": "unverified",
+      "blocker": "No recorded clean-VM matrix proves Windows compatibility, Defender scanning, and real application workflows.",
+      "evidence": [
+        {
+          "type": "checklist",
+          "path": "docs/RELEASE_CHECKLIST.md",
+          "claim": "The required external release evidence is defined but not recorded."
+        }
+      ]
+    }
+  ]
+}

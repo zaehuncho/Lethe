@@ -1,0 +1,1167 @@
+openapi: 3.1.0
+info:
+  title: Lethe Shard Backend v3
+  description: |
+    Server shard v3 licensing backend for Lethe commercial IP protection.
+    Companion design doc: docs/SHARD_V3_COMPLETE_DESIGN.md
+    Companion threat model: docs/SHARD_V3_THREAT_MODEL.md
+    Companion attestation layer: docs/ATTESTATION_HYBRID_DESIGN.md
+    Implementation: shard_server/ (operator guide: shard_server/README.md)
+  version: 3.0.0
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: https://api.example.com
+    description: Production endpoint (operator fills in)
+
+tags:
+  - name: publish
+    description: Build publication by the packer
+  - name: shard
+    description: Shard envelope lifecycle operations
+  - name: crl
+    description: Revocation lookup
+  - name: health
+    description: Backend health
+
+paths:
+  /api/shard/v3/store:
+    post:
+      tags: [publish]
+      summary: Publish a build's shard (packer)
+      description: |
+        The packer's one-time publication of a build's 32-byte shard and its
+        mode, signed by the vendor's offline Ed25519 release key over the
+        transcript built by packer.orchestrator._v3_publish_message
+        ("orion-shard-v3-store-publish\n" || compact JSON of protocol (2),
+        build_id, shard, mode, [kr2_salt_domain, kr2_info_domain when mode is
+        kr2], ttl_hours, reason, publish_timestamp, publish_nonce, in that
+        order). The signature selects the publisher, and with it the product.
+        The mode decides which endpoint serves the shard: static -> /grant,
+        kr2 -> /release, sealed with the recorded KR2 domains. A body without
+        mode is refused with build_mode_required. Same contract as
+        tools/dev_shard_gate.py; does not require X-Shard-Protocol.
+        Errors use {"ok": false, "error": "..."} (plus code/message).
+      operationId: storeShard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StoreRequest'
+      responses:
+        '200':
+          description: Stored (idempotent for the same build and shard)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Unknown publisher signature or timestamp outside ±5 min
+        '409':
+          description: Nonce reused, or build_id already holds a different shard, mode or KR2 domains
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/grant:
+    post:
+      tags: [shard]
+      summary: Release a build's shard to a bound device
+      description: |
+        The device signs a grant transcript (shard_server/protocol.py
+        grant_transcript) with its Ed25519 key. The server verifies the
+        envelope and the device signature, rejects replays (nonce, ±5 min
+        timestamp, superseded envelope), checks revocation, scores the HWID
+        vector (fail < 50), holds it to the binding's hwid_drift budget (as
+        rechallenge does), and checks that the license's product owns the
+        build. Every refusal after the body has been parsed and the per-IP
+        rate limit charged is audited and counts toward failure_burst,
+        authentication failures included. The shard is returned sealed with
+        HPKE (RFC 9180 base mode, X25519 / HKDF-SHA256 / ChaCha20-Poly1305) to
+        recipient_pubkey, with
+        info = "lethe-shard-v3-grant-seal\n" || SHA-256(transcript).
+        Static builds only: a launch-bound (kr2) build is refused with 403
+        build_mode_mismatch, and a build published without a mode (before
+        schema v4) with 403 build_mode_unknown; both are audited.
+      operationId: grantShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GrantRequest'
+      responses:
+        '200':
+          description: Sealed shard
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: |
+            Envelope or device signature invalid, or envelope_expired: the time
+            shard expired, or the envelope was superseded by a newer one for the
+            same (still bound) device key. Either way the device refreshes:
+            rechallenge, then re-issue with its own key if the token is refused.
+        '403':
+          description: Revoked, suspended, hardware mismatch, hwid_drift_exceeded, clock skew, not entitled, or the build is not static (build_mode_mismatch, build_mode_unknown)
+        '404':
+          description: Unknown build_id
+        '409':
+          description: Request nonce reused
+        '410':
+          description: The build's shard has expired
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/release:
+    post:
+      tags: [shard]
+      summary: Launch-bound release (KR2), sealed to the stub's per-launch key
+      description: |
+        Same authorization as /grant (envelope, device signature, HWID score,
+        entitlement, nonce, mutual TLS). The device signs
+        "lethe-shard-v3-release\n" || canonical JSON of {protocol, build_id,
+        envelope_sha256, hwid_vector_sha256, kr2_request_sha256, timestamp_ms,
+        nonce}. kr2_request is a KR2 request frame
+        (packer/key_release_protocol.py) carrying the stub's own P-256 key and
+        challenge, this build_id, the envelope's license_id, device_id =
+        SHA-256("lethe-kr2-device\n" || device Ed25519 key), and a current
+        requested_at (seconds). A KR2 request for another license or device,
+        or whose client ephemeral key is not a point on P-256, is refused with
+        400 (audited, like every release refusal after authentication starts).
+        The response is a KR2 response: the shard
+        AES-256-GCM-sealed under P-256 ECDH with the stub's key and signed
+        (ECDSA P-256) by the server's release key, valid for 120 seconds.
+        404 not_found when the server has no release key. Launch-bound (kr2)
+        builds only: a static build is refused with 403 build_mode_mismatch,
+        a build without a recorded mode with 403 build_mode_unknown. The
+        release is sealed with the KR2 HKDF domains recorded at publish;
+        kr2_salt_domain and kr2_info_domain, relayed by brokers from the
+        build's <exe>.vsg.json, are optional and must equal the recorded
+        ones (400 kr2_domain_mismatch otherwise).
+      operationId: releaseShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [build_id, envelope, hwid_vector, kr2_request, timestamp_ms, nonce, signature]
+              additionalProperties: false
+              properties:
+                build_id: {type: string, pattern: '^[0-9a-f]{64}$'}
+                envelope: {type: string, format: byte}
+                hwid_vector: {$ref: '#/components/schemas/HwidVector'}
+                kr2_request: {type: string, format: byte}
+                timestamp_ms: {type: integer, format: int64}
+                nonce: {type: string, format: byte}
+                signature: {type: string, format: byte}
+                kr2_salt_domain:
+                  type: string
+                  format: byte
+                  description: 20 bytes; optional, must equal the domain recorded at publish
+                kr2_info_domain:
+                  type: string
+                  format: byte
+                  description: 34 bytes; optional, must equal the domain recorded at publish
+      responses:
+        '200':
+          description: Sealed, signed release
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, build_id, kr2_response, score, rechallenge_advised]
+                properties:
+                  ok: {type: boolean}
+                  build_id: {type: string}
+                  kr2_response: {type: string, format: byte}
+                  expires_at: {type: integer, nullable: true}
+                  score: {type: integer}
+                  rechallenge_advised: {type: boolean}
+                  policy_bundle_hash: {type: string, format: byte}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: |
+            Envelope, device signature, or client certificate invalid, or
+            envelope_expired (time shard expired or envelope superseded; as for grant)
+        '403':
+          description: Revoked, not entitled, hardware mismatch, hwid_drift_exceeded, clock skew, or the build is not launch-bound (build_mode_mismatch, build_mode_unknown)
+        '404':
+          description: Unknown build, or launch-bound releases are not enabled
+        '409':
+          description: Nonce reused
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/telemetry:
+    post:
+      tags: [shard]
+      summary: Opt-in client telemetry, signed by the device
+      description: |
+        Metrics from design §6.2, limited to the names and ranges in
+        shard_server/protocol.py TELEMETRY_METRICS. The device signs
+        "lethe-shard-v3-telemetry\n" || canonical JSON of {protocol,
+        envelope_sha256, timestamp_ms, nonce, metrics} with its Ed25519 key.
+        Requires a current, unrevoked envelope, a fresh nonce, ±5 min timestamp,
+        and (client_cert_mode = required) the device's TLS client certificate.
+      operationId: sendTelemetry
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TelemetryRequest'
+      responses:
+        '200':
+          description: Accepted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Envelope, device signature, or client certificate invalid or missing
+        '403':
+          description: Revoked, superseded envelope, clock skew, or telemetry disabled on this server
+        '409':
+          description: Nonce reused
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/issue:
+    post:
+      tags: [shard]
+      summary: Issue a new shard envelope
+      description: |
+        Client submits license_id + HWID vector + a freshly-generated
+        client public key. Server validates the license, binds the HWID
+        vector hash, signs the envelope with the current KMS key, and
+        returns the envelope plus a rechallenge token.
+      operationId: issueShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IssueRequest'
+      responses:
+        '200':
+          description: Issued
+          headers:
+            X-Shard-Protocol:
+              $ref: '#/components/headers/ProtocolHeader'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/LicenseInvalid'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/verify:
+    post:
+      tags: [shard]
+      summary: Verify a shard envelope (optional server-side)
+      description: |
+        Client-side verification is primary (offline-first). This endpoint
+        is for policy-check scenarios where the client wants explicit
+        server confirmation (e.g. first run after install, or after a
+        suspected tamper).
+      operationId: verifyShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyRequest'
+      responses:
+        '200':
+          description: Verification result
+          headers:
+            X-Shard-Protocol:
+              $ref: '#/components/headers/ProtocolHeader'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/rechallenge:
+    post:
+      tags: [shard]
+      summary: Request a fresh envelope using a rechallenge token
+      description: |
+        Called when the stub's offline HWID vector score lands in the
+        50-70 range (silent re-issuance) or when a server anomaly
+        detector triggers rechallenge.
+      operationId: rechallengeShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RechallengeRequest'
+      responses:
+        '200':
+          description: Fresh envelope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Rechallenge token invalid or expired
+        '403':
+          description: |
+            License revoked, hardware mismatch, or hwid_drift_exceeded: the
+            components changed since the binding's origin vector (issue,
+            migration, or the last drift-window rebase) add up to more than
+            [anomaly] drift_max_changed_weight within drift_window_days. Once
+            the window has passed, the next request starts a new window from
+            the vector the binding holds and is itself checked against it. The
+            customer needs a migration token; issue, grant and release with
+            the same device key are refused the same way.
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/migrate:
+    post:
+      tags: [shard]
+      summary: Migrate device binding to new hardware
+      description: |
+        User-initiated hardware migration. Requires a migration_token
+        (one-time, 7d validity, obtained via support flow). Issues a
+        new envelope bound to the new HWID vector and revokes the
+        previous device binding (adds its rotation_counter to CRL).
+      operationId: migrateShard
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MigrateRequest'
+      responses:
+        '200':
+          description: Migrated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Migration token invalid or already used
+        '403':
+          description: Migration rate limit exceeded
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/deregister:
+    post:
+      tags: [shard]
+      summary: Give up this device's own binding
+      description: |
+        A device retires its own binding and frees its device slot, e.g.
+        before a broker deletes its device key (forget, or register over an
+        existing registration). The device signs
+        "lethe-shard-v3-deregister\n" || canonical JSON of {protocol,
+        operation: "deregister", envelope_sha256, timestamp_ms, nonce}
+        (compact separators, ASCII, keys in that order) with its Ed25519 key.
+        Requires the binding's current envelope (an expired time shard is
+        fine), a fresh nonce, ±5 min timestamp and, with client_cert_mode
+        "required", the device's certificate (on its registered TLS key).
+        The device key is listed in revoked_device_keys afterwards.
+      operationId: deregisterDevice
+      parameters:
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeregisterRequest'
+      responses:
+        '200':
+          description: Deregistered ({"ok": true})
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Envelope, device signature, or client certificate invalid or missing
+        '403':
+          description: Not bound (already revoked or deregistered), superseded envelope, or clock skew
+        '409':
+          description: Nonce reused
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/shard/v3/crl/{license_id}:
+    get:
+      tags: [crl]
+      summary: Fetch the revocation cutoff for a license
+      description: |
+        Returns the signed rotation_counter cutoff and revoked device keys
+        for the given license_id. Any envelope with rotation_counter <=
+        cutoff is revoked. Always answers 200 (a license with nothing
+        revoked gets cutoff 0, tier "none"), so an intermediary cannot hide
+        a revocation behind a 404. The entry is signed (see CrlEntry) and
+        cacheable until next_update, so it may be served through a CDN.
+        A license_id the server does not know gets one shared entry for
+        license_id 00000000-0000-0000-0000-000000000000 with reason
+        "unknown_license" (a client refuses it, as it is not for the license
+        it asked about), so requests for random IDs cost no signatures; the
+        server signs each (license, state, cache bucket) once. Rate-limited
+        per client IP (crl:ip); an IPv6 client counts as its /64.
+      operationId: fetchCrl
+      parameters:
+        - name: license_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/ProtocolHeader'
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Signed CRL entry
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: "public, max-age=86400, s-maxage=86400"
+              description: max-age counts down to next_update
+            ETag:
+              schema:
+                type: string
+            Vary:
+              schema:
+                type: string
+                example: X-Shard-Protocol
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CrlEntry'
+        '304':
+          description: Not modified (If-None-Match matched the current ETag)
+
+  /api/shard/v3/health:
+    get:
+      tags: [health]
+      summary: Backend health and version
+      operationId: health
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+        '503':
+          description: Degraded or unhealthy
+
+  /metrics:
+    get:
+      tags: [health]
+      summary: Prometheus text metrics (operator monitoring; off by default)
+      description: |
+        Served only when metrics_enabled = true, and then only to a client
+        address inside metrics_allow (addresses/CIDRs) or a request carrying
+        "Authorization: Bearer <secrets/metrics.token>". Anything else gets
+        404. Series: lethe_shard_requests_total{endpoint,outcome},
+        lethe_shard_request_duration_seconds{endpoint} (histogram),
+        lethe_shard_signing_key_age_days{key_id},
+        lethe_shard_signing_key_rotation_due_days,
+        lethe_shard_anomalies_total{kind}, lethe_shard_up. Request counters
+        are per process (per gunicorn worker).
+      operationId: metrics
+      responses:
+        '200':
+          description: Prometheus text exposition format 0.0.4
+          content:
+            text/plain:
+              schema:
+                type: string
+        '404':
+          description: Disabled, or the caller is not allowed
+
+components:
+  parameters:
+    ProtocolHeader:
+      name: X-Shard-Protocol
+      in: header
+      required: true
+      description: Protocol version (SemVer); clients advertise the version they understand.
+      schema:
+        type: string
+        pattern: '^3\.\d+\.\d+$'
+        example: "3.0.0"
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Client-generated request correlation ID (UUID). Echoed in audit log.
+      schema:
+        type: string
+        format: uuid
+
+  headers:
+    ProtocolHeader:
+      description: Server protocol version
+      schema:
+        type: string
+        pattern: '^3\.\d+\.\d+$'
+    RateLimitRemaining:
+      description: Rate limit requests remaining in current window
+      schema:
+        type: integer
+        minimum: 0
+
+  responses:
+    BadRequest:
+      description: Request malformed or validation failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Authentication failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    LicenseInvalid:
+      description: license_id does not resolve to a valid grant
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RateLimited:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            minimum: 1
+            description: Seconds until the client should retry
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    IssueRequest:
+      type: object
+      description: |
+        Exactly one of license_id or activation_code. When the license (or
+        the deployment, activation_code_required) requires activation codes,
+        binding a new device needs activation_code; a bare license_id then
+        only re-issues an existing binding of the same device key, and a new
+        device gets 403 activation_code_required. An activation code enrols
+        one device: it then re-issues only that device's binding, and any
+        other device gets 403 activation_code_used.
+
+        Re-issuing an existing binding needs proof of its device key: the
+        request's signature, or a valid tls_signature (401
+        device_signature_invalid otherwise). It is refused for a revoked or
+        migrated binding (403 license_revoked). If the binding recorded a
+        TLS key, tls_pubkey must be that key (403 tls_key_mismatch), unless
+        the request comes over the device's current client certificate,
+        which moves the binding to the new key. A device revoked by the
+        operator keeps its slot until `device release`.
+
+        Rate limits: issue:ip per client address; issue:license per license
+        for new devices, charged only once the license or code checks out;
+        issue:binding per binding for re-issues.
+      required: [hwid_vector, client_pubkey, client_build_id, nonce]
+      oneOf:
+        - required: [license_id]
+        - required: [activation_code]
+      properties:
+        license_id:
+          type: string
+          format: uuid
+          description: License grant identifier
+        activation_code:
+          type: string
+          pattern: '^LTH1(-?[0-9A-Za-z]{1,5})+$'
+          description: |
+            Signed activation code (shard_server/activation.py): "LTH1-" then
+            dash-separated groups of Crockford base32 encoding version 0x01 |
+            license UUID | u32 serial | u32 expiry (unix s, 0 = none) |
+            Ed25519 signature by the deployment's activation key, followed by
+            4 check characters (top 20 bits of SHA-256 over the body).
+            Case-insensitive; O reads as 0, I and L as 1; dashes and spaces
+            are ignored. Errors: activation_code_invalid (400: typo,
+            malformed, not signed by this server, unknown serial),
+            activation_code_expired (by the signed expiry or the one the
+            server recorded at minting, whichever is earlier),
+            activation_code_revoked, activation_code_used (403).
+        hwid_vector:
+          $ref: '#/components/schemas/HwidVector'
+        client_pubkey:
+          type: string
+          format: byte
+          description: |
+            32-byte Ed25519 pub key, base64-encoded; privkey never leaves
+            client. Must be a canonical encoding of a point of large order:
+            small-order keys (e.g. the identity) are 400 malformed_request.
+        client_build_id:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of stub build hash; used for compat check
+        nonce:
+          type: string
+          format: byte
+          description: 32 random bytes, base64-encoded
+        tls_pubkey:
+          $ref: '#/components/schemas/TlsPubkey'
+        tls_signature:
+          $ref: '#/components/schemas/TlsSignature'
+        signature:
+          type: string
+          format: byte
+          description: |
+            Optional for a new device, needed to re-issue an existing binding
+            unless tls_signature is sent: the 64-byte Ed25519 signature by
+            client_pubkey over "lethe-shard-v3-issue\n" + canonical JSON
+            {"protocol":1,"operation":"issue","license_id":canonical lowercase
+            UUID (the code's license for an activation code),
+            "client_pubkey":hex,"hwid_vector_sha256":hex,"client_build_id":hex,
+            "tls_pubkey":hex or "","nonce":hex} (compact separators, ASCII,
+            keys in that order). Invalid: 401 device_signature_invalid.
+
+    TlsPubkey:
+      type: string
+      format: byte
+      description: |
+        Optional. A separate P-256 TLS client key, as a 65-byte uncompressed
+        SEC1 point (0x04 || X || Y) on the curve, for clients whose TLS key
+        lives in a TPM or other store that cannot hold Ed25519 keys (the native
+        broker, broker/). When present, client_certificate is issued on this
+        P-256 key by the device CA's P-256 issuer (ECDSA-SHA256) and carries
+        the Ed25519 client_pubkey in the non-critical X.509 extension
+        2.25.332957310303676094815961787495707748257, whose extnValue is an
+        OCTET STRING of the 32 raw key bytes (04 20 || key). The device's
+        identity stays the Ed25519 key: every request is still signed with it,
+        and _check_client_cert compares the extension's key with it.
+        Without tls_pubkey the certificate is on client_pubkey itself (Ed25519,
+        signed by the Ed25519 device CA root). Both forms verify against
+        device-ca.pem, which holds the root and then the P-256 issuer.
+        In issue, rechallenge and migrate it must come with tls_signature;
+        malformed or off-curve points are 400 malformed_request.
+        The binding records this key, and from then on a client certificate
+        presented for it (grant, release, verify, telemetry, rechallenge,
+        deregister) must be on this key (401 client_certificate_mismatch),
+        including no longer accepting an Ed25519-form certificate. A
+        different tls_pubkey is refused (403 tls_key_mismatch) unless the
+        request is made over the current certificate; a device without its
+        old TLS key needs a migration token. A binding without a recorded key
+        records the first tls_pubkey it is issued or rechallenged with.
+
+    TlsSignature:
+      type: string
+      format: byte
+      description: |
+        Required with tls_pubkey in issue, rechallenge and migrate: the
+        64-byte Ed25519 signature by the device key over
+        "lethe-shard-v3-tls-binding\n" + canonical JSON {"protocol":1,
+        "operation":"issue"|"rechallenge"|"migrate","client_pubkey":hex,
+        "tls_pubkey":hex,"nonce":hex} (compact separators, ASCII, keys in that
+        order), binding the TLS key to this device and this request. The
+        device key is client_pubkey in issue and migrate, and the binding's
+        registered key in rechallenge (so the token alone cannot obtain a
+        certificate on another key). Invalid:
+        401 device_signature_invalid; tls_pubkey without it, or it without
+        tls_pubkey: 400 malformed_request.
+
+    IssueResponse:
+      type: object
+      required: [envelope, rechallenge_token, policy_bundle_hash]
+      properties:
+        license_id:
+          type: string
+          format: uuid
+          description: The license the envelope is bound to (issue only; useful after an activation code)
+        envelope:
+          type: string
+          format: byte
+          description: The signed shard envelope v2 (packed binary layout per SHARD_V3_COMPLETE_DESIGN.md §1)
+        rechallenge_token:
+          type: string
+          format: byte
+          description: 12h-validity token; store DPAPI-wrapped on client
+        policy_bundle_hash:
+          type: string
+          format: byte
+          description: SHA-256 of current policy bundle (feature gates, grace tiers, telemetry flags)
+        issued_at:
+          type: integer
+          format: int64
+          description: Server unix ms at issue time
+        client_certificate:
+          type: string
+          format: byte
+          description: |
+            DER X.509 certificate for client_pubkey, signed by the deployment's
+            device CA (365 days). Present it as the TLS client certificate for
+            grant, verify and telemetry when the server's client_cert_mode is
+            "required" or "optional". If the request carried tls_pubkey, the
+            certificate is on that P-256 key instead (see TlsPubkey).
+
+    VerifyRequest:
+      type: object
+      required: [envelope, hwid_vector_hash, client_time]
+      properties:
+        envelope:
+          type: string
+          format: byte
+        hwid_vector_hash:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of current HWID vector
+        client_time:
+          type: integer
+          format: int64
+
+    VerifyResponse:
+      type: object
+      required: [outcome]
+      properties:
+        outcome:
+          type: string
+          enum: [pass, rechallenge, revoked, clock_skew, malformed]
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: HWID vector score at server-side scoring
+        reason:
+          type: string
+          description: Human-readable reason for non-pass outcomes
+        policy_bundle_hash:
+          type: string
+          format: byte
+          description: Current policy bundle hash (fetch if stale)
+
+    RechallengeRequest:
+      type: object
+      required: [rechallenge_token, hwid_vector, nonce]
+      properties:
+        rechallenge_token:
+          type: string
+          format: byte
+        hwid_vector:
+          $ref: '#/components/schemas/HwidVector'
+        nonce:
+          type: string
+          format: byte
+        tls_pubkey:
+          allOf:
+            - $ref: '#/components/schemas/TlsPubkey'
+          description: |
+            Optional, with tls_signature by the binding's device key (operation
+            "rechallenge", this request's nonce). The reissued certificate is
+            on this key. Omitted: the certificate is on the bound Ed25519 key,
+            which a binding with a recorded TLS key refuses (403
+            tls_key_mismatch). A different key than the recorded one needs
+            the request to come over the current certificate (see TlsPubkey).
+        tls_signature:
+          $ref: '#/components/schemas/TlsSignature'
+
+    MigrateRequest:
+      type: object
+      required: [migration_token, new_hwid_vector, client_pubkey, nonce]
+      properties:
+        migration_token:
+          type: string
+          format: byte
+          description: One-time, server-signed, 7d validity
+        new_hwid_vector:
+          $ref: '#/components/schemas/HwidVector'
+        client_pubkey:
+          type: string
+          format: byte
+        nonce:
+          type: string
+          format: byte
+        tls_pubkey:
+          $ref: '#/components/schemas/TlsPubkey'
+        tls_signature:
+          $ref: '#/components/schemas/TlsSignature'
+
+    HwidVector:
+      type: object
+      required: [cpu_id, mb_uuid, os_sid, drive_serial, mac_primary]
+      description: |
+        Five-component hardware fingerprint. Zero-fill unreadable components.
+        Server computes hash = SHA-256(canonical(cpu_id || mb_uuid || os_sid || drive_serial || mac_primary || weights)),
+        where weights is the fixed 5 bytes {30, 25, 20, 15, 10}. The server's
+        scoring weights are separate policy (shard_server/hwid.py COMPONENTS:
+        mb_uuid 30, os_sid 25, cpu_id 20, drive_serial 15, mac_primary 10).
+      properties:
+        cpu_id:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of the processor model string (Win32_Processor "Name|Manufacturer|Description"); the same on every machine with that CPU model
+        mb_uuid:
+          type: string
+          format: byte
+          description: 16-byte SMBIOS motherboard UUID
+        os_sid:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of Windows MachineGuid
+        drive_serial:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of first drive serial (zero-fill if unreadable)
+        mac_primary:
+          type: string
+          format: byte
+          description: 32-byte SHA-256 of primary MAC (zero-fill if unreadable)
+
+    StoreRequest:
+      type: object
+      required: [build_id, shard, mode, ttl_hours, reason, publish_timestamp, publish_nonce, signature]
+      additionalProperties: false
+      description: kr2_salt_domain and kr2_info_domain are required when mode is kr2 and forbidden otherwise.
+      properties:
+        build_id:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Signing-stable SHA-256 PE content ID of the packed EXE
+        shard:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        mode:
+          type: string
+          enum: [static, kr2]
+          description: static (VSG3 frame, served by /grant; deprecated) or kr2 (launch-bound, served by /release)
+        kr2_salt_domain:
+          type: string
+          pattern: '^[0-9a-f]{40}$'
+          description: kr2 only; the pack's 20-byte KR2 HKDF salt domain
+        kr2_info_domain:
+          type: string
+          pattern: '^[0-9a-f]{68}$'
+          description: kr2 only; the pack's 34-byte KR2 HKDF info domain
+        ttl_hours:
+          type: integer
+          minimum: 0
+          maximum: 87600
+          description: 0 = no expiry
+        reason:
+          type: string
+          maxLength: 200
+        publish_timestamp:
+          type: integer
+          description: Unix seconds
+        publish_nonce:
+          type: string
+          minLength: 16
+          maxLength: 128
+        signature:
+          type: string
+          description: Unpadded base64url Ed25519 signature over the publication transcript
+
+    StoreResponse:
+      type: object
+      required: [ok, build_id]
+      properties:
+        ok:
+          type: boolean
+        build_id:
+          type: string
+        expires_at:
+          type: [integer, 'null']
+          description: Unix seconds, or null for no expiry
+
+    GrantRequest:
+      type: object
+      required: [build_id, envelope, hwid_vector, recipient_pubkey, timestamp_ms, nonce, signature]
+      additionalProperties: false
+      properties:
+        build_id:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        envelope:
+          type: string
+          format: byte
+          description: The device's current envelope
+        hwid_vector:
+          $ref: '#/components/schemas/HwidVector'
+        recipient_pubkey:
+          type: string
+          format: byte
+          description: 32-byte X25519 public key generated for this request only
+        timestamp_ms:
+          type: integer
+          format: int64
+        nonce:
+          type: string
+          format: byte
+          description: 32 random bytes
+        signature:
+          type: string
+          format: byte
+          description: 64-byte Ed25519 signature by the envelope's device key over the grant transcript
+
+    GrantResponse:
+      type: object
+      required: [ok, build_id, sealed_shard, score, rechallenge_advised, policy_bundle_hash]
+      properties:
+        ok:
+          type: boolean
+        build_id:
+          type: string
+        sealed_shard:
+          type: string
+          format: byte
+          description: HPKE enc (32 bytes) || ciphertext of the 32-byte shard
+        expires_at:
+          type: [integer, 'null']
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        rechallenge_advised:
+          type: boolean
+          description: True on hardware drift, a changed grant, a soft revocation grace, or a time shard within 7 days of expiry
+        policy_bundle_hash:
+          type: string
+          format: byte
+
+    TelemetryRequest:
+      type: object
+      required: [envelope, timestamp_ms, nonce, metrics, signature]
+      additionalProperties: false
+      properties:
+        envelope:
+          type: string
+          format: byte
+        timestamp_ms:
+          type: integer
+          format: int64
+        nonce:
+          type: string
+          format: byte
+        metrics:
+          type: object
+          minProperties: 1
+          additionalProperties: false
+          properties:
+            verify_latency_ms: {type: integer, minimum: 0, maximum: 600000}
+            launch_latency_ms: {type: integer, minimum: 0, maximum: 600000}
+            hwid_score: {type: integer, minimum: 0, maximum: 100}
+            crl_freshness_seconds: {type: integer, minimum: 0, maximum: 100000000}
+            rechallenge_reason:
+              type: string
+              enum: [none, hwid_drift, expired, grant_changed, anomaly, server_advised]
+            launch_outcome:
+              type: string
+              enum: [ok, grant_refused, network_error, child_failed]
+        signature:
+          type: string
+          format: byte
+
+    DeregisterRequest:
+      type: object
+      required: [envelope, timestamp_ms, nonce, signature]
+      additionalProperties: false
+      properties:
+        envelope:
+          type: string
+          format: byte
+          description: The binding's current envelope
+        timestamp_ms:
+          type: integer
+          format: int64
+        nonce:
+          type: string
+          format: byte
+        signature:
+          type: string
+          format: byte
+          description: 64-byte Ed25519 signature by the envelope's device key over the deregister transcript
+
+    CrlEntry:
+      type: object
+      description: |
+        Signed with the server's envelope signing key, so it can be served
+        from a CDN or cache. The signature covers every field except
+        kms_key_id and signature: "lethe-shard-v3-crl\n" followed by the
+        compact, key-sorted JSON of license_id, cutoff_counter, cutoff_tier,
+        reason, published_at, revoked_device_keys, issued_at and next_update
+        (shard_server/protocol.py crl_message). Clients verify it against the
+        key history from `keys export-public`, check that license_id is the
+        one they asked for, and refuse it after next_update (plus clock skew).
+        license_id 00000000-0000-0000-0000-000000000000 (reason
+        "unknown_license") is the entry shared by every license the server
+        does not know.
+      required: [license_id, cutoff_counter, cutoff_tier, reason, published_at,
+                 revoked_device_keys, issued_at, next_update, kms_key_id, signature]
+      properties:
+        license_id:
+          type: string
+          format: uuid
+        cutoff_counter:
+          type: integer
+          format: int64
+          description: Any envelope with rotation_counter <= this value is revoked
+        cutoff_tier:
+          type: string
+          enum: [soft, hard, none]
+          description: |
+            soft-revoke honors a grace week; hard-revoke is effective
+            immediately; none means nothing is revoked for this license.
+        reason:
+          type: string
+          description: |
+            Human-readable reason category (abuse, migration, downgrade,
+            incident; none when nothing is revoked; unknown_license for the
+            shared entry answered for a license the server does not know)
+        published_at:
+          type: integer
+          format: int64
+        revoked_device_keys:
+          type: array
+          description: |
+            Device public keys (base64) of this license that were revoked or
+            migrated away. Lets a license with several devices revoke one
+            without a counter cutoff that would also hit the others.
+          items:
+            type: string
+            format: byte
+        issued_at:
+          type: integer
+          format: int64
+          description: |
+            Unix seconds, rounded down to a cache bucket (min(crl_cache_seconds,
+            3600)) so the signed bytes and the ETag are stable within it.
+        next_update:
+          type: integer
+          format: int64
+          description: Unix seconds after which the entry must not be used (issued_at + crl_cache_seconds)
+        kms_key_id:
+          type: integer
+          format: uint32
+          description: Envelope signing key that signed this entry (lookup hint, not signed)
+        signature:
+          type: string
+          format: byte
+          description: 64-byte Ed25519 signature, base64
+
+    HealthStatus:
+      type: object
+      required: [status, protocol, kms_status]
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded, unhealthy]
+        protocol:
+          type: string
+          example: "3.0.0"
+        kms_status:
+          type: string
+          enum: [healthy, degraded, unreachable]
+        active_signing_key_id:
+          type: integer
+          format: uint32
+        key_rotation_due_in_days:
+          type: integer
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - malformed_request
+            - license_not_found
+            - license_revoked
+            - hwid_vector_invalid
+            - signature_invalid
+            - rechallenge_token_invalid
+            - rechallenge_token_expired
+            - migration_token_invalid
+            - migration_token_used
+            - migration_rate_exceeded
+            - rate_limit_exceeded
+            - clock_skew
+            - protocol_mismatch
+            - internal_error
+            - device_signature_invalid
+            - envelope_expired
+            - hwid_mismatch
+            - device_limit_reached
+            - nonce_reused
+            - build_not_found
+            - build_expired
+            - build_revoked
+            - build_conflict
+            - build_mode_required
+            - build_mode_mismatch
+            - build_mode_unknown
+            - kr2_domain_mismatch
+            - not_entitled
+            - client_certificate_required
+            - client_certificate_mismatch
+            - telemetry_disabled
+            - activation_code_required
+            - activation_code_invalid
+            - activation_code_expired
+            - activation_code_revoked
+            - activation_code_used
+            - tls_key_mismatch
+            - hwid_drift_exceeded
+        message:
+          type: string
+          description: Human-readable detail
+        request_id:
+          type: string
+          format: uuid
+          description: Echo of X-Request-Id for support correlation
