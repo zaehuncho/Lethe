@@ -16,8 +16,8 @@ property of the tool.
 > [Scope and limits](#scope--limits) before adopting it.
 
 **Current state:** [`docs/STATUS.md`](docs/STATUS.md) lists what is built and
-verified, what is experimental, and what is not finished. Lethe is not
-release-ready yet.
+verified, what is experimental, and what is not finished. The v1 release
+profile is green (27 of 27 rows); the status file records what that covers.
 
 ## The suite
 
@@ -28,7 +28,7 @@ clean, separable component.
 |-----------|------------|
 | **Lethe** (`packer/`, `stub/`) | The PE packer: per-section deflate + **AES-256-GCM**, a **code-hash-bound key**, reloc/TLS/`.pdata`/`.rsrc` handling, optional anti-debug checks, cosmetic anti-dump header clearing (see [Scope and limits](#scope--limits)), and an experimental VEH **memory-guard**. The supported release path is unmanaged x64 EXEs. |
 | **Kalypso** (`cipher/`) | **ChaCha20** (with an RFC 8439 ChaCha20-Poly1305 mode) plus a per-build sigma and output-word permutation. An inner obfuscation/diffusion layer and the memory guard's page cipher; AES-256-GCM provides the security. With canonical parameters it matches RFC 8439 vectors and the `cryptography` library. |
-| **Daedalus** (`daedalus/`, `stub/src/daedalus_*`) | A custom stack-machine **VM** for protector routines and explicitly selected application functions. Production-selected programs use independently authenticated AES-GCM bytecode pages, a one-page plaintext cache, per-build opcode shuffle, and build-bound handler variants. The shuffle and operand masks change the bytecode between builds but do not slow a static reader: the opcode table and the masks are recovered from the packed file, so a decoder written once works on every build (red-team R3-S-1 in pass 3). Rolling bytecode remains a separate, off-by-default obfuscation mode for hand-authored VM programs; its seed is stored in the container, so it does not keep bytecode secret from a static reader. |
+| **Daedalus** (`daedalus/`, `stub/src/daedalus_*`) | A custom stack-machine **VM** for protector routines and explicitly selected application functions. Production-selected programs store bytecode as per-basic-block AES-256-GCM envelopes (`DVSB`) with per-block chained keys, keeping one small block decrypted at a time and executing through a per-build threaded dispatch spine of permuted MASM fragments rather than a fixed central interpreter loop. The older authenticated 1 KiB page envelope remains available as `--virtualize-paged`; per-build opcode shuffle and build-bound handler variants apply in both modes. The shuffle and operand masks change the bytecode between builds but do not slow a static reader: the opcode table and the masks are recovered from the packed file, so a decoder written once works on every build (red-team R3-S-1 in pass 3). Rolling bytecode remains a separate, off-by-default obfuscation mode for hand-authored VM programs; its seed is stored in the container, so it does not keep bytecode secret from a static reader. |
 | **x64 lifter** (`lifter/`) | A from-scratch **x64 → Daedalus** lifter for selected-function virtualization. It covers scalar integer code, calls out to native code, exception frames whose handlers never resume inside the function, and tail jumps, each checked against a Unicorn differential oracle; anything unsupported rejects the whole selected function. `tools/virtualization_report.py` inventories candidates and blockers; `tools/virtualization_select.py` ranks them and emits a selection. |
 | **Obfuscation** (`obfuscation/`) | A custom LLVM pass (control-flow flattening + opaque predicates + MBA + bogus control flow, per-build seed). On Windows it runs as the standalone `lethe-obf` driver between two clang-cl steps; built and oracle-tested against LLVM 18.1.8. See its README for cost and limits. |
 | **bind** (`bind/`) | **Not enforced: a reference manifest tool only.** It writes and checks a hash manifest of first-party DLLs, but nothing embeds the manifest in a packed EXE and no stub verifier exists, so a swapped DLL still runs. The verifier is planned work; the design it must meet is in `bind/lethe_bind.py`. |
@@ -44,9 +44,9 @@ clean, separable component.
   strength.
 - **A real virtual machine + a real lifter.** Daedalus runs selected scalar x64
   bodies as VM bytecode. Production materialization replaces the complete native
-  extent with a Win64 thunk and stores bytecode in authenticated 1 KiB pages
-  (one decrypted page resident per running VM call);
-  wrong keys, page swaps, truncation, descriptor mismatch, and modified page
+  extent with a Win64 thunk and stores bytecode as per-basic-block AES-256-GCM
+  envelopes (one small decrypted block resident per running VM call);
+  wrong keys, block swaps, truncation, descriptor mismatch, and modified block
   metadata fail closed. Unicorn differential tests remain the semantic oracle.
 - **Per-pack marker variance.** Keys and optional opcode mappings can differ
   between builds. The stub's marker constants — PackInfo magic, HKDF/AAD
@@ -331,9 +331,9 @@ Concrete, honest limitations of the offline layer:
   program uses. `memguard_get_activation_stats()` and
   `memguard_evict_idle_cooperative()` are stub-internal and are not reachable
   from a protected program. Design and measurements live in
-  `docs/MEMGUARD_CYCLING_DESIGN.md`. Selected VM bytecode continues to use the
-  stronger authenticated one-page cache because the interpreter owns every
-  fetch.
+  `docs/MEMGUARD_CYCLING_DESIGN.md`. Selected VM bytecode keeps even less
+  resident: one small basic block at a time, because the interpreter owns
+  every fetch.
 - **Memory guard must stay first in the vectored exception chain.** Programs
   that register their own first-in-line vectored exception or continue handler
   (Node, the Go runtime) are supported when they import

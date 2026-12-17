@@ -320,6 +320,11 @@ class TestVmMatrixBinding:
         root_commit = subprocess.run(
             ["git", "-C", str(ROOT), "rev-list", "--max-parents=0", "HEAD"],
             capture_output=True, text=True, check=True).stdout.split()[0]
+        count = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-list", "--count", "HEAD"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        if int(count) < 2:
+            pytest.skip("single-commit export: no older commit exists to compare")
         # Commits are compared, not the working tree (promotion separately
         # requires a clean tree and the corpus evidence records dirtiness).
         assert production_gate.vm_matrix_commit_problem(head) == ""

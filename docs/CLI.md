@@ -191,7 +191,7 @@ the user's decision.
 Register the server with your MCP client, pointing it at:
 
 ```powershell
-python C:\path	o\Lethe\cli\mcp_server.py
+python C:\path\to\Lethe\cli\mcp_server.py
 ```
 
 ## Terminal front end
